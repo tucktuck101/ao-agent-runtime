@@ -1,1 +1,4 @@
-"""Memory: Facts, Observations and Entities derived from Sessions; recall, reflect and maintenance."""
+"""Memory: Facts, Observations and Entities derived from Sessions.
+
+Covers extraction, maintenance, recall and reflect.
+"""

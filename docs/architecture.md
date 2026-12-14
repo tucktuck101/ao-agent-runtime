@@ -1,17 +1,17 @@
 # Architecture
 
-How the [vision](vision.md) maps onto this repository, as revised by [ADR-0003](adr/0003-own-python-harness-pi-as-reference.md) and the second adversarial review. Terms in **bold** are defined in [GLOSSARY.md](../GLOSSARY.md). Nothing is implemented yet; this document fixes the shape and points to the detail.
+How the [vision](vision.md) maps onto this repository, as revised by [ADR-0003](adr/0003-own-python-harness-pi-as-reference.md). Terms in **bold** are defined in [GLOSSARY.md](../GLOSSARY.md). Nothing is implemented yet; this document fixes the shape and points to the detail.
 
 Six specs hold the detail. Where this page and a spec differ, the spec wins; report the difference.
 
 | Spec | Owns |
 |---|---|
-| [execution.md](design/execution.md) | Tool runner, workspace areas and scratch, Work item states, fencing, admission, recovery, Parked runs |
-| [memory.md](design/memory.md) | Staged Memory (A to D), BM25 in SQL, scopes and labels, deletion inside Memory |
-| [operations.md](design/operations.md) | Budgets and accounting, rate limiter, migrations, TLS and credentials, secret scrubbing, tool declarations, telemetry profiles, the Run viewer |
-| [data-platform.md](design/data-platform.md) | Topology, PgBouncer, quotas, listeners, gateway, delivery worker, routing identity, backup and restore, erasure, document store |
-| [trust-and-egress.md](design/trust-and-egress.md) | Provenance, sink gating, approvals, ceilings and signed provenance, the egress broker, MCP servers |
-| [orchestration-and-operators.md](design/orchestration-and-operators.md) | Trigger API, Result, delivery protocol, operator principals, Human request kinds, `grants.yaml` |
+| [execution.md](design/execution.md) | Tool runner, per-slot private workspace areas and scratch, Work item states, fencing, admission, recovery, Parked runs |
+| [memory.md](design/memory.md) | Staged Memory (A to D), keyword search with `pg_textsearch`, scopes, deletion and erasure inside Memory |
+| [operations.md](design/operations.md) | Per-Run budgets and accounting, migrations, token and secret operations, secret scrubbing, tool declarations, telemetry profiles, the Run viewer |
+| [data-platform.md](design/data-platform.md) | Topology, networks, listeners and credential kinds, quotas, delivery in the broker process, routing identity, backup and restore, erasure, document store |
+| [trust-and-egress.md](design/trust-and-egress.md) | Provenance, sink gating, approvals and their operation binding, trust across agents, the egress broker |
+| [orchestration-and-operators.md](design/orchestration-and-operators.md) | Trigger API, Result, delivery protocol, operator principals and roles, Human request kinds, `grants.yaml` |
 
 ## Layers
 
@@ -28,30 +28,27 @@ The **Platform** is shared by every agent of a factory ([ADR-0018](adr/0018-one-
 
 | Platform component | Role | Database credentials |
 |---|---|---|
-| `data-service` | One process, three listeners (agent, operator, internal), each with its own network and token audience. Routes by the caller's credential to that agent's database. Domain operations, token exchange, blobs, schedules, Trigger intake and trust stamping, erasure and checkpoint coordinators, the ledger writer, the Run viewer | Yes |
-| `ingress-gateway` | The only host-published port. Authenticates callers, applies limits, forwards with a signed assertion. Runs inbound **Channel** adapters for webhook sources (generic signed webhook, GitHub, Slack); signing secrets are held by the platform | No |
-| Connector containers | Polling inbound sources (email, RSS). Credentials come from the broker; Triggers go in through an ingress credential with a trust ceiling. Further adapters are separate containers using the Trigger API, never code in the Harness | No |
-| `delivery-worker` | Claims outbox rows, delivers signed callbacks and Channel messages to allowlisted recipients, acknowledges | No |
-| Egress broker | Credential broker and egress proxy in one process. The only network route of tool runners and MCP hosts, and of the Harness's tunnel to its model provider. Holds every effect credential, applies the per-agent destination allowlist, enforces approvals | No |
-| `pgbouncer`, `postgres` | One Postgres, a database per agent plus `ao_control`, behind a transaction-mode pooler. PostgreSQL with pgvector and `pg_trgm` | n/a |
-| Ledger, backup target | An append-only, hash-chained record outside every database that survives restores; base backups, WAL archive, checkpoint bundles | n/a |
+| `data-service` | One process, four listeners (agent, intake, operator, internal), each with its own network and token audience. Routes by the caller's credential to that agent's database. Domain operations, token exchange, blobs, schedules, Trigger intake and trust stamping, the erasure coordinator, backup jobs, the Run viewer | Yes |
+| Egress broker | Credential broker and egress proxy in one process, with the **delivery module** that sends outbox deliveries (signed Result callbacks). The only network route of tool runners and of the Harness's tunnel to its model provider (end-to-end TLS). Holds every effect credential and the callback signing secrets, applies the per-agent destination allowlist, enforces approvals | No |
+| `postgres` | One Postgres, a database per agent plus `ao_control`. PostgreSQL with pgvector, `pg_textsearch` and `pg_trgm`; connections come straight from the data service's bounded per-agent pools | n/a |
+| Ledger (M7), backup target | The ledger is an append-only record of erasures and security events outside every database. The backup target holds base backups, the WAL archive and copied blobs | n/a |
+
+There is no ingress gateway, no connector container and no connection pooler. The orchestrator calls the data service's intake listener on its own network; Slack, GitHub and email are the orchestrator's business ([data-platform](design/data-platform.md) §3).
 
 ## Flow
 
 ```mermaid
 flowchart LR
     subgraph Outside
-        People[Operators and users]
+        People[Operators]
         Orch[Orchestrator: n8n, Kestra]
-        Senders[Webhook senders]
         LLM[LLM providers]
-        Remote[Git, registries, Slack, remote MCP]
+        Remote[Git, registries, callback receivers]
     end
 
     subgraph Agent[Per agent]
         subgraph Harness[Harness container, no inbound port]
-            Triggers[Trigger intake client] -->|Work item| Claim[Claim under epoch]
-            Claim -->|up to max_concurrent_runs| Loop[Agent loop: Run]
+            Claim[Claim under epoch] -->|up to max_concurrent_runs| Loop[Agent loop: Run]
             Loop <--> Sessions
             Loop --> Policy[Tool policy and sink check]
             Policy -->|needs approval| Human[Human request: park]
@@ -60,70 +57,65 @@ flowchart LR
             Objectives --> Loop
             Extensions -.register.-> Loop
         end
-        Slots[Tool-runner slots and MCP hosts<br/>areas and scratch, no credentials]
+        Slots[Tool-runner slots<br/>private areas and scratch, no credentials]
     end
 
     subgraph Platform
-        GW[ingress-gateway<br/>Channel adapters]
-        DS[data-service<br/>agent, operator, internal listeners]
-        DW[delivery-worker]
-        BRK[egress broker<br/>credentials, allowlists, permits]
-        PB[pgbouncer] --> PG[(postgres: ao_control and a database per agent)]
-        LG[(ledger)]
+        DS[data-service<br/>agent, intake, operator, internal listeners]
+        BRK[egress broker<br/>credentials, allowlists, permits, delivery module]
+        PG[(postgres: ao_control and a database per agent)]
+        LG[(ledger, M7)]
     end
 
-    Orch -->|Trigger, correlation ID| GW
-    Senders --> GW
-    GW -->|signed assertion| DS
-    People -->|ao CLI, principal token| DS
+    Orch -->|Trigger, correlation ID| DS
+    People -->|ao CLI and ao run, principal token| DS
     Harness -->|scoped token| DS
-    DS --> PB
+    DS --> PG
     DS --> LG
-    DW -->|claim, ack| DS
-    DW -->|signed Result webhook| Orch
+    BRK -->|signed Result webhook| Orch
     Loop -->|control socket| Slots
     Slots -->|only route| BRK
     Harness -->|tunnel: provider hosts only| BRK
-    BRK -->|authorise, log| DS
+    BRK -->|authorise, log, delivery claim and ack| DS
     BRK --> Remote
     BRK --> LLM
 ```
 
-A Trigger enters through the gateway (or, for an operator, the operator API). The data service stamps trust from the ingress credential's ceiling, applies dedup and coalescing, and creates a Work item. The Harness claims it under an epoch, runs the loop, and ends with one **Result** (an **Outcome** plus typed fields, signed provenance and artefact references) written in the same transaction as the Work item's terminal state and its outbox rows. The delivery worker posts the Result to the registered callback; the orchestrator can also fetch it by correlation ID.
+A Trigger enters through the intake listener (or, for an operator, the operator API). The data service stamps trust from the credential's ceiling, applies dedup and coalescing, and creates a Work item. The Harness claims it under an epoch, runs the loop, and ends with one **Result** (an **Outcome** plus typed fields and artefact references) written in the same transaction as the Work item's terminal state and its outbox rows. The broker's delivery module posts the Result to the registered callback; the orchestrator can also fetch it by correlation ID.
 
 ## Decisions
 
 | Area | Decision | Detail |
 |---|---|---|
 | Concurrency | Up to `max_concurrent_runs` top-level **Runs** per agent (default 1; the capacity target is 4); one Run per **Session** at a time; each Run is bound to one tool-runner slot. Admission picks Session heads by earliest deadline with fair sharing across sources. **Sub-runs** come later. No replicas of one agent | [ADR-0015](adr/0015-load-target-team-tier-external-orchestration.md), [execution](design/execution.md) §3, §4 |
-| Capacity targets | Per agent: 500 Runs a day, about 20 model calls per Run, 10,000 calls a day, 4 concurrent Runs, bursts of 10 Triggers a second. Per platform: up to 20 agents and a shared provider rate limiter. There is **no daily Budget by default**; an agent has no daily cap until `agent.yaml` sets one. Verified by a capacity model and a load test | [ADR-0015](adr/0015-load-target-team-tier-external-orchestration.md), [operations](design/operations.md) §1.14, §1.15 |
+| Capacity targets | Per agent: 500 Runs a day, about 20 model calls per Run, 10,000 calls a day, 4 concurrent Runs, bursts of 10 Triggers a second. Per platform: up to 20 agents, each with its own provider key and provider-side limits. The per-Run cost cap is the only Budget in v1; a daily cap is Later. Verified by a capacity model and a load test | [ADR-0015](adr/0015-load-target-team-tier-external-orchestration.md), [operations](design/operations.md) §1 |
 | Async model | Plain `asyncio` | all |
-| Providers | Own message/event model; adapters over official SDKs, Anthropic and OpenAI-compatible first; a scripted faux provider for tests. Model calls are reserved against the Budget as attempts, retried by the Harness, and limited by the platform's shared rate limiter | [ADR-0004](adr/0004-own-provider-interface-over-official-sdks.md), [operations](design/operations.md) §1 |
-| Sessions and Context | **Session strategy**, pluggable: a fresh **Session** per **Work item** by default, or keyed threads. The Session is the full append-only log; a pluggable **Context policy** builds the **Context** from it. Every entry carries provenance and a **Trust level**. Context order: stable system prompt and tools first, the Session, then a changing "situation" block (Objectives, time, Budget left) in the latest message | [ADR-0016](adr/0016-trust-gates-sinks-provenance-on-every-entry.md) |
-| State | All durable state lives in the platform ([ADR-0012](adr/0012-data-engine-postgres-pgvector.md)): PostgreSQL with pgvector and `pg_trgm`, a database per agent, Sessions partitioned by month. There is no queue extension: Work items, outbox rows and maintenance jobs are rows claimed with `SKIP LOCKED` under epochs and fencing. Content-addressed immutable blobs under per-agent namespaces on the data service's volume, S3-compatible later. Forward-only migrations in expand, online and contract phases. Durable work stores the config version it was created under | [data-platform](design/data-platform.md), [operations](design/operations.md) §2 |
-| Platform | One data service routes by agent credential to a database per agent behind PgBouncer, with a connection allocation, byte quota and monitoring per agent. The gateway and delivery worker hold no database credentials. The data service never calls a model. No row-level security between agents (separate databases); routing is checked in four layers. Kubernetes later: Deployments, CloudNativePG, NetworkPolicies | [ADR-0018](adr/0018-one-data-platform-per-factory.md), [ADR-0014](adr/0014-data-service-contract.md), [data-platform](design/data-platform.md) §1 to §4 |
+| Providers | Own message/event model; adapters over official SDKs, Anthropic and OpenAI-compatible first; a scripted faux provider for tests. Model calls are reserved against the Run's Budget as attempts and retried by the Harness, which honours 429 and `retry-after` with bounded backoff; `max_concurrent_runs` bounds load | [ADR-0004](adr/0004-own-provider-interface-over-official-sdks.md), [operations](design/operations.md) §1 |
+| Sessions and Context | **Session strategy**, pluggable: a fresh **Session** per **Work item** by default, or keyed threads. The Session is the full append-only log (one audited redaction exception for erasure); a pluggable **Context policy** builds the **Context** from it. Every entry carries provenance and a **Trust level**. Context order: stable system prompt and tools first, the Session, then a changing "situation" block (Objectives, time, Budget left) in the latest message | [ADR-0016](adr/0016-trust-gates-sinks-provenance-on-every-entry.md) |
+| State | All durable state lives in the platform ([ADR-0012](adr/0012-data-engine-postgres-pgvector.md)): PostgreSQL with pgvector, `pg_textsearch` and `pg_trgm`, a database per agent, Sessions partitioned by month. There is no queue extension: Work items, outbox rows and maintenance jobs are rows claimed with `SKIP LOCKED` under epochs and fencing. Content-addressed immutable blobs under per-agent namespaces on the data service's volume, S3-compatible later. Forward-only expand-only migrations with an additive API. Durable work stores the config version it was created under | [data-platform](design/data-platform.md), [operations](design/operations.md) §2 |
+| Platform | One data service routes by agent credential to a database per agent, with a bounded connection pool, a connection limit and a byte quota per agent. The broker (with its delivery module) holds no database credentials. The data service never calls a model. No row-level security between agents (separate databases); routing is checked in layers. Kubernetes later: Deployments, CloudNativePG, NetworkPolicies | [ADR-0018](adr/0018-one-data-platform-per-factory.md), [ADR-0014](adr/0014-data-service-contract.md), [data-platform](design/data-platform.md) §1 to §4 |
 | Recovery | Interrupted Runs resume from the Session log under **Incarnations** and **Epochs**, delivered at least once. Suspects are probed one at a time; crash limits count solo crashes. Tool calls with side effects are journalled; interrupted calls are marked unknown and never re-run automatically. After a restore the agent is in **Recovery mode** (fail closed) and every unfinished Work item is blocked for operator review | [ADR-0007](adr/0007-at-least-once-runs-with-side-effect-journal.md), [execution](design/execution.md) §3, §5 |
-| Backup and restore | Fleet-wide: base backups plus WAL archive, and a **Checkpoint** every few hours inside a bounded pause (at most about two minutes) that aligns the WAL restore point, workspace snapshots and blob manifests. Restores go to a checkpoint or a point in time; restoring one agent is a logical export and import. The **Ledger** outside the databases replays erasures, revocations and consumed approvals. Backups keep deleted data until they expire (30 days) | [data-platform](design/data-platform.md) §5 |
-| Intake | The data service applies rules per Trigger source: dedup keys, coalescing in a debounce window, rate limits, a bounded queue that sheds low-priority items. 202 when accepted, 200 for a duplicate, 429 or 503 with `Retry-After`. A Trigger may carry a **correlation ID**; Triggers with different IDs are never merged; each ID gets exactly one Result | [orchestration](design/orchestration-and-operators.md) §2, [execution](design/execution.md) §4 |
-| Budgets | Per Run (turns, cost, wall-clock time) and per call limits, enforced by reservations before every model call (`max_tokens` is derived from the remaining Budget). A daily cap exists only if configured, per agent, Objective or schedule. A protected floor (10% of the daily Budget, when one is set) funds Memory upkeep. A no-progress guard pauses a schedule after repeated failures and raises a Human request | [operations](design/operations.md) §1 |
-| Trust and sinks | Provenance on every entry. Trust never removes a tool: it feeds the Run's **Exposure** (the lowest trust it has been shown), which labels Memory and sets Result trust but does not decide whether a credentialed action asks. Effects are gated at **sinks** by per-agent destination allowlists in an operator-owned `egress.yaml`. Every credentialed action asks for approval unless the destination entry lists it in `auto_effects` (default empty), whether or not the Run has seen external content. The approver chooses "allow once" (the default) or "always allow", which adds the effect to `auto_effects` as an audited, versioned config change; "always allow" is never offered for classes in `egress.always_allow_forbidden` (default `[destructive]`) and a relay can only allow once. Approval volume (target: under 5 per agent per day in steady state; higher at first) is a design metric | [ADR-0016](adr/0016-trust-gates-sinks-provenance-on-every-entry.md), [trust](design/trust-and-egress.md) §1 to §3 |
-| Trust across agents | A trust ceiling per ingress credential (an orchestrator defaults to `external`). Results carry provenance signed by the producing agent's platform; the receiver takes the minimum of the signed trust and the credential's ceiling. Triggers can only declare lower trust | [trust](design/trust-and-egress.md) §4, [orchestration](design/orchestration-and-operators.md) §6 |
-| Tool runner and egress | Tools run only in tool-runner slot containers, on every host (Docker always, no local mode). A slot is offline except for a link to the egress broker; it holds no credentials. The Harness holds only its model-provider key and data-service token and reaches its provider through the broker's tunnel by default. Persistent workspace **areas** (declared in `agent.yaml`, one writer at a time, provenance per area) plus per-Run **scratch** kept 24 hours. stdio MCP servers run in their own hardened containers; remote MCP goes through the broker. Web tools return "under development" | [ADR-0020](adr/0020-tool-runner-offline-slot-containers.md), [ADR-0017](adr/0017-brokered-egress-credential-broker-no-general-internet.md), [execution](design/execution.md) §1, §2, [trust](design/trust-and-egress.md) §5, §6 |
-| Extensibility | Pi-style `setup(agent)` **Extensions** in `agent/extensions/` register tools, hooks, schedules and outbound delivery formats (through the delivery worker's declared templates). They run in the Harness with no network route except the broker's. Extensions cannot register inbound Channels. Python tools are native; MCP servers are declared by the operator and pinned. No server-side plugins: applications get a scoped per-agent document store | [operations](design/operations.md) §5, [data-platform](design/data-platform.md) §7 |
-| Configuration | `agent.yaml` validated with Pydantic v2; secrets come only from environment variables or Docker secrets. Operator-owned files the agent cannot write: `grants.yaml`, `egress.yaml`, `tool-declarations.yaml`, `providers.yaml`, `prices.yaml`. `ao deploy` validates them, provisions the agent's database and credentials, runs expand migrations and registers schedules and Objectives | [operations](design/operations.md) §8, [data-platform](design/data-platform.md) §1.4 |
-| Communication | The Harness opens no inbound port. Inbound Channels are adapters in the ingress gateway (webhook sources) or connector containers (polling sources); the orchestrator uses the Trigger API and receives a signed **Result** webhook with `GET /v1/results/{correlation_id}` as fallback, plus signed, expiring artefact links. People use the `ao` CLI or a **Relay** (a Slack app) through the operator API. Each Result carries an Outcome (nothing to report, report, alert, failed); Channels have a delivery policy per Outcome, and human notification policy never suppresses a machine Result | [ADR-0019](adr/0019-orchestrator-contract-and-operator-principals.md), [orchestration](design/orchestration-and-operators.md) §2 to §5 |
-| Human-in-the-loop | Two **Human request** kinds. An `approval` gates an effect and is answered only by an individual operator principal holding the approve right; a `question` is answered by the addressed user and is data, never authority. Service credentials never approve. Each approval is bound to the request, the approver, the effect identity and the argument hash, consumed once, and audited. The broker enforces it with a short-lived **Permit**. A parked Run resumes when the answer is recorded | [ADR-0019](adr/0019-orchestrator-contract-and-operator-principals.md), [orchestration](design/orchestration-and-operators.md) §8, §9, [execution](design/execution.md) §6 |
-| Objectives | Standing goals with a status, a JSON progress checklist and optional scheduled reviews, shown in the situation block. The agent only proposes completion; a `done_when` check confirms it (command, evaluator model, or human by default). An Objective the runtime creates needs operator approval; checklist entries from low-trust writers are held for review | [memory](design/memory.md) MEM-8.3 |
-| Memory | Session text is the evidence, kept indefinitely; **Memory** is derived and re-derivable (not cheaply or deterministically): **Facts**, **Observations**, **Entities**. Built in gated stages: A (Run notes, `remember`/`forget`, BM25 keyword search in SQL, `search_sessions`), B (semantic), C (Entities, graph, time), D (Observations, `reflect`). A stage that misses its gate ships off and is reported as not delivered. Items carry scope, confidentiality labels and trust; external-derived items are labelled and quoted as data, not hidden. Deletion cascades along source links, with tombstones and a subject index. Humans edit Memory through the API and `ao memory` with operator trust | [ADR-0011](adr/0011-memory-architecture.md), [memory](design/memory.md) |
-| Erasure | Complete inside the platform: every agent database, blobs, archived partitions and workspace files (found through the subject index and an operator-reviewed sweep). **Lineage IDs** on Results and artefacts cascade erasure to every agent that received derived content, and an `erasure` event goes to registered callbacks. The boundary is documented: backups until expiry (with replay), orchestrator stores, the `content` telemetry profile, data already sent to model providers | [data-platform](design/data-platform.md) §6, [memory](design/memory.md) MEM-9 |
-| Scheduling | The data service fires schedules (`SKIP LOCKED`, per-schedule time zones, a missed-run policy); `croniter` parses. Fire records and dedup keys also go to the ledger so they survive a restore | [data-platform](design/data-platform.md) §5.7, [execution](design/execution.md) §4 |
-| Observability | JSON logs carrying Work item, Run and Session IDs; `/health`, `/ready`, `/status`. OpenTelemetry following the GenAI conventions, with three profiles: `metadata` (default), `reference` (IDs only; content is fetched through the viewer or `ao inspect`) and `content` (opt-in; exported content is outside the deletion, grant and backup boundary, and startup warns). A read-only, per-operator, view-audited Run viewer on the data service shows exactly what was sent to and received from the provider. Alert rules are rendered by `ao deploy` | [operations](design/operations.md) §6 |
-| Security of identity | Compose identity is a per-agent secret exchanged over TLS for short-lived tokens bound to the credential's generation and checked on every request. Revocation takes effect on the next request and is written to the ledger first. TLS on every connection (the `CONNECT` request line on the isolated broker network is the accepted cleartext exception; the tunnelled TLS is end to end). Volume encryption instead of application-level encryption. Secrets are scrubbed before the model sees them and before storage | [ADR-0014](adr/0014-data-service-contract.md), [operations](design/operations.md) §3, §4 |
-| Testing | pytest + pytest-asyncio, test-first, never calling a real model in automated tests. Harness unit tests use the faux provider and an in-memory storage fake that passes the same client-contract tests as the real client. Integration tests run the real data service against a throwaway Postgres with a real PgBouncer (testcontainers). The tool-runner conformance suite runs on Linux and Docker Desktop. The adapter and storage conformance suites run against every adapter. `make check` is static; `make test` needs Docker. Real-model evals are limited to `ao memory-bench` and a funded cap | `tests/` |
+| Backup and restore | Zero pause: Postgres base backups plus a continuous WAL archive (point in time, RPO about 2 minutes) and continuous blob copy. No agent, Harness or runner is paused. After a restore every unfinished item is blocked by Recovery mode and persistent areas are wiped and re-created. Restoring one agent is a logical export and import. Backups keep deleted data until they expire (30 days); erasures and security records are re-applied after a restore from the ledger (M7) | [data-platform](design/data-platform.md) §5 |
+| Intake | The data service applies rules per Trigger source: dedup keys, coalescing in a debounce window, rate limits, a bounded queue that sheds low-priority items. 202 when accepted, 200 for a duplicate, 429 or 503 with `Retry-After`. A Trigger may carry a **correlation ID**; Triggers with different IDs are never merged; each ID gets exactly one Result. Triggers come only from the orchestrator and from `ao run` | [orchestration](design/orchestration-and-operators.md) §2, [execution](design/execution.md) §4 |
+| Budgets | Per Run (turns, cost, wall-clock time) and per call limits, enforced by reservations before every model call (`max_tokens` is derived from the remaining Budget); unknown spend stays charged. A daily cap, reconciliation and the Memory-upkeep floor are Later. A no-progress guard pauses a schedule after repeated failures and raises a Human request | [operations](design/operations.md) §1 |
+| Trust and sinks | Provenance on every entry. Trust never removes a tool: it feeds the Run's **Exposure** (the lowest trust it has been shown), which labels Memory and sets Result trust but does not decide whether a credentialed action asks. Effects are gated at **sinks** by per-agent destination allowlists in an operator-owned `egress.yaml`. Every credentialed action asks for approval unless the destination entry lists it in `auto_effects` (default empty). An approval binds the exact outbound operation: the broker's adapter derives its canonical form and digest, and refuses a send that differs. The approver chooses "allow once" (the default) or "always allow" for the effect shape, which adds it to `auto_effects` as an audited, versioned config change; "always allow" is never offered for classes in `egress.always_allow_forbidden` (default `[destructive]`) and a relay can only allow once. Approval volume (target: under 5 per agent per day in steady state; higher at first) is a design metric | [ADR-0016](adr/0016-trust-gates-sinks-provenance-on-every-entry.md), [trust](design/trust-and-egress.md) §1 to §3 |
+| Trust across agents | A trust ceiling per ingress credential (an orchestrator defaults to `external`). An `attested_result` Trigger part carries `{agent, result_id}`; the data service resolves the stored Result's trust and content itself, and the receiver takes the minimum of that trust and the credential's ceiling. Triggers can only declare lower trust. Cross-platform provenance is Later | [trust](design/trust-and-egress.md) §4, [orchestration](design/orchestration-and-operators.md) §6 |
+| Tool runner and egress | Tools run only in tool-runner slot containers, on every host (Docker always, no local mode). A slot is offline except for a link to the egress broker; it holds no credentials. The Harness holds only its own per-agent model-provider key and its data-service token, and reaches its provider through the broker's tunnel by default. Persistent workspace **areas** (declared in `agent.yaml`, one private copy per slot, persistent across that slot's Runs) plus per-Run **scratch** kept 24 hours | [ADR-0020](adr/0020-tool-runner-offline-slot-containers.md), [ADR-0017](adr/0017-brokered-egress-credential-broker-no-general-internet.md), [execution](design/execution.md) §1, §2, [trust](design/trust-and-egress.md) §5 |
+| Extensibility | Pi-style `setup(agent)` **Extensions** in `agent/extensions/` register tools, hooks, schedules and outbound delivery formats (declared templates the delivery module fills). They run in the Harness with no network route except the broker's and cannot register inbound paths. Python tools are native. No server-side plugins: applications get a scoped per-agent document store. MCP is Later | [operations](design/operations.md) §5, [data-platform](design/data-platform.md) §7, [trust](design/trust-and-egress.md) §6 |
+| Configuration | `agent.yaml` validated with Pydantic v2; secrets come only from environment variables or Docker secrets. Operator-owned files the agent cannot write: `grants.yaml`, `egress.yaml`, `tool-declarations.yaml`, `prices.yaml`. `ao deploy` validates them, provisions the agent's database and credentials, runs expand migrations and registers schedules and Objectives. The one `agent.yaml` schema is [below](#agentyaml-starting-shape) | [operations](design/operations.md) §8, [data-platform](design/data-platform.md) §1.4 |
+| Communication | The Harness opens no inbound port. The orchestrator uses the Trigger API and receives a signed **Result** webhook (Standard Webhooks) with `GET /v1/results/{correlation_id}` as fallback, plus signed, expiring artefact links; the router follows Pattern A (event-driven). People use the `ao` CLI. Each Result carries an Outcome (nothing to report, report, alert, failed); human notification policy never suppresses a machine Result | [ADR-0019](adr/0019-orchestrator-contract-and-operator-principals.md), [orchestration](design/orchestration-and-operators.md) §2 to §5 |
+| Human-in-the-loop | Two **Human request** kinds. An `approval` gates an effect and is answered only by an individual operator principal in the `approver` or `admin` role; a `question` is answered by the addressed user and is data, never authority. Three fixed operator roles: `viewer`, `approver`, `admin`. Service credentials never approve. Each approval is bound to the request, the approver and the exact operation, consumed once, and audited. The broker enforces it with a short-lived **Permit**. A parked Run resumes when the answer is recorded | [ADR-0019](adr/0019-orchestrator-contract-and-operator-principals.md), [orchestration](design/orchestration-and-operators.md) §8, §9, [execution](design/execution.md) §6 |
+| Objectives | Standing goals with a status, a JSON progress checklist and optional scheduled reviews, shown in the situation block. The agent only proposes completion; a `done_when` check confirms it (command, evaluator model, or human by default). An Objective the runtime creates needs operator approval; checklist entries from low-trust writers are labelled with their trust, not hidden and not held | [memory](design/memory.md) MEM-8.3 |
+| Memory | Session text is the evidence, kept indefinitely; **Memory** is derived and re-derivable (not cheaply or deterministically): **Facts**, **Observations**, **Entities**. Built in gated stages: A (Run notes, `remember`/`forget`, keyword search with `pg_textsearch`, `search_sessions`), B (semantic), C (Entities, graph, time), D (Observations, `reflect`). A stage that misses its gate ships off and is reported as not delivered. Items carry scope and trust; external-derived items are labelled and quoted as data, not hidden. Facts beyond the active cap are retired from retrieval and kept. Data stays hot; archival is Later. Deletion cascades along source links, with tombstones and a subject index. Humans edit Memory through the API and `ao memory` with operator trust | [ADR-0011](adr/0011-memory-architecture.md), [memory](design/memory.md) |
+| Erasure | Complete inside the platform: every agent database, blobs and workspace files, found through the subject index and a complete streaming scan of each agent's retained content, reviewed by an operator, across every agent on the platform. Non-terminal Runs that read erased content are fenced and cancelled. Erasure requires the `admin` role. The boundary is documented: backups until expiry (erasures are re-applied after a restore), orchestrator stores, data already sent to model providers | [data-platform](design/data-platform.md) §6, [memory](design/memory.md) MEM-9 |
+| Scheduling | The data service fires schedules (`SKIP LOCKED`, per-schedule time zones, a missed-run policy); `croniter` parses. After a restore, Recovery mode disables fires and the missed-run policy applies once an operator opens the agent | [data-platform](design/data-platform.md) §5, [execution](design/execution.md) §4 |
+| Observability | JSON logs carrying Work item, Run and Session IDs. The Harness opens no inbound port: it heartbeats to the data service, which exposes readiness and status, and the Compose healthcheck is the exec command `ao-harness health` reading local state. OpenTelemetry following the GenAI conventions, with two profiles: `metadata` (default) and `reference` (IDs only; content is fetched through the viewer or `ao inspect`). A read-only, per-operator, view-audited Run viewer on the data service shows exactly what was sent to and received from the provider. Alert rules are rendered by `ao deploy` | [operations](design/operations.md) §6 |
+| Security of identity | A per-agent secret exchanged for short-lived tokens bound to the credential's generation and checked on every request; revocation takes effect on the next request. There is no internal PKI or TLS on single-host Compose; TLS is required on every connection that crosses a host boundary (Kubernetes, remote Postgres, listeners published off-host, provider and egress traffic). Volume encryption instead of application-level encryption. Exact known secret values are scrubbed from workspace reads and tool arguments; patterns are detected and flagged there, and redacted in telemetry and logs | [ADR-0014](adr/0014-data-service-contract.md), [data-platform](design/data-platform.md) §3, §4.7, [operations](design/operations.md) §3, §4 |
+| Testing | pytest + pytest-asyncio, test-first, never calling a real model in automated tests. Harness unit tests use the faux provider and an in-memory storage fake that passes the same client-contract tests as the real client. Integration tests run the real data service against a throwaway Postgres (testcontainers). `make check` is static (lint, typecheck); `make test` needs Docker and runs the suites, including the tool-runner conformance suite (Linux and Docker Desktop) and the wheel build. Real-model evals are limited to `ao memory-bench` and a funded cap | `tests/` |
 
 ## agent.yaml (starting shape)
 
-Field names get finalised in code. Operator-owned settings (grants, egress allowlists, tool declarations, provider limits, prices) live in separate files the agent cannot write.
+This is the one `agent.yaml` schema; specs link here and list only the keys they define. Field names get finalised in code. Operator-owned settings (grants, egress allowlists and credential records, tool declarations, prices) live in separate files the agent cannot write.
 
 ```yaml
 name: coder
@@ -132,25 +124,26 @@ model:
   provider: anthropic          # or openai / openai-compatible
   id: claude-sonnet-4-6
   thinking: medium
-embedding:                     # optional; without it the semantic channel is off
-  provider: openai-compatible
-  id: text-embedding-3-small
-  endpoint_env: AO_EMBED_URL
+instructions: prompts/system.md
 memory:
   model: claude-haiku-4-5      # extraction and consolidation; defaults to model.id
   stages: { a: true, b: true, c: false, d: false }
-  briefing: { external: include }   # include | omit external-derived items in the briefing
-instructions: prompts/system.md
+  briefing: { semantic: false, external: include }   # external: include | omit external-derived items
+  embedding:                   # optional; without it the semantic channel is off
+    provider: openai-compatible
+    id: text-embedding-3-small
+    endpoint_env: AO_EMBED_URL     # the API key is operator-owned platform configuration, not agent.yaml
+triggers:
+  sources:                     # the sources an orchestrator credential may submit
+    n8n-factory: { dedup: { window: 24h }, coalesce: { window: 0s }, rate: { burst: 10, per_second: 2 } }
 objectives:
   - id: track-topic
     statement: Track new papers on agent memory and summarise weekly
     review: "0 9 * * MON"
     done_when: { human: true }  # or command: "...", or evaluator: "criteria"
-budgets:                       # no daily cap unless you set one
-  run: { max_turns: 40, max_cost_usd: 0.50, max_minutes: 30 }
+budgets:                       # per Run; a daily cap is Later
+  run: { max_turns: 40, max_cost_usd: 1.00, max_minutes: 30 }
   call: { max_output_tokens: 8192 }
-  # daily: { agent_usd: 50.00 }   # opt-in hard cap
-  memory: { floor_pct: 10 }    # applies when a daily cap is set
   no_progress: { turns_without_tools: 5, failed_runs_pause_after: 3 }
 schedules:
   - id: refresh-main
@@ -162,17 +155,11 @@ sessions:
   context_policy: { clear_tool_results: true, compact_at: 0.7 }
 max_concurrent_runs: 4
 workspace:
-  areas:
-    repos/main: { max_bytes: 20GiB, sharing: shared-read, park: release }
-    cache/pip:  { max_bytes: 5GiB, sharing: exclusive }
+  areas:                       # one private copy per slot, persistent across that slot's Runs
+    repos/main: { max_bytes: 20GiB }
+    cache/pip:  { max_bytes: 5GiB }
   scratch: { max_bytes: 5GiB, retention: 24h }
   max_bytes: 80GiB
-  attach:                      # which Runs get which areas
-    default: []                # scratch only
-    sources:
-      github-webhook: [ { area: repos/main, mode: ro }, { area: cache/pip, mode: rw } ]
-    schedules:
-      refresh-main: [ { area: repos/main, mode: rw } ]
 tools:
   builtin: [read, write, edit, bash]   # run in tool-runner slots
   deny: []
@@ -183,8 +170,6 @@ tools:
     memory: never
     external: never            # credentialed effects ask unless egress.yaml lists them
     destructive: always
-  mcp_servers:
-    github-mcp: { transport: stdio, pin: { kind: image_digest, value: "sha256:..." } }
 skills: skills/
 extensions: [extensions/]
 result:                         # orchestrator contract: the typed fields of every Result
@@ -206,13 +191,13 @@ human_requests:
 docs:                          # per-agent document store; created by an operator in grants.yaml
   collections: []
 telemetry:
-  profile: metadata            # metadata | reference | content
+  profile: metadata            # metadata | reference
   endpoint: https://otel.internal:4317
   viewer_base_url: https://ao.example.internal
 scrub: { entropy: off }        # off | keyed_only
 ```
 
-`egress.yaml` (operator-owned) holds the hosts, credential records and per-agent destination entries; every credentialed action asks for approval until an operator lists its effect in a destination's `auto_effects`.
+`egress.yaml` (operator-owned) holds the hosts, effect credential records and per-agent destination entries; every credentialed action asks for approval until an operator lists its effect in a destination's `auto_effects`.
 
 ## Repository-local agent resources
 

@@ -47,15 +47,15 @@ The rule that builds the **Context** from a **Session**: clearing old tool resul
 _Avoid_: Compaction (as the general term), memory management
 
 **Extension**:
-A unit of **Application** code that registers tools, hooks, **Triggers**, schedules and outbound delivery formats with the **Harness**. It cannot register inbound **Channels**, and it holds no secrets.
+A unit of **Application** code that registers tools, hooks, schedules and outbound delivery formats with the **Harness**. It holds no secrets.
 _Avoid_: Plugin, module, add-on
 
 **Channel**:
-A way for people or systems to reach the agent: it delivers **Triggers** in and carries **Results** and requests out. Inbound webhook-style **Channels** run as adapters in the **Ingress gateway**; polling sources run as separate connectors beside it.
-_Avoid_: Interface, connector, integration, adapter
+An outbound path from the agent to people or systems (chat, email, the orchestrator's **Callback**) that carries **Results** and requests out. **Triggers** never arrive through a **Channel**: they come only from the orchestrator and from `ao run`.
+_Avoid_: Interface, integration, connector
 
 **Human request**:
-A request the agent needs a person to resolve before it can continue: an approval that gates an effect, answerable only by an **Operator principal** holding the approve right, or a question, answerable by the person asked, whose answer is information and never authority. It falls back to a default when it expires.
+A request the agent needs a person to resolve before it can continue: an approval that gates an effect, answerable only by an **Operator principal** whose role is `approver` or `admin`, or a question, answerable by the person asked, whose answer is information and never authority. It falls back to a default when it expires.
 _Avoid_: Prompt, ask, interrupt, HITL request
 
 **Parked run**:
@@ -67,7 +67,7 @@ A standing goal the agent pursues across many **Runs**. It has a status, a progr
 _Avoid_: Goal, task, mission, target
 
 **Budget**:
-A limit on what the agent may spend: turns, cost or time for one **Run**, or cost per day for the agent, an **Objective** or a schedule. An agent has no daily **Budget** until one is configured. Reaching a **Budget** stops or defers work.
+A limit on what the agent may spend in one **Run**: turns, cost or time. Reaching a **Budget** stops the **Run**. A per-day cap is a later feature.
 _Avoid_: Quota, limit, cap (as nouns for the concept)
 
 **Outcome**:
@@ -75,7 +75,7 @@ How a **Run** ended, from a person's point of view: nothing to report, a report,
 _Avoid_: Status, response
 
 **Result**:
-The machine-readable terminal record of a **Work item**: status, **Outcome**, typed fields, trust, signed provenance and artefact links. Orchestrators branch on it.
+The machine-readable terminal record of a **Work item**: status, **Outcome**, typed fields, trust and artefact links. Orchestrators branch on it. Erasing a **Result** leaves an erased form that keeps only its identifiers, status and erasure time.
 _Avoid_: Response, output
 
 **Sub-run**:
@@ -93,6 +93,9 @@ A per-**Work item** counter that increases at every change of ownership. Every r
 **Suspect**:
 A **Work item** that was running when an **Incarnation** died uncleanly and has not yet survived a solo resumption.
 
+**Recovery claim**:
+What an **Incarnation** takes when it registers: it becomes the new owner of the **Work item**, the **Epoch** increases by one and the item is `recovering`. Only repair entries (interrupted tool results, the recovery marker) may be written until the item moves to `running` or `blocked`.
+
 **Runtime environment**:
 An isolated container in which part of an agent runs: the **Harness** container, or a **Tool runner**. Neither holds effect credentials or has general internet access.
 _Avoid_: Runtime (on its own), sandbox, pod, host
@@ -102,14 +105,14 @@ The container, one per **Slot**, that executes every untrusted process or file o
 _Avoid_: Sandbox, subprocess
 
 **Slot**:
-One **Tool runner** with its own **Scratch area** and its own link to the **Broker**. A **Run** is bound to one **Slot** while it executes tools.
+One **Tool runner** with its own **Scratch area**, its own **Private areas** and its own link to the **Broker**. A **Run** is bound to one **Slot** while it executes tools.
 
-**Workspace area**:
-A persistent, named directory declared per agent (for example a repository clone). A **Run** attaches to it on demand, one writer at a time, and what it reads from it is recorded as provenance.
-_Avoid_: Volume, workspace (on its own)
+**Private area**:
+A persistent, named directory declared in `agent.yaml` (for example a repository clone) and instantiated once per **Slot**. It persists across that **Slot**'s **Runs** and is never shared with another **Slot**.
+_Avoid_: Workspace area, shared area, volume
 
 **Scratch area**:
-The per-**Run** workspace: empty at the start of the **Run** and deleted after it.
+The per-**Run** workspace: empty at the start of the **Run**, renamed aside inside the **Slot** volume when it ends and deleted after 24 hours. It is not backed up.
 
 ### Trust and egress
 
@@ -118,37 +121,41 @@ How far a piece of content or its origin is trusted: operator, user or external.
 _Avoid_: Trust label, privilege, clearance
 
 **Exposure**:
-A per-**Run** level, derived by the **Data layer**: the lowest **Trust level** among everything delivered to the **Run**. It never changes tools and does not decide whether a credentialed action asks; it labels external-derived **Memory**, sets the trust of signed **Results** and is shown to approvers. It cannot be lowered by the **Run**.
+A per-**Run** level, derived by the **Data layer**: the lowest **Trust level** among everything delivered to the **Run**. It never changes tools and does not decide whether a credentialed action asks; it labels external-derived **Memory**, sets the trust of **Results** and is shown to approvers. It cannot be lowered by the **Run**.
 _Avoid_: Taint
 
 **Effect class**:
-What a tool call can change: nothing (read), only the workspace, the agent's own **Memory** (memory), the outside world (external), or something irreversible (destructive). A tool also declares whether its arguments or data leave the host (the egress flag). Approval rules are written against effect classes. Every credentialed action asks for approval unless a destination's `auto_effects` lists it; `auto_effects` is empty by default and an approver can add an effect with "always allow", never a destructive one while `egress.always_allow_forbidden` lists it (default `[destructive]`).
+What a tool call can change: nothing (read), only the workspace, the agent's own **Memory** (memory), the outside world (external), or something irreversible (destructive). A tool also declares whether its arguments or data leave the host (the egress flag). Approval rules are written against effect classes. Every credentialed action asks for approval unless a destination's `auto_effects` lists it; `auto_effects` is empty by default and an approver can add an effect shape (destination and effect class) with "always allow", never a destructive one while `egress.always_allow_forbidden` lists it (default `[destructive]`).
 _Avoid_: Risk level, permission level, tool category
 
 **Sink**:
 Any place where data or effects leave the agent's boundary: a **Broker** request, a **Channel** delivery, a **Result** report or a **Human request** notification. Trust is enforced at **Sinks**.
 
 **Broker**:
-The **Platform** component that is the only network route of a **Tool runner**, holds every effect credential and injects it, and applies each agent's **Destination allowlist** to every request. It is also called the egress broker.
+The **Platform** component that is the only network route of a **Tool runner**, holds every effect credential and injects it, and applies each agent's **Destination allowlist** to every request. It also runs the **Delivery module**. It is also called the egress broker.
 _Avoid_: Proxy (on its own), gateway
+
+**Broker adapter**:
+The **Broker** component that understands one kind of destination (git, a JSON API, a package registry), translates a tool call into the outbound request and derives its **Canonical operation**.
+_Avoid_: Connector, integration
 
 **Destination allowlist**:
 The operator-owned, per-agent list of hosts and destinations (a git organisation, a chat channel, a callback path) that the **Broker** may reach, each with the effects that need no approval.
 _Avoid_: Whitelist, egress policy
 
+**Canonical operation**:
+The method, URL and canonical body (or git ref and commit) of one outbound request, derived by a **Broker adapter** from the stored tool arguments. Its digest is what an approval binds.
+
 **Permit**:
-A short-lived server-side record that lets the **Broker** perform one approved effect. It is created when an approval is consumed.
+A short-lived server-side record that lets the **Broker** perform one approved effect. It carries the digest of the **Canonical operation**, and the **Broker** refuses a request whose recomputed digest differs.
 
 **Ceiling**:
-The highest **Trust level** an ingress credential may stamp on a **Trigger**.
-
-**Attestation**:
-A signature by the **Data layer** over a **Result**'s trust and content digests, which the agent's runtime cannot produce. A receiving agent takes the minimum of it and the ingress **Ceiling**.
+The highest **Trust level** a credential may stamp on a **Trigger**. A **Trigger** part that names a stored **Result** by reference is stamped with the lower of that **Result**'s stored trust and the **Ceiling**.
 
 ### Memory
 
 **Memory**:
-What the agent has learned across **Sessions**: curated, revisable knowledge, each piece traceable to the **Session** entries it came from and labelled with its **Trust level**. **Memory** derived from external content is kept and shown quoted as data, and counts towards the reading **Run**'s **Exposure**. **Sessions** are the evidence; **Memory** can be re-derived from them.
+What the agent has learned across **Sessions**: curated, revisable knowledge, each piece traceable to the **Session** entries it came from and tagged with its **Trust level**. **Memory** derived from external content is kept and shown quoted as data, and counts towards the reading **Run**'s **Exposure**. **Sessions** are the evidence; **Memory** can be re-derived from them.
 _Avoid_: Knowledge base, context, history, recall
 
 **Run note**:
@@ -167,10 +174,16 @@ _Avoid_: Summary, insight, belief, mental model
 A person, organisation, system or thing that **Facts** are about, recognised as the same one across different names. **Entities** link **Facts** together.
 _Avoid_: Node, subject (except as a **Memory** scope), object
 
+**Read set**:
+The Memory item IDs and **Session** entry IDs the data service served to one **Run** through retrieval and `search_sessions`, plus the **Run**'s own **Session**. An erasure uses it to find the **Runs** that saw the erased content.
+
+**Erasure fence**:
+The flag an erasure sets on every non-terminal **Run** whose **Read set** or **Session** includes erased items. A fenced **Run** can no longer write a **Result**, start a journal record or obtain a **Permit**, and is cancelled.
+
 ### Data platform and operations
 
 **Platform**:
-The shared deployment of the **Data layer** and its companions that serves every agent of a factory: **Ingress gateway**, data service, **Delivery worker**, **Broker**, database server and backup.
+The shared deployment of the **Data layer** and its companions that serves every agent of a factory: data service, **Broker**, database server and backup.
 _Avoid_: Data plane, backend
 
 **Data layer**:
@@ -181,35 +194,29 @@ _Avoid_: Database, store, backend, persistence layer
 An explicit permission for one credential to read or write something in the **Data layer**, such as a **Memory** scope, its **Sessions**, a blob area or a document store. Nothing is allowed without one.
 _Avoid_: Permission, role, ACL, access
 
-**Ingress gateway**:
-The **Platform** entry point through which **Triggers** reach an agent, authenticated by an ingress credential with a trust **Ceiling**.
-
-**Delivery worker**:
-The **Platform** process that sends **Results** to **Callbacks** and **Channel** deliveries, retrying until acknowledged.
+**Delivery module**:
+The part of the **Broker** process that sends **Results** to **Callbacks** and **Channel** deliveries, retrying until acknowledged or the 72-hour delivery window ends.
 
 **Callback**:
-An operator-registered HTTPS destination to which the **Delivery worker** posts signed **Results**.
+An operator-registered HTTPS destination to which the **Delivery module** posts **Results**, signed as Standard Webhooks.
 _Avoid_: Webhook (on its own)
 
+**Result cursor generation**:
+The `generation` half of a **Result** cursor `(generation, seq)`. It is the Postgres timeline ID, which every restore to a point in time increases; a client presenting an older generation gets `409 cursor_generation_stale`, re-reads from the start and dedupes by `result_id`.
+
 **Operator principal**:
-A named person known to the **Platform**, with roles per agent. Approvals, promotions and config changes are recorded against an **Operator principal**.
+A named person known to the **Platform**, with one of three fixed roles per agent: `viewer`, `approver` or `admin`. Approvals, erasures (which need `admin`) and config changes are recorded against an **Operator principal**.
 _Avoid_: Admin, operator account
 
 **Service credential**:
-A credential held by a system (the orchestrator, a connector) with scoped roles. It can never approve a **Human request**.
+A credential held by a system (the orchestrator or a script) with scoped rights. It can never approve a **Human request**.
 _Avoid_: API key, bot account
 
 **Relay**:
 A credentialed integration that fronts people, such as a chat app, and may assert an end user's identity within bounds the operator fixed.
 
-**Checkpoint**:
-A fleet-wide consistent point in time from which the **Platform** can be restored.
-
 **Recovery mode**:
-The fail-closed state an agent is in after a restore or import until an operator opens it.
+The fail-closed state an agent is in after a restore or import until an operator opens it. Every unfinished **Work item** is blocked and **Private areas** are wiped and re-created.
 
 **Ledger**:
-The append-only, hash-chained record kept outside the databases that survives a restore.
-
-**Lineage ID**:
-An identifier carried by **Results**, artefacts and **Work items** that records which derived content descends from which source, so an erasure can follow it across agents.
+The append-only, hash-chained record of erasures and security events, kept outside the databases so that erasures are re-applied after a restore.

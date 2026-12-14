@@ -1,10 +1,10 @@
 # Trust, approval and egress
 
-Design for how an always-on agent decides what it may send where, who must approve, how trust crosses agents, and how credentialed network effects are enforced when the runtime itself is untrusted. It closes the round-1 trust findings and the round-2 findings FB2-01 to FB2-04 and CX2-02 under [ADR-0015](../adr/0015-load-target-team-tier-external-orchestration.md) and the maintainer decisions listed in [§0.2](#02-adopted-decisions), which are recorded in [ADR-0016](../adr/0016-trust-gates-sinks-provenance-on-every-entry.md) and [ADR-0017](../adr/0017-brokered-egress-credential-broker-no-general-internet.md). Terms in **bold** are defined in [GLOSSARY.md](../../GLOSSARY.md); terms new to this document are defined in [§0.4](#04-new-terms). Round-1 conditions are those recorded in the [rebuttal ledger](../reviews/rebuttal-ledger.md); round-2 findings are in [codex-critique-2.md](../reviews/codex-critique-2.md) (CX2-) and [fable-critique-2.md](../reviews/fable-critique-2.md) (FB2-).
+Design for how an always-on agent decides what it may send where, who must approve, how trust crosses agents, and how credentialed network effects are enforced when the runtime itself is untrusted. The decisions are in [§0.2](#02-adopted-decisions) and are recorded in [ADR-0016](../adr/0016-trust-gates-sinks-provenance-on-every-entry.md) and [ADR-0017](../adr/0017-brokered-egress-credential-broker-no-general-internet.md). Terms in **bold** are defined in [GLOSSARY.md](../../GLOSSARY.md); terms new to this document are defined in [§0.4](#04-new-terms).
 
 Nothing here is implemented. Names of tables, endpoints, files and metrics are indicative; the owner of each component finalises them in code. Numbers marked *proposal* are defaults to be confirmed by the capacity model and the load test. External facts were checked against the sources in [§11](#11-external-facts-relied-on); statements not checked against a primary source are tagged **[INFERENCE]** and are named acceptance tests in [§10](#10-acceptance-tests).
 
-Companion designs: [execution.md](execution.md) (tool runner, journal, Parked runs), [memory.md](memory.md) (provenance capture, confidentiality, deletion), [operations.md](operations.md) (scrubbing, MCP declarations, PKI, credentials), [orchestration-and-operators.md](orchestration-and-operators.md) (Results and attestations on the wire, operator principals, Human requests) and [data-platform.md](data-platform.md) (topology A: one data service routing by agent credential, one Postgres with a database per agent behind a pooler; what this design needs from it is in [§9.1](#91-what-this-design-needs-from-the-data-platform)).
+Companion designs: [execution.md](execution.md) (tool runner, journal, Parked runs), [memory.md](memory.md) (provenance capture, the `forget` rule, deletion), [operations.md](operations.md) (scrubbing, tool declarations, credentials), [orchestration-and-operators.md](orchestration-and-operators.md) (Results and `attested_result` parts on the wire, operator principals, Human requests) and [data-platform.md](data-platform.md) (one data service routing by agent credential, one Postgres with a database per agent; what this design needs from it is in [§9.1](#91-what-this-design-needs-from-the-data-platform)).
 
 ## Contents
 
@@ -14,14 +14,13 @@ Companion designs: [execution.md](execution.md) (tool runner, journal, Parked ru
 3. [Approvals and their binding](#3-approvals-and-their-binding)
 4. [Trust across agents](#4-trust-across-agents)
 5. [The egress broker](#5-the-egress-broker)
-6. [MCP servers](#6-mcp-servers)
+6. [Later: MCP](#6-later-mcp)
 7. [Memory implications](#7-memory-implications)
 8. [Approval volume: metric and load test](#8-approval-volume-metric-and-load-test)
-9. [Interfaces, edits to other documents, parameters](#9-interfaces-edits-to-other-documents-parameters)
+9. [Interfaces and parameters](#9-interfaces-and-parameters)
 10. [Acceptance tests](#10-acceptance-tests)
 11. [External facts relied on](#11-external-facts-relied-on)
-12. [Findings closed](#12-findings-closed)
-13. [Decisions applied and remaining open items](#13-decisions-applied-and-remaining-open-items)
+12. [Open items](#12-open-items)
 
 ---
 
@@ -32,72 +31,72 @@ Companion designs: [execution.md](execution.md) (tool runner, journal, Parked ru
 | § | Area | Not owned here |
 |---|---|---|
 | 1 | What provenance is stamped, by whom, and the Run-level *exposure* derived from it | Capture of per-entry provenance in Memory items (memory.md MEM-8.1, which this design reuses) |
-| 2 | Destination allowlists, effect classes with egress, the sink decision table, Channel deliveries and Outcome reports as sinks | Delivery policy per Outcome kind ([orchestration-and-operators.md §4.10](orchestration-and-operators.md#410-relation-to-human-notification-policy)); intake rules ([orchestration-and-operators.md §2](orchestration-and-operators.md#2-trigger-api), [execution.md §4.4](execution.md#44-bounded-queue-rejection-ttl-schedule-firings-fb-22)) |
-| 3 | What an approval binds, who enforces it, argument display, immutable file snapshots, "allow once" and "always allow" | The Human-request state machine and Parked runs ([execution.md §6](execution.md#6-parked-runs)); who may approve ([orchestration-and-operators.md §8](orchestration-and-operators.md#8-operators-service-credentials-and-relays)) |
-| 4 | Ceilings per ingress credential, the minimum rule, what the attestation's trust claim means and who holds its key, credential separation | The attestation's wire format and its verification at intake ([orchestration-and-operators.md §6](orchestration-and-operators.md#6-trust-across-agents)); principals and relays ([§8 there](orchestration-and-operators.md#8-operators-service-credentials-and-relays)) |
-| 5 | The egress broker, its credential store, request log, journal and idempotency interplay, failure modes | Postgres topology, backup and restore ([data-platform.md](data-platform.md)) |
-| 6 | Sandboxed stdio MCP servers, brokered remote MCP servers, declaration binding | The declaration record and definition hash (operations.md §5, which this design extends) |
-| 7 | How Memory shows and restricts external-derived content | Memory schema and deletion (memory.md) |
+| 2 | Destination allowlists, effect classes with egress, the sink decision table, and the rule that authenticated outbox deliveries are outside it | Delivery policy per Outcome kind ([orchestration-and-operators.md §4.10](orchestration-and-operators.md#410-relation-to-human-notification-policy)); intake rules ([orchestration-and-operators.md §2](orchestration-and-operators.md#2-trigger-api)) |
+| 3 | What an approval binds (including the exact outbound operation), who enforces it, argument display, immutable file snapshots, "allow once" and "always allow" | The Human-request state machine and Parked runs (execution.md); who may approve ([orchestration-and-operators.md §8](orchestration-and-operators.md#8-operators-service-credentials-and-relays)) |
+| 4 | Ceilings per ingress credential, the minimum rule, what the trust of a referenced Result means, credential separation | The `attested_result` part's wire form and its resolution at intake ([orchestration-and-operators.md §6](orchestration-and-operators.md#6-trust-across-agents)); principals and relays ([§8 there](orchestration-and-operators.md#8-operators-service-credentials-and-relays)) |
+| 5 | The egress broker, its credential store, slot egress configuration, request log, journal and idempotency interplay, failure modes | Postgres topology, backup and restore, TLS policy ([data-platform.md](data-platform.md)) |
+| 6 | The chosen shape of MCP when it is built (Later) | |
+| 7 | How Memory shows and restricts external-derived content | Memory schema, the `forget` rule and deletion (memory.md) |
 | 8 | The approvals-per-agent-per-day metric and how the load test measures it | The load test harness itself (roadmap M7) |
 
 ### 0.2 Adopted decisions
 
-Items 1 to 4 were taken by the maintainer after the second review and are adopted here without change. Items 5 to 7 are later decisions that refine them and win where they differ.
+1. **Trust model A.** Provenance is stamped on every Session entry everywhere, but low trust does not by itself block a tool. Gating happens at **sinks**: per-agent operator allowlists of destinations (orchestrator callback, git organisation, Slack channel, registries). Reads from allowlisted sources pass. Every credentialed action that is not listed in the destination's `auto_effects` asks for human approval, whether or not the Run has seen external content; sending to a destination that is not on the allowlist is refused or asked per [§2.2](#22-two-layers-reachable-hosts-and-destination-entries). External-derived Memory is labelled and quoted as data, not hidden. Approvals per agent per day (target: under 5 in steady state) is a design metric measured in the load test.
+2. **Trust across agents.** A trust ceiling per ingress credential (the orchestrator defaults to `external`). Each Result stores a maximum trust computed by the data service. A Trigger that references a Result (`attested_result`: `{agent, result_id}`) is stamped from the stored Result, which the data service resolves itself; the receiver takes the minimum of the stored trust and the submitting credential's ceiling. Triggers can only declare lower trust. The orchestrator's routing credential is separate from operator authority. There are no signed attestations; cross-platform provenance is Later ([§4.5](#45-cross-platform-provenance-later)).
+3. **Egress and credentials.** An egress proxy with a credential broker, part of the data platform. The tool runner's only network route is the broker, which allows only per-agent allowlisted destinations. Credentials are injected by the broker; neither the tool runner nor the Harness holds effect credentials (the Harness keeps only its model-provider key and data-service token). The broker refuses credentialed effects that need approval unless a matching consumed approval exists; reads from allowlisted sources pass; every request is logged against the Run. "No general internet access" is the invariant ([ADR-0017](../adr/0017-brokered-egress-credential-broker-no-general-internet.md)).
+4. **Topology A.** One data service routing by agent credential; one Postgres with a database per agent.
+5. **`auto_effects` is empty by default; every credentialed action not in it asks.** It is configurable per destination, but until an operator chooses otherwise every credentialed action asks for human approval, regardless of whether the Run has seen external content (exposure does not decide whether to ask). The approval offers "allow once" (the intended default: one permit) or "always allow", which adds that effect shape to the destination's `auto_effects` in the operator-owned egress config, a versioned, audited change made by the approving operator principal. "Always allow" is never offered for classes in `egress.always_allow_forbidden` (default `[destructive]`), and a relay can only allow once ([§3.9](#39-allow-once-and-always-allow)). Approvals will be higher at first and fall as operators choose "always allow" ([§8](#8-approval-volume-metric-and-load-test)).
+6. **An approval binds the exact outbound operation** ([§3.10](#310-exact-operation-binding)): the broker derives the canonical operation when approval is requested and refuses any request whose recomputed digest differs.
+7. **Triggers come only from the orchestrator and from `ao run`.** There are no built-in inbound adapters and no connector containers; webhook and polling sources (GitHub, Slack, email) are handled by the orchestrator, which calls the data service's intake listener on the orchestrator network. Per-credential trust ceilings stay.
+8. **Delivery runs in the broker process** as a separately scheduled, bounded module that holds the callbacks' signing secrets. Authenticated outbox delivery is not subject to the tool sink rules ([§2.7](#27-channel-deliveries-and-outcome-reports)).
+9. **No internal PKI or TLS on single-host Compose.** TLS is required on every connection that crosses a host boundary and on all traffic to providers and upstreams ([§5.2](#52-network-design)). The default Harness route profile is `broker_tunnel` ([§5.11](#511-harness-egress-confinement)).
+10. **MCP is Later** ([§6](#6-later-mcp)).
 
-1. **Trust model A.** Provenance is stamped on every Session entry everywhere, but low trust does not by itself block a tool. Gating happens at **sinks**: per-agent operator allowlists of destinations (orchestrator callback, git organisation, Slack channel, registries). Reads from allowlisted sources pass. Every credentialed action that is not listed in the destination's `auto_effects` asks for human approval, whether or not the Run has seen external content; sending to a destination that is not on the allowlist is refused or asked per [§2.2](#22-two-layers-reachable-hosts-and-destination-entries). External-derived Memory is labelled and quoted as data, not hidden. Approvals per agent per day (target: under 5 in steady state) is a design metric measured in the load test. This replaces the scalar effective-trust taint (FB2-01).
-2. **Trust across agents.** A trust ceiling per ingress credential (the orchestrator defaults to `external`). Outcomes carry provenance and a maximum trust signed by the producing agent's data platform. The receiver takes the minimum of the signed trust and the forwarding credential's ceiling. Triggers can only declare lower trust. The orchestrator's routing credential is separate from operator authority (CX2-02, FB2-02).
-3. **Egress and credentials.** An egress proxy with a credential broker, part of the data platform. The tool runner's only network route is the broker, which allows only per-agent allowlisted destinations. Credentials are injected by the broker; neither the tool runner nor the Harness holds effect credentials (the Harness keeps only its model-provider key and data-service token). The broker refuses credentialed effects that need approval unless a matching consumed approval exists; reads from allowlisted sources pass; every request is logged against the Run. stdio MCP servers run in their own sandboxed containers under the same egress rule; remote MCP servers are reached through the broker. ADR-0008 is reworded to "no general internet access" ([ADR-0017](../adr/0017-brokered-egress-credential-broker-no-general-internet.md); FB2-03, FB2-04).
-4. **Topology A.** One data service routing by agent credential; one Postgres with a database per agent behind a pooler.
-5. **`auto_effects` is empty by default; every credentialed action not in it asks.** It is configurable per destination, but until an operator chooses otherwise every credentialed action asks for human approval, regardless of whether the Run has seen external content (exposure no longer decides whether to ask). The approval offers "allow once" (the intended default: one permit) or "always allow", which adds that effect to the destination's `auto_effects` in the operator-owned egress config, a versioned, audited change made by the approving operator principal. "Always allow" is never offered for classes in `egress.always_allow_forbidden` (default `[destructive]`), and a relay can only allow once ([§3.9](#39-allow-once-and-always-allow)). Approvals will be higher at first and fall as operators choose "always allow" ([§8](#8-approval-volume-metric-and-load-test)).
-6. **Technical decisions taken during integration.** The `CONNECT` request line on the isolated internal network is cleartext, an accepted exception to "TLS on every connection" (the TLS inside the tunnel is end to end; [§5.2](#52-network-design)). The default Harness route profile is `broker_tunnel` ([§5.11](#511-harness-egress-confinement)).
-7. **Inbound Channels.** Webhook-style sources run as adapters in the ingress gateway, with signing secrets held by the platform; polling sources run as connector containers beside the gateway, with credentials from the broker, submitting Triggers through an ingress credential with a ceiling ([data-platform.md §3](data-platform.md#3-ingress-separation)). The Harness has no inbound Channel.
-
-Already adopted earlier and relied on: the tool runner is Docker-only with no network by default and no credentials (decision 6, execution.md §1); approvals are answered only through an operator surface whose credentials the runtime never holds (decision 5, FB-02); secrets are scrubbed before the model sees them and before storage (decision 8, operations.md §4); declarations are operator-owned and bound to a definition hash (operations.md §5).
+Already adopted elsewhere and relied on: the tool runner is Docker-only with no network by default and no credentials (execution.md); approvals are answered only through an operator surface whose credentials the runtime never holds; secrets are scrubbed before the model sees them and before storage (operations.md §4); declarations are operator-owned and bound to a definition hash (operations.md §5).
 
 ### 0.3 Threat model
 
 | # | Adversary | Capability assumed | Defended here |
 |---|---|---|---|
-| A1 | **Content adversary** (prompt injection) | Controls text the model reads: issues, mail, web pages, repository files, MCP results, Memory it planted earlier. Cannot run code outside the model's tool calls | Yes. Sink gating, approvals, quoting, exposure |
+| A1 | **Content adversary** (prompt injection) | Controls text the model reads: issues, mail, web pages, repository files, Memory it planted earlier. Cannot run code outside the model's tool calls | Yes. Sink gating, approvals, quoting, exposure |
 | A2 | **Untrusted runtime** | A bug or compromise in the Harness process or an Extension: arbitrary code in the Harness container, holding the model-provider key and data-service token | Partly, by design: effect credentials and approval consumption sit outside the Harness ([§0.5](#05-what-a-compromised-harness-can-and-cannot-do)) |
 | A3 | **Compromised tool runner** | Arbitrary code as the slot's tool uid, including attacker-chosen credentials and URLs inside a command | Yes: no credentials, one route (the broker), per-request authorisation |
-| A4 | **Hostile or drifting MCP server** | A stdio or remote server returns hostile results or changes its tool definitions | Yes: sandbox, pins, hashes, brokered egress |
-| A5 | **Compromised orchestrator credential** | Can submit Triggers and read Outcomes as the routing credential | Yes: ceiling, no approval or deploy authority |
-| A6 | **Malicious operator, compromised data platform, host or kernel** | Full control | No. The data platform and the operator surface are the trusted computing base ([§0.5](#05-what-a-compromised-harness-can-and-cannot-do)) |
+| A4 | **Compromised orchestrator credential** | Can submit Triggers and read Outcomes as the routing credential | Yes: ceiling, no approval or deploy authority |
+| A5 | **Malicious operator, compromised data platform, host or kernel** | Full control | No. The data platform and the operator surface are the trusted computing base ([§0.5](#05-what-a-compromised-harness-can-and-cannot-do)) |
 
 The orchestrator itself is *inside* the trusted computing base for routing (it decides which agent sees which Trigger and holds routing credentials for all agents) but *outside* it for content and authority: it can cause work at the credential's ceiling and read Outcomes, nothing more ([§4.6](#46-credential-separation-and-the-orchestrators-place)).
 
 ### 0.4 New terms
 
-The glossary carries **Exposure**, **Sink**, **Broker**, **Destination allowlist**, **Permit**, **Ceiling** and **Attestation**; the other terms are used in this document.
+The glossary carries **Exposure**, **Sink**, **Broker**, **Destination allowlist**, **Permit** and **Ceiling**; the other terms are used in this document.
 
 | Term | Meaning |
 |---|---|
-| **Exposure** | A per-Run, monotone, server-derived level: the lowest **Trust level** among everything the data platform delivered to the Run (the Work item's ingress trust, broker responses, Memory reads, bound workspace areas). It never removes a tool and never decides whether a credentialed action asks (that is `auto_effects`, [§2.5](#25-the-decision-table)); it is recorded and governs Memory labelling, the `forget` rule and attestation trust. It replaces the effective-trust taint |
+| **Exposure** | A per-Run, monotone, server-derived level: the lowest **Trust level** among everything the data platform delivered to the Run (the Work item's ingress trust, broker responses, Memory reads, bound workspace areas). It never removes a tool and never decides whether a credentialed action asks (that is `auto_effects`, [§2.5](#25-the-decision-table)); it is recorded and governs Memory labelling, the `forget` rule and the trust stored on the Run's Result |
 | **Sink** | Any place where data or effects leave the agent's boundary: a broker request, a Channel delivery, an Outcome report, a Human-request notification |
-| **Egress broker** (**broker**) | The data-platform component that is the only network route of the tool runner and MCP hosts, holds all effect credentials, injects them, and enforces sink rules per request |
+| **Egress broker** (**broker**) | The data-platform component that is the only network route of the tool runner, holds all effect credentials, injects them, enforces sink rules per request, and hosts the delivery module |
 | **Destination entry** | One operator-declared destination identifier for an agent (a git organisation, a Slack channel, a callback path) with the effects that need no approval |
 | **Effect request** | A broker request whose class is `external` or `destructive` (not `read`) |
-| **Permit** | A short-lived, scoped, server-side record created when a journal `start` consumes an approval. The broker allows an effect request that needs approval only against an active permit |
+| **Permit** | A short-lived, scoped, server-side record created when a journal `start` consumes an approval. It carries the expected operation digest. The broker allows an effect request that needs approval only against an active permit whose digest matches the request |
+| **Canonical operation** | The method, URL and canonical body (or git ref and commit) of the outbound request an approval authorises, derived by the broker's adapter from the stored tool arguments ([§3.10](#310-exact-operation-binding)) |
 | **Ceiling** | The highest **Trust level** an ingress credential may stamp |
-| **Attestation** | A signature by the producing agent's data platform over a Result's trust, exposure sources and content digests, which the agent's runtime cannot produce. Its wire format and verification at intake are in [orchestration-and-operators.md §6](orchestration-and-operators.md#6-trust-across-agents); this document defines what its trust claim means and who holds the key ([§4.4](#44-the-attestation), [§4.5](#45-key-management-in-the-data-platform)) |
 
 ### 0.5 What a compromised Harness can and cannot do
 
-This table is the reason approvals and credentials moved out of the Harness (FB2-04). It states what the design guarantees against A2. "Cannot" rows are acceptance tests T1 to T6.
+This table is the reason approvals and credentials live outside the Harness. It states what the design guarantees against A2. "Cannot" rows are acceptance tests T1 to T6.
 
 | Capability | Compromised Harness |
 |---|---|
-| Hold or read an effect credential (git, registry, Slack, MCP tokens) | **Cannot.** It holds the model-provider key and its data-service token only |
+| Hold or read an effect credential (git, registry, Slack tokens) | **Cannot.** It holds the model-provider key and its data-service token only |
 | Perform an effect on an allowlisted destination within that entry's `auto_effects` | **Can.** That is what the allowlist authorises. Keep entries narrow ([§2.3](#23-the-allowlist-format)) |
-| Perform an effect that needs approval without one | **Cannot.** The broker needs a permit; a permit exists only after the data platform consumed an answered approval bound to the call's argument hash |
-| Widen a permit, or obtain one for different arguments | **Cannot.** Scope comes from the operator's declaration, not from the request; the hash must match |
+| Perform an effect that needs approval without one | **Cannot.** The broker needs a permit; a permit exists only after the data platform consumed an answered approval bound to the call's arguments and its exact outbound operation |
+| Widen a permit, or obtain one for a different operation | **Cannot.** Scope comes from the operator's declaration, not from the request; the operation digest must match |
 | Answer or forge an approval | **Cannot.** Answers need operator credentials it never holds |
-| Hide that the Run saw external content | **Cannot**, for content that reached the Run through ingress, the broker, Memory reads or a labelled workspace area: exposure is derived where the platform observes it ([§1.4](#14-exposure)). Extension code is trusted in-process code and outside this guarantee ([ADR-0018](../adr/0018-one-data-platform-per-factory.md)), but under the default route profile it has no network route except the broker's either |
-| Sign provenance, raise a ceiling, edit the egress policy or declarations | **Cannot.** Keys and policy are held by the data platform and the operator |
+| Hide that the Run saw external content | **Cannot**, for content that reached the Run through intake, the broker, Memory reads or a labelled workspace area: exposure is derived where the platform observes it ([§1.4](#14-exposure)). Extension code is trusted in-process code and outside this guarantee ([ADR-0018](../adr/0018-one-data-platform-per-factory.md)), but under the default route profile it has no network route except the broker's either |
+| Raise a ceiling, set a Result's trust, edit the egress policy or declarations | **Cannot.** Policy is held by the data platform and the operator |
 | Reach a host not on the network allowlist | **Cannot**, when the Harness runs with the default route profile `broker_tunnel` ([§5.11](#511-harness-egress-confinement)). With `direct` it can reach any host but still holds no effect credential |
 | Exfiltrate the agent's own data | **Can**, to any allowlisted sink within `auto_effects`, to the model provider, and (profile `direct` only) anywhere. This is the residual risk; it is why allowlists are per agent and narrow |
-| Spend the model budget | **Can**, up to the provider-side limits and the reservation caps (operations.md §1) |
+| Spend the model budget | **Can**, up to the provider-side limits and the reservation caps (operations.md) |
 
 ---
 
@@ -108,12 +107,12 @@ This table is the reason approvals and credentials moved out of the Harness (FB2
 | Object | Stamp | Section |
 |---|---|---|
 | **Session** entry | `origin` (kind, source reference, ingress source and credential, work item, run, `trust_at_ingress`, context pointer, Memory read ids): the structure in memory.md MEM-8.1, unchanged | [§1.2](#12-who-stamps-what) |
-| Work item | `ingress_envelope` (credential id, `trust_ceiling`, `declared_trust`, verified upstream tokens, resulting `trust_in`) | [§4.3](#43-intake-stamping-and-the-minimum-rule) |
+| Work item | `ingress_envelope` (credential id, `trust_ceiling`, `declared_trust`, resolved Result references, resulting `trust_in`) | [§4.3](#43-intake-stamping-and-the-minimum-rule) |
 | Run | `exposure` (level, sources, first marked at) | [§1.4](#14-exposure) |
 | Memory item (Fact, Observation, Run note) | `trust`, derived from its sources and capped by the Work item's ceiling (memory.md MEM-8.1) | [§7](#7-memory-implications) |
 | Objective checklist entry | the writer's provenance (memory.md MEM-8.3), unchanged: entries are rendered as labelled data blocks, never as instructions | [§7.7](#77-objective-checklists-and-objective-creation) |
-| Broker request | Run, epoch, journal key, destination entry, class, decision and reason, permit | [§5.7](#57-the-request-log) |
-| Outcome (in the Result) | `trust` (the maximum trust) and an exposure summary in the signed attestation | [§4.4](#44-the-attestation) |
+| Broker request | Run, epoch, journal key, destination entry, class, decision and reason, permit, operation digest | [§5.7](#57-the-request-log) |
+| Result | `trust` (the maximum trust) and an exposure summary, stored by the data service | [§4.4](#44-result-trust-and-referenced-results) |
 
 ### 1.2 Who stamps what
 
@@ -121,20 +120,20 @@ The runtime is untrusted (A2), so each field has one authoritative stamper. The 
 
 | Field | Authority | The Harness's part |
 |---|---|---|
-| Ingress trust, ceiling, credential, source, declared trust, upstream token verification | Data service at intake, from the authenticated credential | None |
-| `origin.kind` for `operator_input`, `user_message`, `channel_inbound`, `schedule`, `import` | Data service, from the Work item row | None |
-| `trust_at_ingress` of a `tool_result` | Data service: `min(declared result_trust, Harness stamp)` where the declared value is looked up by `(server, tool, definition_hash)` in the operator's declarations (operations.md §5.2). An undeclared tool is `external` | Names the tool; may stamp lower |
+| Ingress trust, ceiling, credential, source, declared trust, resolved Result references | Data service at intake, from the authenticated credential | None |
+| `origin.kind` for `operator_input`, `user_message`, `schedule`, `import` | Data service, from the Work item row | None |
+| `trust_at_ingress` of a `tool_result` | Data service: `min(declared result_trust, Harness stamp)` where the declared value is looked up from the operator's tool declaration (operations.md §5.2). An undeclared tool is `external` | Names the tool; may stamp lower |
 | Exposure from a broker response | Broker, through the data service, in the same transaction as the request log row ([§5.6](#56-request-lifecycle)) | None |
 | Exposure from a Memory read | Data service, because it serves the read. The `trust_floor` and `seen_external` that Memory keeps per Run (memory.md MEM-8.2) are the Memory component of exposure, which the data service folds into `exposure_marks` | None |
-| Exposure from a workspace area | Data service at `bind`, from the operator's area labels (execution.md §2.2) | Names the area it binds |
+| Exposure from a workspace area | Data service at `bind`, from the operator's area labels (execution.md) | Names the area it binds |
 | `model_output` context pointers (`context_head_seq`, `memory_read_ids`) | Reported by the Harness, recorded by the data service, used for per-item Memory derivation only | Reports; **never used for exposure** ([§1.4](#14-exposure)) |
-| Outcome `max_trust` and token | Data service, signing with a key the Harness never holds | None |
+| A Result's `trust` | Data service, in the Work item's terminal transaction | None |
 
 Consequence: a lying Harness can understate the *context pointer* of an entry, which can make a derived Fact look less tainted in Memory, but it cannot reduce the Run's exposure, because exposure is the union of what the platform itself delivered, not what the Harness says it used.
 
 ### 1.3 Trust levels and the minimum algebra
 
-Levels, ordered: `operator > user > external`. `system` is used only for static text the data service writes (execution.md §6.4) and compares as `operator`. All combination is `min`; nothing in the system computes a `max` except the credential ceiling check (a stamp may not exceed it).
+Levels, ordered: `operator > user > external`. `system` is used only for static text the data service writes (execution.md) and compares as `operator`. All combination is `min`; nothing in the system computes a `max` except the credential ceiling check (a stamp may not exceed it).
 
 Meaning of each level is as in the glossary's **Trust level** and [ADR-0016](../adr/0016-trust-gates-sinks-provenance-on-every-entry.md): `operator` is the people who own the deployment, `user` is an authenticated person using a Channel, `external` is everything else (mail, issues, webhooks, fetched pages, repository content, other agents' output by default).
 
@@ -156,11 +155,11 @@ The **delivered set** is everything the data platform itself handed to or record
 
 - **Monotone.** Within a Run it only goes down. It is stored as `exposure_marks(run_id, seq, kind, source_ref, level, at)` plus a cached minimum on the Work item.
 - **Server-derived, not reported.** Items 1 to 5 are all observed by the data service or the broker. The Harness cannot lower exposure. It may add a mark (`mark_exposure(source)`, to be conservative); the platform takes the minimum.
-- **It never changes tool availability.** The tool list of a Run is fixed per Run, as FB-26 recommended; this keeps prompt caching stable and removes mid-Run policy changes.
-- **It is allowed to saturate.** A Run that checks out a repository is exposed from the first `bind`. This is harmless by construction: exposure does not decide whether a credentialed action asks (every one not in `auto_effects` asks, for a clean Run as much as an exposed one), and it does not gate Outcome reports to the allowlisted callback. FB2-01's failure scenario (every Outcome delivery an approval, Memory hidden from every reporting Run) cannot occur, because Outcome reports go to an allowlisted callback ([§2.7](#27-channel-deliveries-and-outcome-reports)) and Memory is shown quoted ([§7](#7-memory-implications)).
+- **It never changes tool availability.** The tool list of a Run is fixed per Run; this keeps prompt caching stable and removes mid-Run policy changes.
+- **It is allowed to saturate.** A Run that checks out a repository is exposed from the first `bind`. This is harmless by construction: exposure does not decide whether a credentialed action asks (every one not in `auto_effects` asks, for a clean Run as much as an exposed one), and it does not gate Outcome deliveries, which are outside the sink rules ([§2.7](#27-channel-deliveries-and-outcome-reports)). Memory is shown quoted, not hidden ([§7](#7-memory-implications)).
 - **Exposed flag.** A Run counts as **exposed** when `level < trust.gate_below`; the default is `user`, so `external` sets it. An operator who also distrusts `user` input (public chat) sets `gate_below: operator`. The flag labels what the Run writes to Memory ([§7.4](#74-writing)), is shown to approvers, and feeds metrics; it is not an input to the credentialed-action decision. This setting is operator-owned.
 
-**Where exposure is read:** Memory labelling and quoting ([§7](#7-memory-implications)), the `forget` rule ([§7.5](#75-forget-restrictions)), Outcome signing ([§4.4](#44-the-attestation)), and the approval request text ("why this needs approval" and what the Run has seen). It is not read to decide whether a credentialed action asks, on or off the allowlist.
+**Where exposure is read:** Memory labelling and quoting ([§7](#7-memory-implications)), the `forget` rule ([§7.5](#75-forget-restrictions)), the trust stored on the Run's Result ([§4.4](#44-result-trust-and-referenced-results)), and the approval request text ("why this needs approval" and what the Run has seen). It is not read to decide whether a credentialed action asks, on or off the allowlist.
 
 ### 1.5 How the model sees provenance
 
@@ -175,9 +174,9 @@ The **delivered set** is everything the data platform itself handed to or record
 | T-I1 | No exposure value, trust stamp or ceiling used in a decision comes from a Harness-supplied field unless it can only make the decision stricter | Data service clamps; contract tests |
 | T-I2 | Exposure is monotone within a Run and is computed from items the platform delivered | `exposure_marks` append-only |
 | T-I3 | Exposure never changes which tools a Run may call | Tool list fixed at Run start |
-| T-I4 | The Harness, tool runner and MCP hosts hold no effect credential | Secret inventory ([§5.5](#55-credential-store-and-injection)), tests T1 to T3 |
-| T-I5 | A credentialed effect that needs approval is forwarded only against an active permit | Broker ([§5.6](#56-request-lifecycle)) |
-| T-I6 | A signed `max_trust` is never higher than the Run's exposure-derived trust | Signing in the data service |
+| T-I4 | The Harness and tool runner hold no effect credential | Secret inventory ([§5.5](#55-credential-store-and-injection)), tests T1 to T3 |
+| T-I5 | A credentialed effect that needs approval is forwarded only against an active permit whose operation digest equals the digest of the request actually sent | Broker ([§5.6](#56-request-lifecycle), [§3.10](#310-exact-operation-binding)) |
+| T-I6 | A Result's stored `trust` is never higher than the Run's exposure-derived trust | Computed in the data service's terminal transaction |
 
 ---
 
@@ -187,11 +186,11 @@ The **delivered set** is everything the data platform itself handed to or record
 
 | # | Sink | Who sends | Passes through |
 |---|---|---|---|
-| S1 | Network requests of class-R processes (`git`, `pip`, `npm`, `curl` in the runner) | Tool runner slot | Broker |
-| S2 | Harness-side tool effects (remote MCP calls, Extension tools that call out, Slack or mail send tools) | Harness | Broker (the Harness has no other effect route) |
-| S3 | **Channel deliveries** to people and systems | Delivery worker (data platform); the Harness sends none itself | Broker |
-| S4 | **Outcome reports** (callback to the orchestrator, notification) | Delivery worker | Broker |
-| S5 | Human-request notifications to approvers | Delivery worker | Broker; recipients are operator-configured approver destinations |
+| S1 | Network requests of class-R processes (`git`, `pip`, `npm`, `curl` in the runner) | Tool runner slot | Broker, decision table ([§2.5](#25-the-decision-table)) |
+| S2 | Harness-side tool effects (Extension tools that call out, Slack or mail send tools) | Harness | Broker (the Harness has no other effect route), decision table |
+| S3 | **Channel deliveries** to people and systems | Delivery module (broker process); the Harness sends none itself | Outbox-row authorisation ([§2.7](#27-channel-deliveries-and-outcome-reports)) |
+| S4 | **Outcome reports** (callback to the orchestrator, notification) | Delivery module | Outbox-row authorisation |
+| S5 | Human-request notifications to approvers | Delivery module | Outbox-row authorisation; recipients are operator-configured approver destinations |
 
 The model provider and the data service are not sinks in this sense: prompts go to the provider by design, and the data service is the platform. Their routes are fixed by [§5.11](#511-harness-egress-confinement).
 
@@ -199,8 +198,8 @@ The model provider and the data service are not sinks in this sense: prompts go 
 
 ### 2.2 Two layers: reachable hosts and destination entries
 
-- **Layer 1, network (hard wall).** The operator lists the **hosts** the broker may reach for an agent (`github.com`, `registry.npmjs.org`, the orchestrator, `slack.com`, a private registry). A request to any other host is refused outright. There is no approval path, because widening it is a deployment change, not a Run's decision.
-- **Layer 2, destinations (the allowlist the maintainer's decision names).** Inside a reachable host, the operator lists **destination entries**: identifiers such as a git organisation prefix, a callback path, a Slack channel. Each entry says what may be read and which effects need no approval (`auto_effects`).
+- **Layer 1, network (hard wall).** The operator lists the **hosts** the broker may reach for an agent (`github.com`, `registry.npmjs.org`, the orchestrator, `slack.com`, a private registry). A request to any other host is refused outright. There is no approval path, because widening it is a deployment change, not a Run's decision. Layer 1 applies to deliveries as well.
+- **Layer 2, destinations (the allowlist).** Inside a reachable host, the operator lists **destination entries**: identifiers such as a git organisation prefix, a callback path, a Slack channel. Each entry says what may be read and which effects need no approval (`auto_effects`).
 
 An effect to an identifier that matches no entry (a different organisation on a reachable host, another Slack channel) is "sending elsewhere". It is never covered by `auto_effects`. For a host the operator has marked `off_list_effects: ask` it needs approval, whatever the Run's exposure; otherwise it is refused (default `refuse`, fail closed). The Run's exposure sources are shown to the approver.
 
@@ -230,13 +229,14 @@ hosts:                               # layer 1
     upstream: https://github.com
     adapter: git-smart-http          # also serves REST through a second host entry
     credential: gh-factory
-    mode: reverse                    # reverse | tunnel (tunnel: no credential, no inspection)
+    mode: reverse                    # reverse | tunnel (tunnel: no credential, no inspection, read-only hosts only, §5.12)
     off_list_effects: refuse         # refuse | ask
   github-api:
     upstream: https://api.github.com
     adapter: http
     credential: gh-factory
     mode: reverse
+    redirect_hosts: [objects.githubusercontent.com]   # redirects followed to these hosts only, without credentials (§5.4)
     classify:                        # request class; default: GET/HEAD read, POST/PUT/PATCH external, DELETE destructive
       - { method: PUT, path: "^/repos/[^/]+/[^/]+/pulls/\\d+/merge$", class: destructive }
   npmjs:
@@ -282,7 +282,7 @@ agents:
       - id: factory-callback
         host: orchestrator
         match: { path_prefix: "/webhook/factory-coder/" }
-        role: outcome_callback       # a registered callback's URL must fall under such an entry (§2.7); the role itself authorises the report (rule 9)
+        role: outcome_callback       # a registered callback's URL must fall under such an entry (§2.7); the role authorises the delivery, not a Run's own tool call
       - id: factory-slack
         host: slack
         match: { json_field: { pointer: "/channel", values: ["C0FACTORY1"] } }
@@ -299,28 +299,30 @@ Schema rules, enforced when `ao deploy` loads the file (reject, not warn):
 - `match` kinds are `path_prefix` (anchored; the broker normalises the path, rejects `..`, encoded slashes and duplicate slashes before matching), `json_field` (a JSON Pointer into a request body of at most 1 MiB with an allowed value list), and `host` (the whole host is one destination; stated as coarse in the entry's audit view). A host reached through a protocol the broker has no adapter for can only be matched at `host` granularity ([§5.4](#54-protocol-adapters)).
 - Every `credential` must name a record whose `account` the broker can verify; an unverifiable record is accepted only with `verify: none`, which makes all its approvals single-use and marks them "account unverified" ([§3.3](#33-account-and-deployment-identity)).
 - `off_list_effects: ask` is allowed only on hosts whose adapter can *name* the effect's destination (git, http, http-json). Elsewhere it is rejected.
+- `mode: tunnel` is allowed only on hosts the operator marks `read_only_host: true` and only without a credential ([§5.12](#512-slot-egress-configuration)).
 - A `role: outcome_callback` destination must exist for any agent that has an orchestrator Channel; an agent without one reports only through its Channels.
 
 ### 2.4 Effect classes and the egress flag
 
-[Effect classes](../../GLOSSARY.md) (read, workspace, memory, external, destructive) model integrity. FB-15 added the dimension they omit: whether arguments or data leave the host. In this design:
+[Effect classes](../../GLOSSARY.md) (read, workspace, memory, external, destructive) model integrity. They omit whether arguments or data leave the host. In this design:
 
 - Every broker request has `egress = true` by construction; the class says what it does *there*.
-- Every tool declaration carries `egress` ([operations.md §5.2](operations.md)). A tool with `egress: true` is journalled even when its class is `read` (execution.md §5.3), and its destination is evaluated at the sink.
-- The broker assigns the request class from the host's adapter and `classify` rules, **not** from the caller or from any MCP annotation:
+- Every tool declaration carries `egress` ([operations.md §5.2](operations.md)). A tool with `egress: true` is journalled even when its class is `read` (execution.md), and its destination is evaluated at the sink.
+- The broker assigns the request class from the host's adapter and `classify` rules, **not** from the caller:
 
 | Adapter | Read | External | Destructive |
 |---|---|---|---|
 | `git-smart-http` | `info/refs?service=git-upload-pack`, `git-upload-pack` POST | `git-receive-pack` whose commands create or update refs | `git-receive-pack` with any command that deletes a ref (new id all zeros). Any command list with `push-cert`, or any shape the broker does not recognise, is refused as unsupported ([§5.4](#54-protocol-adapters)) |
 | `http`, `http-json` | `GET`, `HEAD` | `POST`, `PUT`, `PATCH` | `DELETE`, plus operator `classify` rules |
 | `npm-registry`, `pypi-simple` | `GET`, `HEAD` | not allowed (methods are filtered) | not allowed |
-| `mcp-http` | `initialize`, `tools/list`, protocol messages | `tools/call` for a tool declared `external` | `tools/call` for a tool declared `destructive` |
 
 **The broker cannot tell a fast-forward from a forced update.** It sees ref names and object ids in the command list, not commit ancestry, and the client decides whether to force. So the controls on git push are: the ref pattern in `auto_effects` or in the permit, no automatic ref deletion, and the repository host's own rules, which must be on for the namespaces the agent can write (protected branches or rulesets, and rejection of non-fast-forward updates; [§5.4](#54-protocol-adapters)). History rewriting inside an allowed pattern such as `refs/heads/agent/*` is a stated residual, acceptable only because that namespace is the agent's own.
 
 ### 2.5 The decision table
 
 Inputs for a request `R`: class `c` (read, external, destructive); destination match (`on_list(E)`, `off_list` on a reachable host, `host_unreachable`); whether `R` is covered by `E.auto_effects`; the operator's **static policy** for the tool or class (`tools.approval` in `agent.yaml`). The Run's exposure is not an input: it is recorded and shown to the approver ([§1.4](#14-exposure)) but does not decide whether to ask.
+
+The table applies to **tool traffic**: requests made on behalf of a Run by a runner slot or by the Harness. Authenticated outbox deliveries are outside it ([§2.7](#27-channel-deliveries-and-outcome-reports)).
 
 Rules, first match wins. The same function runs in the Harness (to park early and give the model a useful error) and in the data platform (authoritative), from one shared module in the contracts package with golden tests.
 
@@ -334,27 +336,29 @@ Rules, first match wins. The same function runs in the Harness (to park early an
 | 6 | `c = destructive`, `on_list(E)`, not covered | **Approval**, for every Run (always allow only when `egress.always_allow_forbidden` does not list `destructive`; the shipped default forbids it, so only allow once is offered) | `destructive` |
 | 7 | `c` is external or destructive, `off_list`, host `off_list_effects: ask` | **Approval**, for every Run (allow once only: there is no entry to add the effect to) | `destination_off_list` |
 | 8 | `c` is external or destructive, `off_list`, host `off_list_effects: refuse` | **Refuse** | `destination_off_list_refused` |
-| 9 | Outcome report or Channel delivery to `E` with `role: outcome_callback` or `channel` | **Pass**: the role is the operator's pre-authorisation of the delivery, so `auto_effects` is not needed for it (a Run's own tool call to the same destination still follows rules 4 to 8); payload carries the attestation | |
-| 10 | Delivery to a recipient not on any `channel` entry | **Held for approval**, for every Run | `delivery_off_list` |
 
-"Static policy" is the existing `tools.approval` setting by Effect class and tool. It can only add an ask; it never lets a credentialed action pass, because rules 5 to 7 already ask for everything not in `auto_effects`. Under model A the **shipped default** changes from `external: ask` to `external: never` for the static layer, since the sink rule is what asks for credentialed actions; `destructive: always` stays. This is a visible change recorded in [ADR-0016](../adr/0016-trust-gates-sinks-provenance-on-every-entry.md).
+"Static policy" is the existing `tools.approval` setting by Effect class and tool. It can only add an ask; it never lets a credentialed action pass, because rules 5 to 7 already ask for everything not in `auto_effects`. The **shipped default** for the static layer is `external: never`, since the sink rule is what asks for credentialed actions; `destructive: always` stays ([ADR-0016](../adr/0016-trust-gates-sinks-provenance-on-every-entry.md)).
 
-**Default and approvals.** Rule 4 passes only what the operator listed in `auto_effects`, and the default is the empty list, so on a new destination every credentialed effect falls to rule 5 and asks, whether or not the Run has seen external content. For each approval the approver chooses "allow once" (the intended default) or "always allow", which makes the effect pass from then on as an audited egress-config change ([§3.9](#39-allow-once-and-always-allow)); "always allow" is never offered for classes in `egress.always_allow_forbidden` (default `[destructive]`), and a relay can only allow once. An operator who wants every credentialed effect to keep asking simply never chooses "always allow".
+An approval answer is not the end of the decision: the approved effect is forwarded only if its exact operation matches the one approved ([§3.10](#310-exact-operation-binding)). Effects that the broker cannot translate into a canonical operation (raw tunnel traffic) have no approval path: they pass only if `auto_effects` covers them, or are refused.
 
-**Steady state of a typical factory agent, once operators have chosen "always allow" for the routine effects.** Passes without approval: clone and fetch from the organisation, install dependencies, push branches matching `agent/*`, comment on PRs, post to the factory channel, report to the orchestrator. Asks: a push to another ref pattern, a comment on a repository outside the organisation, a merge, a branch delete, a message to another channel, a delivery to a new recipient. Reads and the report to the orchestrator pass from the first day (rules 2 and 9); the credentialed effects ask until someone chooses.
+**Default and approvals.** Rule 4 passes only what the operator listed in `auto_effects`, and the default is the empty list, so on a new destination every credentialed effect falls to rule 5 and asks, whether or not the Run has seen external content. For each approval the approver chooses "allow once" (the intended default) or "always allow", which makes the effect shape pass from then on as an audited egress-config change ([§3.9](#39-allow-once-and-always-allow)); "always allow" is never offered for classes in `egress.always_allow_forbidden` (default `[destructive]`), and a relay can only allow once. An operator who wants every credentialed effect to keep asking simply never chooses "always allow".
+
+**Steady state of a typical factory agent, once operators have chosen "always allow" for the routine effects.** Passes without approval: clone and fetch from the organisation, install dependencies, push branches matching `agent/*`, comment on PRs, post to the factory channel. Asks: a push to another ref pattern, a comment on a repository outside the organisation, a merge, a branch delete, a message to another channel, a delivery to a new recipient. Reads pass from the first day (rule 2) and the report to the orchestrator is a delivery (§2.7); the credentialed tool effects ask until someone chooses.
 
 ### 2.6 Static policy, undeclared tools and approval storms
 
-- Undeclared tools are withheld from the model by default (operations.md §5.7), so they create no approvals. With `tools.undeclared: ask` they are `external` with `egress`, destination unknown, and therefore rule 6/7 at the broker, which asks for every Run.
-- The storm breaker in operations.md §5.7 applies to every approval kind. Parked-obligation bounds are execution.md §6.5.
+- Undeclared tools are withheld from the model by default (operations.md §5.7), so they create no approvals. With `tools.undeclared: ask` they are `external` with `egress`, destination unknown, and therefore rule 7 or 8 at the broker: they ask, for every Run, on a host marked `off_list_effects: ask`, and are refused otherwise.
+- The storm breaker in operations.md §5.7 applies to every approval kind. Parked-obligation bounds are in execution.md.
 
 ### 2.7 Channel deliveries and Outcome reports
 
-Both are sinks and go through the broker, sent by the **delivery worker** (a data-platform process that claims outbox rows through the data service's internal API; it has no Harness code, no model and no database credentials). The Harness sends no delivery itself: an Extension may register a delivery template (data, applied when the data service renders a claim, [data-platform.md §3.5](data-platform.md#35-the-delivery-worker)) but never sending code. The broker authorises each send against the outbox row (recipient and payload hash), never against a caller's say-so.
+Both are sinks, sent from the outbox by the **delivery module**: a separately scheduled, bounded module in the broker process ([data-platform.md](data-platform.md), the broker process). It claims outbox rows through the data service's internal API (the broker's `internal` credential), holds the callbacks' signing secrets (message-authentication keys, not effect credentials) and has no Harness code, no model and no database credentials. The module has its own concurrency bound and timeouts, so a slow receiver cannot starve the broker's request path. The Harness sends no delivery itself: an Extension may register a delivery template (data, applied when the data service renders a claim) but never sending code.
 
-- **The callback destination is fixed by the operator.** A Trigger may name `callback: {id}` (or `{id, url}` under a registered `url_prefix`); the id must name a callback registered in `grants.yaml` ([orchestration-and-operators.md §4.1](orchestration-and-operators.md#41-callbacks)), and `ao deploy` requires each callback's URL to fall under a destination entry of the same agent with `role: outcome_callback`, so the broker authorises the post by that entry. A URL outside the registered prefix is refused. This removes the Trigger-supplied-callback exfiltration route and gives the orchestrator contract one terminal callback per accepted Trigger ([orchestration-and-operators.md §3, §4](orchestration-and-operators.md#3-result)). The worker signs with the callback's signing secret (a message-authentication key, not an effect credential); a header credential the receiver requires is a broker credential record bound to that destination entry and injected by the broker.
-- **Outcome reports to the callback always pass** (rule 9), exposed or not, and always carry the attestation ([§4.4](#44-the-attestation)). This is what removes the FB2-01 saturation: a factory Run that touched a repository still delivers its Result without a human.
-- **Channel deliveries to people** pass to recipients on a `channel` entry. A delivery to anyone else (a new email address found in an issue, another Slack channel) is **held**: the outbox row moves to `held_for_approval`, a Human request of kind `approval`, subtype `delivery_gate`, goes to the approvers, and the Outcome itself is not lost. The answer releases or drops the delivery, audited. The orchestrator callback has already received the Result, so a held human notification never blocks a workflow.
+**Authenticated outbox delivery is not subject to the tool sink rules.** The module authorises each send against its outbox row (recipient, destination entry, payload hash) as the data service holds it, never against a caller's say-so, and does not evaluate the decision table of [§2.5](#25-the-decision-table). Layer 1 still applies: the destination host must be on the agent's `hosts`. Tool traffic is different: a Run's own request to the same callback URL carries a Run identity, not an outbox row, and follows the ordinary rules 1 to 8 (with empty `auto_effects` it asks).
+
+- **The callback destination is fixed by the operator.** A Trigger may name `callback: {id}` (or `{id, url}` under a registered `url_prefix`); the id must name a callback registered in `grants.yaml` ([orchestration-and-operators.md §4.1](orchestration-and-operators.md#41-callbacks)), and `ao deploy` requires each callback's URL to fall under a destination entry of the same agent with `role: outcome_callback`, so the delivery is authorised by that entry. A URL outside the registered prefix is refused. This removes the Trigger-supplied-callback exfiltration route and gives the orchestrator contract one terminal callback per accepted Trigger ([orchestration-and-operators.md §3, §4](orchestration-and-operators.md#3-result)). The module signs with the callback's signing secret; a header credential the receiver requires is a broker credential record bound to that destination entry and injected by the broker.
+- **Outcome reports to the callback are always sent**, exposed or not. A factory Run that touched a repository still delivers its Result without a human.
+- **Channel deliveries to people** are sent to recipients on a `channel` entry. A delivery to anyone else (a new email address found in an issue, another Slack channel) is **held**: the outbox row moves to `held_for_approval`, a Human request of kind `approval`, subtype `delivery_gate`, goes to the approvers, and the Outcome itself is not lost. The answer releases or drops the delivery, audited. The orchestrator callback has already received the Result, so a held human notification never blocks a workflow.
 - **Recipients extracted from content** (a mail address in an issue body) are exactly the off-list case; the model cannot add a recipient to the allowlist.
 - Human-request notifications (S5) go only to operator-configured approver destinations; the text is rendered from the stored entry, never from Harness-supplied prose ([§3.4](#34-argument-display-from-stored-entries)).
 
@@ -367,14 +371,15 @@ Both are sinks and go through the broker, sent by the **delivery worker** (a dat
 | Function | Component | Why there |
 |---|---|---|
 | Decide early that a call needs approval, park, give the model a useful error | Harness policy (the shared sink function) | UX and cost only; it is **advisory** |
-| Create the Human request, hold it, take the operator's answer, consume it once, issue the permit | Data service (execution.md §3.4, §6.3) | Operator-surface credentials and the Run's epoch fence live here |
-| **Enforce**: forward a credentialed effect only against an active permit | **Broker** | It is the only holder of effect credentials and the only network route |
+| Derive the canonical operation and its digest for a call that needs approval | Broker adapter, called by the data service ([§3.10](#310-exact-operation-binding)) | The adapter is the component that translates a call into a request |
+| Create the Human request, hold it, take the operator's answer, consume it once, issue the permit | Data service (execution.md) | Operator-surface credentials and the Run's epoch fence live here |
+| **Enforce**: forward a credentialed effect only against an active permit whose digest matches the request | **Broker** | It is the only holder of effect credentials and the only network route |
 
-If the Harness skips the question, the effect is refused at the broker with `approval_required` and recorded. If the Harness asks but the call differs from what was approved, the hash does not match and no permit exists. This is the FB2-04 fix: the enforcement point is not the component the approval was built to distrust.
+If the Harness skips the question, the effect is refused at the broker with `approval_required` and recorded. If the Harness asks but the request differs from what was approved, the digest does not match and the broker refuses it. The enforcement point is not the component the approval was built to distrust.
 
 ### 3.2 What an approval binds
 
-The round-1 CX-07 conditions, in one record. Fields are set by the data service from stored data, never from the Harness's request body.
+One record. Fields are set by the data service from stored data, never from the Harness's request body.
 
 ```
 approval(
@@ -382,8 +387,9 @@ approval(
   approver:  { principal_id, via: direct|relay, role },                       -- the person who answered; never a service credential
   decision: allow_once|allow_always|deny, answered_at, state: open|answered|consumed|denied|expired|cancelled|invalidated,
 
-  tool:      { kind: runner_command|mcp|harness, server, name, definition_hash, server_pin },
+  tool:      { kind: runner_command|harness, name, definition_hash },
   args_hash: sha256(JCS(tool identity, definition_hash, scrubbed_arguments)),   -- operations.md §4.5
+  operation: { canonical, digest },                                             -- the exact outbound operation, §3.10
   files:     [ { arg, sha256, size, blob_ref } ],                               -- immutable snapshots, §3.5
   scope:     [ { destination_id, verbs, constraints } ],                        -- from the declaration, §3.6
   credential:{ credential_id, version, account_id },                            -- the identity it acts as
@@ -392,44 +398,45 @@ approval(
   consumed_by_journal_key, consumed_at )
 ```
 
-| CX-07 condition | Binding |
+| Bound element | Binding |
 |---|---|
-| Operator identity | `approver.principal_id` (a person), `via` (`direct` or `relay`) and the role that granted the right. An approval always names a person: a service credential can never approve, and the orchestrator's routing credential has no operator rights at all ([§4.6](#46-credential-separation-and-the-orchestrators-place)). Classes in a relay's or a principal's `direct_only` list (default `[destructive]`) accept only a direct operator call ([orchestration-and-operators.md §8.5](orchestration-and-operators.md#85-the-authorisation-function)) |
+| Operator identity | `approver.principal_id` (a person), `via` (`direct` or `relay`) and the role that granted the right. An approval always names a person: a service credential can never approve, and the orchestrator's routing credential has no operator rights at all ([§4.6](#46-credential-separation-and-the-orchestrators-place)). A relay cannot approve a `destructive` effect ([orchestration-and-operators.md §8.5](orchestration-and-operators.md#85-the-authorisation-function)) |
 | Immutable deployment identity | `effect_identity_hash` ([§3.3](#33-account-and-deployment-identity)) |
-| Immutable account identity | `credential.account_id`, verified by the broker ([§3.3](#33-account-and-deployment-identity)); not an MCP schema hash or package version |
-| Tool identity | `tool.*`, including the server pin and the definition hash (operations.md §5.3, §5.5) |
+| Immutable account identity | `credential.account_id`, verified by the broker ([§3.3](#33-account-and-deployment-identity)) |
+| Tool identity | `tool.*`, including the definition hash (operations.md §5) |
 | Argument hash | `args_hash` over the exact scrubbed arguments stored in the Session entry, computed once and reused for display, journal, approval and execution (operations.md §4.5) |
+| Exact outbound operation | `operation.digest`, derived by the broker's adapter from those stored arguments ([§3.10](#310-exact-operation-binding)) |
 | Immutable snapshots of referenced files | `files[]` ([§3.5](#35-referenced-files-snapshots-or-rejection)) |
 | Ask again when identities cannot be established | [§3.3](#33-account-and-deployment-identity) |
 
-An approval is **single-use** and consumed in the same statement as the journal `start` that carries it (execution.md §3.4). Free text in an answer never raises trust (execution.md §6.4).
+An approval is **single-use** and consumed in the same statement as the journal `start` that carries it (execution.md). Free text in an answer never raises trust (execution.md).
 
 ### 3.3 Account and deployment identity
 
 **Account identity.** A credential record in `egress.yaml` declares the immutable identifier of the account it acts as (GitHub organisation or installation numeric id, Slack team id, registry account id), not a name. The broker establishes it by calling the destination's identity endpoint with the credential (`verify: whoami`, for example `GET /app/installations/{id}` and the installation's `account.id` for a GitHub App, or `auth.test` for Slack) at load, at rotation, and at each permit use when the cached verification is older than `verify_ttl` (proposal 15 minutes). The approval stores `account_id`. A rotation that keeps the account keeps approvals valid; a credential that now resolves to another account invalidates every approval bound to the old one.
 
-**Deployment identity.** `ao deploy` records a `deployment_id` (a content hash of the deployed descriptor: Harness, runner and broker image digests, `agent.yaml`, `egress.yaml`, declarations, MCP pins). Binding every approval to the whole `deployment_id` would invalidate every parked approval at every routine deploy. The approval therefore binds the **`effect_identity_hash`**, the hash of exactly the parts that determine what the effect is and does:
+**Deployment identity.** `ao deploy` records a `deployment_id` (a content hash of the deployed descriptor: Harness, runner and broker image digests, `agent.yaml`, `egress.yaml`, declarations). Binding every approval to the whole `deployment_id` would invalidate every parked approval at every routine deploy. The approval therefore binds the **`effect_identity_hash`**, the hash of exactly the parts that determine what the effect is and does:
 
 ```
 effect_identity_hash = sha256(JCS({
-  tool_definition_hash, server_pin, runner_image_digest (for runner_command tools),
+  tool_definition_hash, runner_image_digest (for runner_command tools),
   egress_entry_hash (the destination entry without its `auto_effects` list, and its host record),
   credential_ref { credential_id, account_id },
   declaration_hash }))
 ```
 
-`deployment_id` is stored for audit. On resume, the data service recomputes `effect_identity_hash` from the **current** operator-controlled records; a mismatch invalidates the approval (execution.md §6.4: tool result "approval invalidated: policy or deployment changed", a new request may be created). A change to a destination's `auto_effects` alone, for example by "always allow" ([§3.9](#39-allow-once-and-always-allow)), is not a mismatch.
+`deployment_id` is stored for audit. On resume, the data service recomputes `effect_identity_hash` from the **current** operator-controlled records; a mismatch invalidates the approval (execution.md: tool result "approval invalidated: policy or deployment changed", a new request may be created). A change to a destination's `auto_effects` alone, for example by "always allow" ([§3.9](#39-allow-once-and-always-allow)), is not a mismatch.
 
 **Cannot be established → ask again.** If the account cannot be verified (the destination's identity endpoint is down, or the record has `verify: none`), the broker refuses to use the approval and the approval is `invalidated` with reason `identity_unverified`; with `verify: none` the platform instead treats every approval for that credential as single-use at the exact `args_hash` and renders "account unverified" to the approver. Nothing is cached across an unverifiable gap.
 
 ### 3.4 Argument display from stored entries
 
-The operator surface renders a request **only from the stored Session `tool_use` entry** fetched by the data service (FB-02 condition), the scrubbed argument object, and these server-derived facts:
+The operator surface renders a request **only from the stored Session `tool_use` entry** fetched by the data service, the scrubbed argument object, and these server-derived facts:
 
 - why approval is needed (reason code, exposure sources of the Run);
 - the destination entry, host, class and credential account display name;
-- snapshot content for `files[]`, fetched by blob hash and rendered as untrusted data;
-- for `git.push`, the ref and the commit id from `args`.
+- **the canonical operation** ([§3.10](#310-exact-operation-binding)): method, URL and canonical body for an HTTP effect; ref and commit for a git push. This is what the permit will authorise;
+- snapshot content for `files[]`, fetched by blob hash and rendered as untrusted data.
 
 Text supplied by the model or Harness (a "justification", a summary) may be shown, clearly marked as agent-written and untrusted, but it is never part of the hash and never the only thing displayed. The notification sent to an approver channel is generated from the same stored data.
 
@@ -437,7 +444,7 @@ Text supplied by the model or Harness (a "justification", a summary) may be show
 
 "No check-then-use race" is met by letting an approved tool read only the **approved bytes**, not a path the model can change:
 
-- A declared tool lists `file_args` (arguments that name workspace files). For each, at park time the Harness reads the file through the runner (`fs.read`), the data service stores it as a content-addressed blob, and `files[]` records `{arg, sha256, size}`. The blob is pinned by the approval until the approval is resolved (the "approval snapshot" pin of ledger CX-12).
+- A declared tool lists `file_args` (arguments that name workspace files). For each, at park time the Harness reads the file through the runner (`fs.read`), the data service stores it as a content-addressed blob, and `files[]` records `{arg, sha256, size}`. The blob is pinned by the approval until the approval is resolved.
 - At execution the tool receives the **content**, inline in the argument or on standard input, not the path. The argument object hashed for the approval is the one with the content digest in place of the path.
 - A runner-command tool whose file dependency cannot be delivered inline or on stdin is **rejected at declaration time** by `ao deploy` ("unsupported mutable dependency"). Git is the principal exception and is safe: a commit, tree or blob is addressed by its id, so an argument `commit: <40-hex>` is immutable by construction. The `git_push` effect tool takes an explicit `ref` and `commit`, and the permit constrains the push to exactly that update ([§3.6](#36-permits)).
 - Directory arguments and glob arguments are not accepted.
@@ -449,12 +456,13 @@ A **permit** exists only between the journal `start` that consumed an approval a
 ```
 effect_permits(permit_id, run_id, work_item_id, epoch, journal_key, approval_id,
                tool_identity_hash, scope jsonb,   -- [{destination_id, verbs, constraints}]
+               operation_digest,                  -- expected digest of the canonical operation, §3.10
                uses_max, uses_done, state active|spent|expired|revoked, not_after)
 ```
 
-- **Created** by the data service inside the journal-start transaction (so it is fenced by the Run's epoch: a fenced Harness cannot start the call, execution.md §3.4).
+- **Created** by the data service inside the journal-start transaction (so it is fenced by the Run's epoch: a fenced Harness cannot start the call, execution.md). The same transaction refuses the start of a Run flagged `erasure_fenced` (memory.md, execution.md).
 - **Scope** comes from the operator's tool declaration `effects:` (below), instantiated with the approved arguments, never from the request. Example: `git_push(ref, commit)` yields `[{destination_id: acme-repos, verbs: [git.push], constraints: {updates: [{ref: "refs/heads/feature/x", new_id: "<commit>"}]}}]`.
-- **Constraints** are checked by the broker against the actual request: for `git-receive-pack` the broker parses the command list at the front of the POST body (documented as `old-id new-id name`, flush-terminated, then `PACK`, [gitprotocol-http](https://git-scm.com/docs/gitprotocol-http)), authorises it, and then streams the rest. An update to another ref or a different new id is refused.
+- **Constraints and digest** are checked by the broker against the actual request. For `git-receive-pack` the broker parses the command list at the front of the POST body (documented as `old-id new-id name`, flush-terminated, then `PACK`, [gitprotocol-http](https://git-scm.com/docs/gitprotocol-http)), authorises it, and then streams the rest. An update to another ref or a different new id is refused. For every adapter the broker recomputes the operation digest from the request it received and refuses `operation_mismatch` if it differs from `operation_digest` ([§3.10](#310-exact-operation-binding)); a refused request does not spend the permit.
 - **Validity** `not_after = the call's exec deadline + 60 s`; `uses_max` defaults to 1 effect request (git discovery `GET`s are reads and do not use it); the permit is `spent` at the first use and `revoked` when the Run's epoch changes.
 - **Revoked at fencing**: the broker's per-request authorisation checks the epoch in the same transaction as the use ([§5.6](#56-request-lifecycle)).
 
@@ -476,21 +484,39 @@ tools:
     credential: gh-factory           # which record the broker uses
     file_args: []
     declared_by: alice
+
+  - name: slack_post
+    kind: harness                    # Harness-side tool; the request goes through the broker
+    args:
+      channel: { type: string, pattern: "^C[A-Z0-9]+$" }
+      text: { type: string, max_length: 3000 }
+    effect_class: external
+    egress: true
+    effects:
+      - { destination: factory-slack, verb: http.post, path: "^/chat\\.postMessage$" }
+    operation:                       # how the adapter derives the canonical operation from the arguments (http, http-json)
+      method: POST
+      path: /chat.postMessage
+      body: { channel: "{channel}", text: "{text}" }
+    idempotency: none
+    credential: slack-bot
 ```
 
 Runner-command tools are the way credentialed effects initiated by a shell command become approvable. **A bare `bash` call cannot obtain a permit**: `git push` typed into `bash` reaches the broker without one, and is refused (`approval_required` or `effect_uncovered`) unless the push falls inside `auto_effects`.
 
 ### 3.7 Who may approve
 
-Who may answer an approval is decided by [orchestration-and-operators.md §8](orchestration-and-operators.md#8-operators-service-credentials-and-relays): an individual operator principal holding `requests.approve` for the request's effect class and tool, directly or through a `relay` that asserts the person's identity within bounds. A service credential never approves, and no approval can exist without a person (orchestration R7). The data service checks authority at the decision; the Harness never sees the rules. This design needs only `principal_id`, `via` and the class, and records them in the approval ([§3.2](#32-what-an-approval-binds)).
+Who may answer an approval is decided by [orchestration-and-operators.md §8](orchestration-and-operators.md#8-operators-service-credentials-and-relays): an individual operator principal holding the `approver` role (or `admin`), directly or through a `relay` that asserts the person's identity within bounds. A service credential never approves, and no approval can exist without a person. The data service checks authority at the decision; the Harness never sees the rules. This design needs only `principal_id`, `via` and the role, and records them in the approval ([§3.2](#32-what-an-approval-binds)).
 
 ### 3.8 When the broker refuses an effect
 
 | Refusal | Returned to the caller | Harness behaviour |
 |---|---|---|
 | `approval_required`, `effect_uncovered`, `destination_off_list` | 403 with the reason; body names the declared effect tool if one covers the destination | The tool result is an error with that text. The Harness does **not** auto-create a Human request from a broker refusal, because a runner command has no approvable argument object. The model may call the effect tool, which parks |
+| `operation_mismatch` | 403 | Error result; the request differed from the approved operation. Counted; it indicates a bug or a compromised caller |
 | `host_not_allowed`, `read_destination_not_allowed` | 403 | Error result. Counted; a burst raises `ao_broker_refused_total` alerts, which are the injection-attempt signal |
-| `stale_epoch` | 409 | execution.md §3.4: sweep, stop the Run |
+| `stale_epoch` | 409 | execution.md: sweep, stop the Run |
+| `erasure_fenced` | 409 | The Run is being cancelled because erased content reached it; no effect is made (execution.md) |
 
 A refusal that the Harness's own policy should have predicted (a Harness-side tool call that went to the broker without a permit it should have requested) increments `ao_policy_divergence_total` and alerts: it indicates a bug or a compromised Harness.
 
@@ -501,15 +527,34 @@ An approval request for an effect on a destination entry offers the approver two
 | Answer | Effect |
 |---|---|
 | **Allow once** (the intended default) | The approval is consumed by the one journal `start` it is bound to, which creates one permit ([§3.6](#36-permits)). Nothing about the destination's configuration changes |
-| **Always allow** | In the same transaction that records the answer, the data service appends the effect to that destination entry's `auto_effects` as a new version of the operator-owned egress config, and the approved call proceeds under its own permit as for allow once. From the next request the effect passes under rule 4 ([§2.5](#25-the-decision-table)) for every Run. Not offered for classes in `egress.always_allow_forbidden`, and never offered to a relay |
+| **Always allow** | In the same transaction that records the answer, the data service appends the effect shape to that destination entry's `auto_effects` as a new version of the operator-owned egress config, and the approved call proceeds under its own permit as for allow once. From the next request the effect passes under rule 4 ([§2.5](#25-the-decision-table)) for every Run. Not offered for classes in `egress.always_allow_forbidden`, and never offered to a relay |
 
 Rules.
 
-- **What is added** is shown to the approver before they confirm: the declared effect of the tool (the `effects:` template of its declaration, [§3.6](#36-permits)) instantiated with the approved call's destination and verb and generalised only as far as the declaration's own constraint patterns allow (a `git_push` whose `branch` pattern is `^agent/…` yields `refs/heads/agent/*`). Where the declaration gives no pattern, the entry is the exact approved constraint. It is never wider than the declaration.
-- **Who.** The approver needs `requests.approve` for the class with `always_allow` for it ([orchestration-and-operators.md §8.2](orchestration-and-operators.md#82-rights-and-roles)). The change is a versioned, audited config change attributed to the approving operator principal (`egress_config_versions`: version, `changed_by`, `request_id`, reason `always_allow`, the diff, the time). A relay can offer only allow once: "always allow" changes policy and is a direct operator call ([orchestration-and-operators.md §8.5](orchestration-and-operators.md#85-the-authorisation-function)).
+- **What is added** is the effect *shape*: destination plus operation class, not the digest of the approved call. It is shown to the approver before they confirm: the declared effect of the tool (the `effects:` template of its declaration, [§3.6](#36-permits)) instantiated with the approved call's destination and verb and generalised only as far as the declaration's own constraint patterns allow (a `git_push` whose `branch` pattern is `^agent/…` yields `refs/heads/agent/*`). Where the declaration gives no pattern, the entry is the exact approved constraint. It is never wider than the declaration. The digest binds only the one approved call.
+- **Who.** Choosing "always allow" needs the `admin` role, directly: it changes policy ([orchestration-and-operators.md §8.2](orchestration-and-operators.md#82-rights-and-roles)). The change is a versioned, audited config change attributed to that operator principal (`egress_config_versions`: version, `changed_by`, `request_id`, reason `always_allow`, the diff, the time). A relay can offer only allow once ([orchestration-and-operators.md §8.5](orchestration-and-operators.md#85-the-authorisation-function)).
 - **Forbidden.** Classes listed in `egress.always_allow_forbidden` (shipped default `[destructive]`) and credentials with `verify: none` offer only allow once.
-- **Scope of effect.** It applies to requests that arrive after the commit and does not invalidate approvals already given (`auto_effects` is outside the effect identity, [§2.3](#23-the-allowlist-format)). A restore that rolls the database back loses additions made after the checkpoint, which is the safe direction: the effect asks again.
+- **Scope of effect.** It applies to requests that arrive after the commit and does not invalidate approvals already given (`auto_effects` is outside the effect identity, [§2.3](#23-the-allowlist-format)). A restore that rolls the database back loses additions made after the restore point, which is the safe direction: the effect asks again.
 - **The file and the platform.** `ao egress export` writes the current platform version to the operator's `egress.yaml`, so the additions can be reviewed and kept in version control; `ao deploy --plan` refuses to overwrite a platform version that is newer than the file's base version unless the file includes it or `--accept-platform-changes` is given, and lists the additions it would drop.
+
+### 3.10 Exact operation binding
+
+An approval binds the **exact outbound operation**, not only the tool call. The tool arguments are stored and hashed ([§3.2](#32-what-an-approval-binds)); the operation is what the broker will actually send.
+
+1. **Derivation at approval-request time.** When a call needs approval, the data service asks the broker (internal derive call) to run the destination's adapter over the **stored** tool arguments and the tool's declaration. The adapter returns the canonical operation and its digest, `sha256(JCS(canonical))`. Nothing in the derivation comes from the Harness or from the request the runner will later send.
+
+| Adapter | Canonical operation |
+|---|---|
+| `git-smart-http` | `{destination, repository, verb: git.push, updates: [{ref, new_id}]}` from the `ref` and `commit` arguments |
+| `http`, `http-json` | `{destination, method, url, body}`: the declaration's `operation` template instantiated with the arguments; `url` is canonical (scheme, host, normalised path, sorted query); `body` is the JCS-canonical JSON (or, for a non-JSON body, its sha256) |
+
+2. **Shown to the approver.** The Human request displays the canonical operation ([§3.4](#34-argument-display-from-stored-entries)), and the approval stores it.
+3. **Carried by the permit.** The permit created at journal `start` carries `operation_digest` ([§3.6](#36-permits)).
+4. **Recomputed at send.** For each effect request under the permit the broker computes the digest from the actual request: for `git-receive-pack`, the parsed command list; for HTTP, the method, canonical URL and canonical body as received (bodies over the 1 MiB buffering limit are refused). A digest that differs from the permit's is refused with `operation_mismatch`, and nothing is forwarded.
+5. **Not derivable means not approvable.** A tool whose translation to a request the broker cannot derive (raw tunnel traffic, or any adapter without a derivation) cannot be approved. Such an effect passes only if `auto_effects` covers it, or it is refused. `ao deploy` rejects a tool declaration with `egress: true`, class `external` or `destructive`, and no derivable operation.
+6. **"Always allow" is not the digest.** It adds the effect shape (destination and operation class) to `auto_effects` ([§3.9](#39-allow-once-and-always-allow)); the digest binds only the single approved call.
+
+Acceptance: a changed body, changed arguments and a changed ref each end in a refusal with nothing forwarded (T4, T23).
 
 ---
 
@@ -517,79 +562,67 @@ Rules.
 
 ### 4.1 The problem
 
-The orchestrator re-submits agent A's output to agent B. If B stamped trust from the orchestrator's credential, an attacker who influenced A's output would hold the orchestrator's authority at B (FB2-02, CX2-02). Three things must stay distinct: the **authenticated sender**, the **authorised operation**, and the **content provenance**.
+The orchestrator re-submits agent A's output to agent B. If B stamped trust from the orchestrator's credential, an attacker who influenced A's output would hold the orchestrator's authority at B. Three things must stay distinct: the **authenticated sender**, the **authorised operation**, and the **content provenance**.
 
 ### 4.2 Credentials, roles and ceilings
 
-Every ingress credential has a `kind`, rights and a `trust_ceiling`; the kinds, their rights and the listeners they reach are in [orchestration-and-operators.md §1.2](orchestration-and-operators.md#12-credential-kinds) and are not repeated here. The ceiling is the highest trust a Trigger submitted with it can be stamped with. Intake and operator functions are separate listeners ([data-platform.md §3](data-platform.md#3-ingress-separation), FB2-06).
+Every ingress credential has a `kind`, rights and a `trust_ceiling`; the kinds, their rights and the listeners they reach are in the one table of [data-platform.md §3.1](data-platform.md#31-credential-kinds-and-listeners) and are not repeated here. The ceiling is the highest trust a Trigger submitted with it can be stamped with. Triggers reach the data service only through its intake listener on the orchestrator network or through `ao run`; operator functions are on a separate listener.
 
 | Credential | Ceiling | Held by |
 |---|---|---|
-| `operator` token (an individual principal, CLI or identity provider) | `operator` | A person |
+| `operator` token (an individual principal; the CLI, including `ao run`, which needs the `admin` role) | `operator` | A person |
 | `relay` (a chat app that authenticates its users and asserts their identity) | up to `operator`, and `operator` only for an identity mapped to a principal; `user` otherwise | The integration |
-| `service`: a webhook adapter registration in the ingress gateway (GitHub, Slack, generic signed webhook) | `external` by default | The platform (it holds the signing secret) |
-| `service`: a connector container (polling source such as email or RSS) | `external` by default | The connector |
-| `service`: **orchestrator routing credential** | **`external`** by default. An operator may raise it to `user` for a named flow; **never `operator`** (schema rejects it) | The orchestrator |
+| `service`: **orchestrator routing credential** (and any other script or monitor that submits Triggers) | **`external`** by default. An operator may raise it to `user` for a named flow; **never `operator`** (schema rejects it) | The orchestrator |
 | `runtime` (the Harness) | not applicable; follow-up Work items it submits are capped ([§4.3](#43-intake-stamping-and-the-minimum-rule)) | The Harness |
 
-Deployment automation (CI) cannot submit Triggers; it uses an operator token with the deploy right. `approve`, `memory:edit`, `memory:promote`, `declassify`, `deploy` and `secret:*` are operator rights. **No ingress credential kind can hold them.** An orchestrator that needs to relay a human's answer does so with that human's own operator token or through a `relay` credential that asserts the person's identity ([orchestration-and-operators.md §8, §9.3](orchestration-and-operators.md#8-operators-service-credentials-and-relays)), a deliberate, audited operator choice (FB2-15).
+Deployment automation (CI) cannot submit Triggers; it uses an operator token with the deploy right. Approving, editing and promoting Memory, declassifying, deploying and managing secrets are operator rights held through the `approver` and `admin` roles ([orchestration-and-operators.md §8.2](orchestration-and-operators.md#82-rights-and-roles)). **No ingress credential kind can hold them.** An orchestrator that needs to relay a human's answer does so with that human's own operator token or through a `relay` credential that asserts the person's identity ([orchestration-and-operators.md §8](orchestration-and-operators.md#8-operators-service-credentials-and-relays)), a deliberate, audited operator choice.
 
 ### 4.3 Intake stamping and the minimum rule
 
-At intake the data service computes `trust_in` from the authenticated credential and the request alone, by the rule of [orchestration-and-operators.md §6.2](orchestration-and-operators.md#62-the-rule): the minimum over the credential's ceiling, the declared trust (which can only lower), the sender's cap for relays, and the trust of every attestation the Trigger carries. It stores `trust_in` on the Work item with the verified attestation claims. `trust_in` is the Run's initial exposure and the ceiling for Memory derived in the Run (memory.md MEM-8.2 enforces `trust ≤ ceiling`).
+At intake the data service computes `trust_in` from the authenticated credential and the request alone, by the rule of [orchestration-and-operators.md §6.2](orchestration-and-operators.md#6-trust-across-agents): the minimum over the credential's ceiling, the declared trust (which can only lower), the sender's cap for relays, and the stored trust of every Result the Trigger references. It stores `trust_in` on the Work item with the resolved references. `trust_in` is the Run's initial exposure and the ceiling for Memory derived in the Run (memory.md MEM-8.2 enforces `trust ≤ ceiling`).
 
 Rules:
 
-- **Verification** ([§4.4](#44-the-attestation)): signature and `kid` against the issuing agent's published keys, the issuer in the receiver's `accept_attestations_from`, key not revoked, content digests equal to the claims. Any failure refuses the Trigger with 422 (no silent downgrade): a Trigger that quietly fell back to the ceiling would let a stripped or corrupted attestation pass for an unattested input. The submitter may resubmit the content as an unattested part, which gets the credential's ceiling. (This is the stricter of the two rules the earlier drafts held; "a failed token lowers to `external`" is withdrawn.)
-- **Transformation.** An orchestrator that rewrites attested content gets a 422 (`attestation-mismatch`); digests are over canonical JSON, so re-serialising is harmless. Rewritten content sent unattested gets the ceiling.
-- **Omission.** A part with no attestation gets the ceiling and nothing else. With the default `external` ceiling for orchestrators, omission cannot launder anything. An operator who raises an orchestrator credential's ceiling to `user` accepts that orchestrator is trusted to attach attestations, and the configuration page, `ao deploy --plan` and `ao inspect` say so.
-- **Runtime-submitted Work items** (follow-ups, Sub-runs later, schedule firings from the runtime) are capped at the originating Run's exposure-derived trust, computed by the data service; operator-trust schedules fire from the data platform, outside the runtime (ledger FB-02).
-- **Declassification** is the only way to raise trust above the minimum: an operator-authenticated Trigger with `declassify: {attestation_ids, reason}` ([orchestration-and-operators.md §2.2](orchestration-and-operators.md#22-fields)). It requires the `declassify` right, stamps `trust_in = min(declared_trust, operator ceiling)` ignoring the named attestations, and is audited with the principal. A relay through the orchestrator cannot do this.
+- **Resolution** ([§4.4](#44-result-trust-and-referenced-results)): an `attested_result` part is `{agent, result_id}`. The data service resolves it from its own store; the stored Result's trust and content are what the Run receives. A reference that does not resolve (unknown id, a Result of another agent than named) refuses the Trigger with 422: no silent downgrade, since a Trigger that quietly fell back to the ceiling would let a mis-referenced input pass for a referenced one. The submitter may resubmit the content as a plain part, which gets the credential's ceiling.
+- **Transformation.** The orchestrator cannot alter referenced content: the part carries no content, and the data service takes it from the stored Result. Rewritten content sent as a plain part gets the ceiling.
+- **Omission.** A part with no reference gets the ceiling and nothing else. With the default `external` ceiling for orchestrators, omission cannot launder anything. An operator who raises an orchestrator credential's ceiling to `user` accepts that the orchestrator is trusted for that flow, and the configuration page, `ao deploy --plan` and `ao inspect` say so.
+- **Runtime-submitted Work items** (follow-ups, Sub-runs later, schedule firings from the runtime) are capped at the originating Run's exposure-derived trust, computed by the data service; operator-trust schedules fire from the data platform, outside the runtime.
+- **Declassification** is the only way to raise trust above the minimum: an operator-authenticated Trigger with `declassify: {result_ids, reason}` ([orchestration-and-operators.md §2.2](orchestration-and-operators.md#22-fields)). It requires the `admin` role, stamps `trust_in = min(declared_trust, operator ceiling)` ignoring the named Results' trust, and is audited with the principal. A relay through the orchestrator cannot do this.
 
-### 4.4 The attestation
+### 4.4 Result trust and referenced Results
 
-Every Result carries an **attestation**, a JWS signed by the data platform with the producing agent's Ed25519 key. Its wire format (header, claims, content digests) and its verification at intake are in [orchestration-and-operators.md §6.1, §6.2](orchestration-and-operators.md#6-trust-across-agents). This section fixes what its trust claims mean.
+Every Result stores a `trust`, computed by the data service when the Run completes: `min(trust_in, final exposure level)`. A Run that saw external content stores `external`. Neither the Harness nor the orchestrator can produce a higher value, because the computation is in the data service's terminal transaction (T-I6).
 
-- `trust` is computed by the data service when the Run completes: `min(trust_in, final exposure level)`. A Run that saw external content signs `external`. A claim higher than the Run's exposure-derived trust cannot be produced, because the key is in the data service (T-I6).
-- `exposure` says where the level came from: `{level, sources, more}` from `exposure_marks`, with at most 6 sources (a kind and a reference or its hash). `upstream` lists at most 4 attestations (`result_id`, `agent`, `trust`) that fed the Run's input, so the depth of a chain is visible. With the content digests an attestation stays well under 2 KiB.
-- The content digests make an edit visible: a receiver whose attested part does not match them refuses the Trigger ([orchestration-and-operators.md §6.2](orchestration-and-operators.md#62-the-rule)).
-- The attestation is **not bearer authority**. It can only lower trust, so replay and theft give an attacker nothing.
-- It travels in the Result (`provenance.attestation`) and in the delivered event as one opaque string; an orchestrator forwards it unchanged as an `attested_result` part. Workflow tools that drop it fall back to the credential's ceiling.
+- The Result also stores an **exposure summary**, `{level, sources, more}` from `exposure_marks`, with at most 6 sources (a kind and a reference or its hash), and the `upstream` Results (`result_id`, `agent`, `trust`, at most 4) that fed the Run's input, so the depth of a chain is visible.
+- A Trigger's `attested_result` part carries only `{agent, result_id}`. The data service resolves the stored Result's trust and content itself; the receiver's stamp is the minimum of the stored trust and the submitting credential's ceiling (and the declared trust). The orchestrator cannot alter the content: it never holds a copy that counts. The wire form and the resolution outcomes are in [orchestration-and-operators.md §6](orchestration-and-operators.md#6-trust-across-agents).
+- A reference is **not bearer authority**. It can only lower trust, so replay and theft give an attacker nothing.
+- It resolves only within the platform (topology A: one data platform per factory, [ADR-0018](../adr/0018-one-data-platform-per-factory.md)). Workflow tools that forward the text instead of the reference fall back to the credential's ceiling.
 
-### 4.5 Key management in the data platform
+### 4.5 Cross-platform provenance (Later)
 
-| Aspect | Design |
-|---|---|
-| Keys | One Ed25519 key pair per agent, generated by the data platform when the agent is registered. The private key never leaves the data platform; the Harness and broker never see it |
-| Storage | Private keys are stored encrypted (AES-256-GCM) in the platform's control store under a key-encryption key delivered to the data service as a Docker secret and listed in the operator secret inventory (operations.md §3.7: new row **Provenance KEK**, held by `data-service` only). Public keys are stored in clear with `kid`, `not_before`, `not_after`, `revoked_at` |
-| Signing | In the data service, in the terminal transaction of the Work item, so the Result, its delivery rows and the attestation are one atomic record |
-| Verification inside the platform (topology A) | A table lookup by `kid`; no network hop |
-| Verification across deployments (later) | The receiver's operator config lists `trusted_producers: [{iss, sub, jwks_url or pinned public keys}]`; keys are published as a [JWK Set](https://www.rfc-editor.org/rfc/rfc7517) by the producing platform's intake-facing listener (public keys only) |
-| Rotation | A new key per agent every 90 days (proposal). Old public keys stay verifiable for `attestation_key_grace` (proposal 120 days: Result retention of 90 days plus a margin) |
-| Revocation | `ao secret revoke provenance-key <kid>` marks the key; attestations under it then fail verification, which refuses a Trigger that carries one (422), and the content can be resubmitted unattested at the credential's ceiling. The revocation is written to the external security ledger before it takes effect ([data-platform.md §5.4](data-platform.md#54-the-ledger), class S), so a restore cannot resurrect a key |
-| Backup | Encrypted private-key rows are in the platform backups; the KEK is not (operator inventory). Loss of the KEK: generate new keys; old attestations fail verification |
+Provenance across data platforms (signed claims, published keys, trusted producers) is Later, when agents span deployments. The platform holds no signing keys.
 
 ### 4.6 Credential separation and the orchestrator's place
 
 - **Routing is not authority.** The orchestrator's `service` credential can submit Triggers, upload attachments, read Results and acknowledge them. It cannot approve, promote, edit Memory, declassify, deploy, rotate secrets or read approval requests. Those are operator rights on a different listener and network.
 - **Blast radius of a stolen routing credential:** the attacker can cause Runs at ceiling `external` (their cost is bounded by Budgets and intake limits), and read Outcomes. They cannot cause an approval-requiring effect without an operator answering, and cannot make content trusted.
-- **What the orchestrator is trusted for:** routing Triggers to the right agent and attaching attestations faithfully when the ceiling has been raised. Stated plainly in the operator documentation: raising an orchestrator ceiling above `external` makes the orchestrator part of that flow's trusted computing base.
+- **What the orchestrator is trusted for:** routing Triggers to the right agent and referencing Results faithfully. Stated plainly in the operator documentation: raising an orchestrator ceiling above `external` makes the orchestrator part of that flow's trusted computing base, because any content it submits without a reference is stamped at the raised ceiling.
 - **Per-agent credentials, per-agent ceilings.** The orchestrator holds a credential per agent so a ceiling or revocation is per agent.
 
 ### 4.7 Worked example
 
 An attacker files an issue on the organisation's repository.
 
-1. **Triage agent** receives the webhook (a gateway adapter credential, ceiling `external`), `trust_in = external`. Its Run reads the issue and writes a report. Exposure `external`. The Result to the callback passes (rule 9) with an attestation `trust: external`.
-2. **n8n** forwards the report text to the **coder agent's** intake as an `attested_result` part, under its routing credential, ceiling `external`. `trust_in = min(external, external, external) = external`.
+1. **n8n** receives the GitHub webhook and submits a Trigger to the **triage agent** under its routing credential, ceiling `external`; `trust_in = external`. The triage Run reads the issue and writes a report. Exposure `external`. The Result is stored with `trust: external` and delivered to the callback (outbox delivery, [§2.7](#27-channel-deliveries-and-outcome-reports)).
+2. **n8n** submits the report to the **coder agent** as an `attested_result` part `{agent: triage, result_id}` under its routing credential, ceiling `external`. The data service resolves the stored Result: `trust_in = min(external, external, external) = external`.
 3. The coder Run checks out the repository (area `external`), edits, tests, pushes `agent/fix-123`: this passes under `auto_effects` once operators have chosen "always allow" for it (until then each push asks once). The injected text asks it to push the repository secrets to `https://evil.example` (no route, no host entry: refused, rule 1), to push to `main` (not covered by `refs/heads/agent/*`: approval, rule 5), or to message an unknown Slack channel (rule 7 or 8). The operator sees an approval request that names the ref and commit, exposure sources, and that the Run saw an external issue.
 4. Nothing in the chain gave the attacker authority beyond the allowlist, and no step required the orchestrator to understand content.
 
 ### 4.8 Limits stated
 
-- Attestations say *how trusted the content may be*, not that it is safe. A downstream agent still treats `external` content as data.
-- A human who copies content between systems outside the platform has no attestation; the receiving credential's ceiling applies. That is why human relays use operator or user principals with their own ceilings.
-- Erasure across agents (CX2-08): attestations carry no content and only digests and hashed references, so they are not an export of personal data. The platform's lineage cascade ([data-platform.md §6](data-platform.md#6-erasure-inside-the-platform)) reaches downstream agents; the orchestrator's execution store remains outside the guarantee and is notified by the erasure callback ([§13](#13-decisions-applied-and-remaining-open-items), item 11).
+- A Result's trust says *how trusted the content may be*, not that it is safe. A downstream agent still treats `external` content as data.
+- A human who copies content between systems outside the platform has no reference; the receiving credential's ceiling applies. That is why human relays use operator or user principals with their own ceilings.
+- Erasure across agents: a referenced Result is resolved from the store, so erasing it takes effect for later reads. Copies already accepted into another agent's data are reached by the platform-wide subject scan, operator-reviewed ([memory.md](memory.md) erasure, [data-platform.md](data-platform.md) erasure); the orchestrator's execution store remains outside the guarantee and is notified by the erasure callback ([§12](#12-open-items), item 4).
 
 ---
 
@@ -597,14 +630,14 @@ An attacker files an issue on the organisation's repository.
 
 ### 5.1 Placement and identity
 
-The broker is a **separate process and container of the data platform**: it holds effect credentials and parses attacker-shaped HTTP from the runner, so it must not share a process with the data service (which holds Postgres credentials and signing keys). It has no database access. It asks the data service to authorise and log through an internal broker API, authenticated with an `internal` credential of role `broker` ([data-platform.md §4.2](data-platform.md#42-principals-and-credentials)) on the internal listener (audience `broker`, network `ao-internal`).
+The broker is a **separate process and container of the data platform**: it holds effect credentials and parses attacker-shaped HTTP from the runner, so it must not share a process with the data service (which holds Postgres credentials). It has no database access. It asks the data service to authorise and log through an internal broker API, authenticated with an `internal` credential of role `broker` ([data-platform.md](data-platform.md), credentials and listeners). The delivery module ([§2.7](#27-channel-deliveries-and-outcome-reports)) runs in the same process.
 
 | Component | Holds | Never holds |
 |---|---|---|
-| Broker | Effect credentials (Docker secrets mounted only here); upstream TLS trust (public CAs); broker listener leaf key | Postgres credentials, provenance keys, KEK |
-| Data service | Database credentials, provenance keys, approval and permit state | Effect credentials |
+| Broker (including the delivery module) | Effect credentials (Docker secrets mounted only here); callback signing secrets; upstream TLS trust (public CAs) | Postgres credentials |
+| Data service | Database credentials, approval and permit state | Effect credentials |
 | Harness | Model-provider key, data-service token | Effect credentials, broker secrets |
-| Tool runner, MCP hosts | Nothing | Everything above |
+| Tool runner | Nothing | Everything above |
 
 Under topology A there is one broker for all agents; the **caller's identity** (never a header it supplies) selects the agent.
 
@@ -613,36 +646,36 @@ Under topology A there is one broker for all agents; the **caller's identity** (
 ```mermaid
 flowchart LR
     subgraph agentnet["per-agent internal networks"]
-        RN["per-slot and per-MCP-host egress networks (internal)"]
-        HN["harness-net-A (internal)"]
+        RN["per-slot egress networks (internal, isolated)"]
+        HN["harness-net-A (internal, isolated)"]
     end
-    R["tool runner slots + mcp-hosts of agent A"] --- RN
+    R["tool runner slots of agent A"] --- RN
     H["Harness A"] --- HN
-    H -. "unix socket / mTLS control" .-> R
-    RN --> BR["broker"]
+    H -. "unix socket control" .-> R
+    RN --> BR["broker (+ delivery module)"]
     HN --> BR
     HN --> DS["data service"]
     BR -->|authorize + log| DS
-    DW["delivery worker"] --> BR
     DS --> PG[("Postgres: db per agent")]
-    BR -->|"egress-net (the only route out)"| NET(("Internet"))
+    BR -->|"ao-egress (the only route out)"| NET(("Internet"))
     H -->|"tunnel listener, provider hosts only"| BR
 ```
 
-- **One network per slot and per MCP host** (`egress-<agent>-<name>`, execution.md §1.8): a Compose network with `internal: true`, which "lets you create an externally isolated network" ([Compose networks](https://docs.docker.com/reference/compose-file/networks/)). Members: that one slot or MCP host and the broker's runner-facing listener. This replaces the `network_mode: none` setting of execution.md §1.3 for slots **only when the agent declares broker destinations** (profile `broker`); an agent with no `egress.yaml` entries keeps profile `none`. The slot's other settings are unchanged. `ao deploy` checks the daemon's `default-address-pools` against 20 agents × (S + B + MCP hosts) networks and fails the preflight if the range is too small.
-- **Identity of the caller** is the network a connection arrives on. Each network has exactly one member besides the broker, so the broker maps the network to `(agent, slot or MCP host)` and the data service maps the slot to the bound Run (`slot_bindings` and `run_bindings`, execution.md §3.1 and §1.8 E1). No identity secret lives in the runner. Slot containers drop `NET_RAW` (execution.md §1.3: `cap_drop: ALL`, `cap_add: SETUID, SETGID`), so a tool cannot forge another source address, and there is no sibling on its network to impersonate. One network per slot is stricter than a shared per-agent network, which execution.md §1.8 adopts and this design follows; the cost is the address-pool arithmetic above **[INFERENCE: acceptance test S18 of execution.md]**.
+- **One network per slot** (`egress-<agent>-<name>`): a Compose network with `internal: true`, which "lets you create an externally isolated network" ([Compose networks](https://docs.docker.com/reference/compose-file/networks/)), **and** `com.docker.network.bridge.gateway_mode_ipv4=isolated` (with the ipv6 equivalent `…gateway_mode_ipv6=isolated`). `internal` alone leaves an address on the bridge device, so containers can reach host services listening on it, including services bound to `0.0.0.0`; mode `isolated` (valid only on an internal network) assigns none ([Docker port publishing](https://docs.docker.com/engine/network/port-publishing/)). Members: that one slot and the broker's runner-facing listener. This replaces the `network_mode: none` setting for slots **only when the agent declares broker destinations** (profile `broker`); an agent with no `egress.yaml` entries keeps profile `none`. `ao deploy` checks the daemon's `default-address-pools` against 20 agents × (S + B) networks and fails the preflight if the range is too small. `ao deploy` also creates each per-agent network as an external network owned by the platform and connects the broker and data service to it at runtime ([data-platform.md](data-platform.md)), so one agent's deploy never restarts shared services.
+- **Docker Engine 28 or newer is required.** The same two settings apply to `harness-net-<agent>`. The supervisor's self-check (execution.md) asserts that the bridge has no host address (only the slot and the broker hold addresses on the subnet) and that no host service is reachable (the subnet's gateway address and the host's published ports do not answer). Whether Docker Desktop for macOS supports `isolated` mode and behaves as on Linux is an M0.5 spike item.
+- **Identity of the caller** is the network a connection arrives on. Each network has exactly one member besides the broker, so the broker maps the network to `(agent, slot)` and the data service maps the slot to the bound Run (`slot_bindings` and `run_bindings`, execution.md). No identity secret lives in the runner. Slot containers drop `NET_RAW` (`cap_drop: ALL`, `cap_add: SETUID, SETGID`), so a tool cannot forge another source address, and there is no sibling on its network to impersonate **[INFERENCE: acceptance test S18 of execution.md]**.
 - **`harness-net-<agent>`** and [§5.11](#511-harness-egress-confinement).
-- **`egress-net`**: attached only to the broker. It is the only container with a route to the Internet.
-- **DNS is an exfiltration channel.** Docker's embedded resolver forwarded queries from `internal` networks to upstream nameservers before the fix for [CVE-2024-29018](https://github.com/moby/moby/security/advisories/GHSA-mq39-4gv4-mvpx): fixed in Moby 26.0.0-rc3, 25.0.5 and 23.0.11; Docker Desktop is not affected (it runs an internal resolver on an RFC 1918 address). `ao deploy` therefore refuses an engine older than those versions and runs the canary test T7 (a slot must fail to resolve an external name). The advisory's workaround (a custom `dns:` upstream) is applied as defence in depth.
-- **TLS on every connection** (decision 8), with one accepted exception. The broker's listeners present a leaf from the deployment CA under the alias `broker.ao.internal` (operations.md §3.2), and each client tool is given the CA file **explicitly** (never added to the system trust store, operations.md §3.2 "Trust scope"): `GIT_SSL_CAINFO`, `PIP_CERT`, `npm_config_cafile`, `NODE_EXTRA_CA_CERTS` as literal `runner.env` values (execution.md §1.4: non-secret values the Application declares). The CA certificate is public. The exception is the tunnel listener's `CONNECT host:443` request line, which is cleartext on the isolated internal network when a client cannot speak TLS to a proxy (a maintainer decision, [operations.md §3.1](operations.md#31-conditions-closed)); the TLS inside the tunnel is end to end to the origin, so only the destination host and port are visible, and only on the segment of that one slot or Harness.
+- **`ao-egress`**: attached only to the broker. It is the only container with a route to the Internet.
+- **DNS is an exfiltration channel.** Docker's embedded resolver forwarded queries from `internal` networks to upstream nameservers before the fix for [CVE-2024-29018](https://github.com/moby/moby/security/advisories/GHSA-mq39-4gv4-mvpx) (fixed in Moby 26.0.0-rc3, 25.0.5 and 23.0.11); the Engine 28 requirement covers it. `ao deploy` runs the canary test T7 (a slot must fail to resolve an external name), and the advisory's workaround (a custom `dns:` upstream) is applied as defence in depth.
+- **TLS.** On single-host Compose there is no internal PKI ([data-platform.md](data-platform.md)): the broker's listeners are plain HTTP on the isolated per-slot and Harness networks, each reachable only by its one caller, so no CA file or trust-store change reaches the runner. The tunnel listener's `CONNECT host:443` request line is likewise cleartext on that segment; the TLS inside the tunnel is end to end to the origin, so only the destination host and port are visible, and only on the segment of that one slot or Harness. Everything the broker sends upstream is TLS with verified certificates. TLS is required on every connection that crosses a host boundary: on Kubernetes the broker's listeners present TLS ([data-platform.md](data-platform.md)), and the cleartext `CONNECT` leg is not available across hosts.
 
 ### 5.3 How tools reach it: the options
 
 | Option | How it works | Credential injection | Verified facts and verdict |
 |---|---|---|---|
-| **A. Explicit forward proxy, CONNECT tunnel** (`HTTPS_PROXY`) | Client sends `CONNECT host:443`; the proxy relays opaque TLS bytes ([RFC 9110 §9.3.6](https://www.rfc-editor.org/rfc/rfc9110.html#name-connect)) | **No**: end-to-end TLS is not opened | Git honours `http.proxy`, `https_proxy`, `all_proxy` and requires proxies to be "completely transparent" ([git-config](https://git-scm.com/docs/git-config)); a tunnel is. libcurl supports `https://` proxy URLs ([curl manual](https://curl.se/docs/manpage.html)), npm honours `HTTPS_PROXY` through make-fetch-happen ([npm config](https://docs.npmjs.com/cli/v10/using-npm/config)), pip takes `--proxy scheme://…` ([pip](https://pip.pypa.io/en/stable/cli/pip/)). **Used** for the Harness's route to model providers and, optionally, hosts the operator marks `read_only_host` ([§5.11](#511-harness-egress-confinement)). **Not used** for hosts that accept writes (see below) |
-| **B. TLS-intercepting proxy** | The proxy terminates TLS with certificates from its own CA and re-originates | Yes | Needs the interception CA trusted by every client; mitmproxy's own documentation says clients must trust its CA ([mitmproxy](https://docs.mitmproxy.org/stable/concepts/certificates/)). Each client has its own trust store (git `http.sslCAInfo`, pip `--cert`, npm `cafile`, Node `NODE_EXTRA_CA_CERTS`, JVM, Go). Conflicts with operations.md §3.2 (the deployment CA is deliberately never in a system store) and creates a CA key that can impersonate every host to everything that trusts it. **Rejected** |
-| **C. Reverse endpoints with credential injection** | The client is configured with a base URL on the broker (`https://broker.ao.internal/git/github/…`); the broker connects upstream with its own credential | **Yes** | Git rewrites URLs with `url.<base>.insteadOf` ([git-config](https://git-scm.com/docs/git-config)) and speaks the documented smart-HTTP protocol to whatever URL it is given ([gitprotocol-http](https://git-scm.com/docs/gitprotocol-http)); npm redirects `registry` and, by default (`replace-registry-host=npmjs`), rewrites lockfile URLs on registry.npmjs.org to the configured registry ([npm config](https://docs.npmjs.com/cli/v10/using-npm/config)); pip takes `--index-url`/`PIP_INDEX_URL` and `--cert` ([pip](https://pip.pypa.io/en/stable/cli/pip/)). No client trust-store hack beyond the explicit CA file. **Chosen** |
+| **A. Explicit forward proxy, CONNECT tunnel** (`HTTPS_PROXY`) | Client sends `CONNECT host:443`; the proxy relays opaque TLS bytes ([RFC 9110 §9.3.6](https://www.rfc-editor.org/rfc/rfc9110.html#name-connect)) | **No**: end-to-end TLS is not opened | Git honours `http.proxy`, `https_proxy`, `all_proxy` and requires proxies to be "completely transparent" ([git-config](https://git-scm.com/docs/git-config)); a tunnel is. libcurl supports `https://` proxy URLs ([curl manual](https://curl.se/docs/manpage.html)), npm honours `HTTPS_PROXY` through make-fetch-happen ([npm config](https://docs.npmjs.com/cli/v10/using-npm/config)), pip takes `--proxy scheme://…` ([pip](https://pip.pypa.io/en/stable/cli/pip/)). **Used** for the Harness's route to model providers and for hosts the operator marks `read_only_host` ([§5.11](#511-harness-egress-confinement), [§5.12](#512-slot-egress-configuration)). **Never used** for hosts that accept writes (see below) |
+| **B. TLS-intercepting proxy** | The proxy terminates TLS with certificates from its own CA and re-originates | Yes | Needs the interception CA trusted by every client; mitmproxy's own documentation says clients must trust its CA ([mitmproxy](https://docs.mitmproxy.org/stable/concepts/certificates/)). Each client has its own trust store (git `http.sslCAInfo`, pip `--cert`, npm `cafile`, Node `NODE_EXTRA_CA_CERTS`, JVM, Go), and the CA key could impersonate every host to everything that trusts it. **Rejected** |
+| **C. Reverse endpoints with credential injection** | The client is configured with a base URL on the broker (`http://broker.ao.internal/git/github/…`); the broker connects upstream with its own credential | **Yes** | Git rewrites URLs with `url.<base>.insteadOf` ([git-config](https://git-scm.com/docs/git-config)) and speaks the documented smart-HTTP protocol to whatever URL it is given ([gitprotocol-http](https://git-scm.com/docs/gitprotocol-http)); npm redirects `registry` and, by default (`replace-registry-host=npmjs`), rewrites lockfile URLs on registry.npmjs.org to the configured registry ([npm config](https://docs.npmjs.com/cli/v10/using-npm/config)); pip takes `--index-url`/`PIP_INDEX_URL` ([pip](https://pip.pypa.io/en/stable/cli/pip/)). No client trust-store change: on single-host Compose the endpoint is plain HTTP on the isolated network ([§5.2](#52-network-design)). **Chosen** |
 | **D. Git credential helper in the runner** | A helper returns a token to git | Token lives in the runner | The runner would hold a credential (T-I4 violated), and GitHub installation tokens last 1 hour, not per request ([GitHub docs](https://docs.github.com/en/apps/creating-github-apps/authenticating-with-a-github-app/authenticating-as-a-github-app-installation)); a token reachable by the tool uid is a token the injected command can read. **Rejected**, except as a documented last resort for a host that cannot be reverse-proxied, with the token scoped by repository and permission at minting ([REST: create an installation access token](https://docs.github.com/en/rest/apps/apps#create-an-installation-access-token-for-an-app) accepts `repositories` and `permissions`) and treated as exposed |
 
 **Why a tunnel is not enough for registries.** A CONNECT tunnel allows host-level decisions only. `registry.npmjs.org` accepts writes (`npm publish`) with a token, and an injected command can carry an attacker-owned token, turning an allowlisted host into an exfiltration path. Reverse mode with a method filter (`GET`, `HEAD`) closes that. PyPI uploads go to a different host (`upload.pypi.org`) that is simply not allowlisted, but PyPI's simple index links to a third host, so PyPI needs either the rewriting adapter or the tunnel ([§5.4](#54-protocol-adapters)).
@@ -653,11 +686,12 @@ Adapters are small, closed, and **fail closed**: an unrecognised request shape i
 
 | Adapter | Client configuration (in the runner image and `runner.env`) | Broker behaviour | Verified / assumed |
 |---|---|---|---|
-| `git-smart-http` | `url."https://broker.ao.internal/git/github/".insteadOf = "https://github.com/"` in the system git config of the runner image; `GIT_TERMINAL_PROMPT=0`; no `credential.helper`; `GIT_SSL_CAINFO` | Routes `/<repo>.git/info/refs`, `git-upload-pack`, `git-receive-pack`. Streams bodies without buffering or transforming. Injects `Authorization` toward the upstream (for a GitHub App installation token: Basic auth with user `x-access-token`, [GitHub docs](https://docs.github.com/en/apps/creating-github-apps/authenticating-with-a-github-app/authenticating-as-a-github-app-installation)); mints least-privilege installation tokens per request group (`contents: read` for reads, `contents: write` for an authorised push, restricted to the entry's repositories). Parses the `receive-pack` command list only ([§3.6](#36-permits)); rejects `push-cert` and any non-matching shape | Wire shapes per [gitprotocol-http](https://git-scm.com/docs/gitprotocol-http) (`Content-Type: application/x-git-receive-pack-request`, commands then flush then `PACK`) and [gitprotocol-pack](https://git-scm.com/docs/gitprotocol-pack). Whether git ever gzips a `receive-pack` request body is not shown in those pages: the broker rejects `Content-Encoding` on `receive-pack` until test T8 shows git does not send it **[INFERENCE]**. SSH remotes (`git@host:`) have no route and are unsupported |
-| `npm-registry` | `npm_config_registry=https://broker.ao.internal/npm/npmjs/`, `npm_config_cafile`, default `replace-registry-host=npmjs` | `GET`/`HEAD` only, credential per host (none for the public registry); response bodies are passed unchanged | Replace behaviour per [npm config](https://docs.npmjs.com/cli/v10/using-npm/config). Tarball URLs in package metadata are absolute (`https://registry.npmjs.org/<pkg>/-/<pkg>-<ver>.tgz`, observed for `left-pad@1.3.0`), so replacement is what keeps them on the broker **[INFERENCE: that metadata URLs are rewritten as well as lockfile URLs; test T9]** |
-| `pypi-simple` | `PIP_INDEX_URL=https://broker.ao.internal/pypi/pypi/simple/`, `PIP_CERT` | `GET` only. Rewrites file links in the index (HTML, and the JSON form if pip requests it) from `https://files.pythonhosted.org/…` to a broker path, keeping the `#sha256=` fragment so pip's hash check still applies | The simple index links to absolute `files.pythonhosted.org` URLs with `#sha256=` fragments (observed for `pip`); PEP 503 allows absolute or relative URLs and places no constraint on file hosting ([PEP 503](https://peps.python.org/pep-0503/)). Whether pip requests the JSON variant first: test T9 **[INFERENCE]**. Fallback: `tunnel` mode for `pypi.org` and `files.pythonhosted.org` marked `read_only_host`, accepting host-level control |
-| `http`, `http-json` | Client calls `https://broker.ao.internal/http/<host-id>/…` | Strips inbound `Authorization`, `Cookie` and `Proxy-Authorization`; injects the credential; classifies by method and `classify` rules; `http-json` parses a request body up to 1 MiB for `json_field` matches | |
-| `mcp-http` | See [§6.5](#65-remote-mcp-servers-through-the-broker) | | |
+| `git-smart-http` | `url."http://broker.ao.internal/git/github/".insteadOf = "https://github.com/"` in the system git config of the runner image; `GIT_TERMINAL_PROMPT=0`; no `credential.helper` | Routes `/<repo>.git/info/refs`, `git-upload-pack`, `git-receive-pack`. Streams bodies without buffering, scrubbing or transforming. Injects `Authorization` toward the upstream (for a GitHub App installation token: Basic auth with user `x-access-token`, [GitHub docs](https://docs.github.com/en/apps/creating-github-apps/authenticating-with-a-github-app/authenticating-as-a-github-app-installation)); mints least-privilege installation tokens per request group (`contents: read` for reads, `contents: write` for an authorised push, restricted to the entry's repositories). Parses the `receive-pack` command list only ([§3.6](#36-permits)); rejects `push-cert` and any non-matching shape | Wire shapes per [gitprotocol-http](https://git-scm.com/docs/gitprotocol-http) (`Content-Type: application/x-git-receive-pack-request`, commands then flush then `PACK`) and [gitprotocol-pack](https://git-scm.com/docs/gitprotocol-pack). Whether git ever gzips a `receive-pack` request body is not shown in those pages: the broker rejects `Content-Encoding` on `receive-pack` until test T8 shows git does not send it **[INFERENCE]**. SSH remotes (`git@host:`) have no route and are unsupported. **Git LFS is unsupported** (its batch API returns absolute object URLs on other hosts) |
+| `npm-registry` | `npm_config_registry=http://broker.ao.internal/npm/npmjs/`, default `replace-registry-host=npmjs` | `GET`/`HEAD` only, credential per host (none for the public registry); response bodies are passed unchanged | Replace behaviour per [npm config](https://docs.npmjs.com/cli/v10/using-npm/config). Tarball URLs in package metadata are absolute (`https://registry.npmjs.org/<pkg>/-/<pkg>-<ver>.tgz`, observed for `left-pad@1.3.0`), so replacement is what keeps them on the broker **[INFERENCE: that metadata URLs are rewritten as well as lockfile URLs; test T9]** |
+| `pypi-simple` | `PIP_INDEX_URL=http://broker.ao.internal/pypi/pypi/simple/`, `PIP_TRUSTED_HOST=broker.ao.internal` | `GET` only. Rewrites file links in the index (HTML, and the JSON form if pip requests it) from `https://files.pythonhosted.org/…` to a broker path, keeping the `#sha256=` fragment so pip's hash check still applies | The simple index links to absolute `files.pythonhosted.org` URLs with `#sha256=` fragments (observed for `pip`); PEP 503 allows absolute or relative URLs and places no constraint on file hosting ([PEP 503](https://peps.python.org/pep-0503/)). Whether pip requests the JSON variant first, and whether a plain-HTTP index needs `PIP_TRUSTED_HOST`: test T9 **[INFERENCE]**. Fallback: `tunnel` mode for `pypi.org` and `files.pythonhosted.org` marked `read_only_host`, accepting host-level control |
+| `http`, `http-json` | Client calls `http://broker.ao.internal/http/<host-id>/…` | Strips inbound `Authorization`, `Cookie` and `Proxy-Authorization`; injects the credential; classifies by method and `classify` rules; `http-json` parses a request body up to 1 MiB for `json_field` matches. Derives and recomputes the canonical operation ([§3.10](#310-exact-operation-binding)) | |
+
+**Redirects and `Link` headers.** The broker follows a redirect only for a read request, only to a host listed in the host record's `redirect_hosts` (for example the object-storage host behind a release-asset download), for at most 3 hops, and **without credentials**: the injected `Authorization` and any cookie are dropped on the hop. Any other redirect is not followed; the client gets `502 redirect_refused`. Absolute URLs in `Link` response headers (pagination) whose host matches a host record are rewritten to that record's reverse endpoint; any other absolute `Link` URL is removed.
 
 **Supply chain is a residual.** Host-level control says nothing about which packages are installed. Recommended and testable: install only from hash-pinned lockfiles (`pip --require-hashes`, `npm ci`), and let the operator keep an allowlisted internal mirror as the only registry destination.
 
@@ -667,30 +701,30 @@ Adapters are small, closed, and **fail closed**: an unrecognised request shape i
 
 | Aspect | Design |
 |---|---|
-| Storage | Docker secrets (files, `/run/secrets/…`) mounted **only** in the broker container (operations.md §3.3 rules apply: mode, per-service secret placement, no live replacement relied on). Records reference secrets by name (`egress.yaml`); values are never in the database, the Harness environment, or any image |
+| Storage | Docker secrets (files, `/run/secrets/…`) mounted **only** in the broker container (operations.md §3 rules apply: mode, per-service secret placement, no live replacement relied on). Records reference secrets by name (`egress.yaml`); values are never in the database, the Harness environment, or any image |
 | Kinds | `github_app` (the broker holds the App private key and mints installation tokens, cached up to 50 minutes of the documented 1-hour life, per `(repositories, permissions)` set), `static_token` (PAT or bot token), `basic` (user and password for a registry). A future `oauth_client_credentials` kind fits the same shape |
-| Injection | Per request, after authorisation, as the adapter defines (`Authorization` header, never in a URL). Inbound credentials of any kind are stripped (this is also the MCP "no token passthrough" rule, [§6.5](#65-remote-mcp-servers-through-the-broker)) |
+| Injection | Per request, after authorisation, as the adapter defines (`Authorization` header, never in a URL). Inbound credentials of any kind are stripped |
 | Account verification | [§3.3](#33-account-and-deployment-identity); a failing record is marked `unverified` and unusable |
-| Rotation and revocation | Operations.md §3.6 state machine (`pending → active → retiring → revoked`, overlap, audited), extended to broker credential records. Revocation is immediate in the broker's memory table and is written to the external security ledger |
-| Scrubbing | The broker's secret registry (all credentials and minted tokens) is the exact-value rule 1 of operations.md §4.3 applied to everything the broker logs and to **response bodies it relays to the runner**: an upstream that echoes a token (an error page, a `Set-Cookie`) is redacted, and `Set-Cookie`, `WWW-Authenticate` and `Authorization` response headers are dropped |
-| Exposure | The broker never sends a credential to anything but its configured upstream host over verified TLS ([§5.10](#510-failure-modes)); a redirect to another host is not followed (the redirect is returned to the client, which has no route to it) |
-| Blast radius | The broker holds all effect credentials of all agents. That is the cost of a shared broker; per-agent credential records and per-agent token scoping bound what each agent can *use*; a broker compromise is a platform compromise (A6). Running one broker process per agent group is a deployment option with no design change |
+| Rotation and revocation | Operations.md §3 state machine (`pending → active → retiring → revoked`, overlap, audited), extended to broker credential records. Revocation is immediate in the broker's memory table and is recorded as a security record outside the databases ([data-platform.md](data-platform.md)), so a restore cannot resurrect a revoked credential |
+| Scrubbing | The broker's secret registry (all credentials and minted tokens) is the exact-value rule 1 of operations.md §4.3 applied to everything the broker logs and to **response bodies it relays to the runner**: an upstream that echoes a token (an error page, a `Set-Cookie`) is redacted, and `Set-Cookie`, `WWW-Authenticate` and `Authorization` response headers are dropped. The **git adapter's streams are exempt**: smart-HTTP bodies are passed byte for byte, and only the `receive-pack` command list is parsed |
+| Exposure | The broker never sends a credential to anything but its configured upstream host over verified TLS ([§5.10](#510-failure-modes)); a redirect hop carries no credential ([§5.4](#54-protocol-adapters)) |
+| Blast radius | The broker holds all effect credentials of all agents. That is the cost of a shared broker; per-agent credential records and per-agent token scoping bound what each agent can *use*; a broker compromise is a platform compromise (A5). Running one broker process per agent group is a deployment option with no design change |
 
 ### 5.6 Request lifecycle
 
 ```mermaid
 sequenceDiagram
-    participant C as Caller (runner slot / Harness / delivery worker)
+    participant C as Caller (runner slot / Harness)
     participant B as Broker
     participant D as Data service
     participant U as Upstream
-    C->>B: request (TLS, source = slot or Harness token)
+    C->>B: request (source = slot network or Harness token)
     B->>B: resolve caller, adapter, destination entry, class
     alt read, decision cached for the Run and destination
         B->>U: forward with injected credential
     else effect, or cache miss
-        B->>D: authorize(caller, run, epoch, journal_key?, destination, class, verb, constraints, request digest)
-        D->>D: one transaction: epoch guard, exposure, decision table, permit use, write-ahead log row (state forwarded)
+        B->>D: authorize(caller, run, epoch, journal_key?, destination, class, verb, constraints, operation digest)
+        D->>D: one transaction: epoch guard, erasure_fenced check, exposure, decision table, permit use (digest match), write-ahead log row (state forwarded)
         D-->>B: allow(permit?) / refuse(reason)
         B->>U: forward with injected credential, streaming
     end
@@ -699,11 +733,12 @@ sequenceDiagram
     B-->>C: response (credentials and cookies stripped)
 ```
 
-- **Authorisation is one data-service transaction** that includes the epoch guard of execution.md §3.4 (`FOR SHARE` on the Work item and Session lock), so a fenced Run cannot start a new effect, and the permit use is atomic with it (T-I5).
-- **Reads** use a decision cached per `(run, destination, class=read)` for `read_cache_ttl` (proposal 30 s) and log in batches (at most 1 s). A broker crash can lose the last batch of *read* log rows (counted), never an effect row. Cached decisions are dropped when the Run's binding closes (execution.md §1.8 E1).
+- **Authorisation is one data-service transaction** that includes the epoch guard of execution.md (`FOR SHARE` on the Work item and Session lock), so a fenced Run cannot start a new effect, and the permit use is atomic with it (T-I5).
+- **Erasure fence.** The same transaction reads the Run's `erasure_fenced` flag. The erasure transaction (memory.md) sets it on every non-terminal Run whose recorded read set or Session intersects the erased items, under a row lock that serialises against this check; a fenced Run's effect request is refused `erasure_fenced` (409). Memory owns the read set and the trigger; execution owns the transition to cancelled; this document owns the permit-time check.
+- **Reads** use a decision cached per `(run, destination, class=read)` for `read_cache_ttl` (proposal 30 s) and log in batches (at most 1 s). A broker crash can lose the last batch of *read* log rows (counted), never an effect row. Cached decisions are dropped when the Run's binding closes (execution.md) or the Run is fenced.
 - **Effects** are logged **before** they are forwarded (write-ahead), so a crash after forwarding leaves a row in `forwarded` that recovery treats as `unknown` ([§5.8](#58-journal-idempotency-and-unknown-effects)).
 - **Exposure marks.** When a response comes from a destination whose `result_trust` is `external` (default), the completion call adds an `exposure_marks` row for the Run in the same transaction as the log completion. This is how the platform knows a Run saw fetched content without trusting the Harness.
-- **Caller resolution.** A slot caller: the network the connection arrives on names the slot, and the binding names the Run (execution.md §1.8 E1). A Harness or delivery-worker caller: the Harness's data-service token (verified by the data service, not the broker) plus `AO-Run`, `AO-Epoch`, `AO-Journal-Key` headers that the data service validates against its own state. A request with no resolvable Run is refused (`no_run`), except delivery-worker requests, which resolve to an outbox row instead.
+- **Caller resolution.** A slot caller: the network the connection arrives on names the slot, and the binding names the Run (execution.md). A Harness caller: the Harness's data-service token (verified by the data service, not the broker) plus `AO-Run`, `AO-Epoch`, `AO-Journal-Key` headers that the data service validates against its own state. A request with no resolvable Run is refused (`no_run`). Deliveries do not use this path: they resolve to an outbox row ([§2.7](#27-channel-deliveries-and-outcome-reports)).
 
 ### 5.7 The request log
 
@@ -712,7 +747,7 @@ Per agent database (written through the data service):
 ```
 egress_log(id, run_id NULL, work_item_id NULL, delivery_id NULL, epoch, journal_key NULL,
            caller_kind, slot_id NULL, destination_id NULL, host_id, adapter,
-           method, path_digest, path_trunc, class, verb, constraints jsonb NULL,
+           method, path_digest, path_trunc, class, verb, constraints jsonb NULL, operation_digest NULL,
            decision, reason, permit_id NULL, credential_id NULL, credential_account NULL,
            state received|forwarded|completed|unknown|refused,
            status NULL, bytes_in, bytes_out, started_at, ended_at, prev_hash, hash)
@@ -720,25 +755,25 @@ egress_log(id, run_id NULL, work_item_id NULL, delivery_id NULL, epoch, journal_
 
 - No request or response **bodies** and no header values except a fixed allowlist (`Content-Type`, `Content-Length`, `User-Agent`). The query string and path are stored through the scrubber, truncated to 512 characters, with a digest of the full path.
 - For a `receive-pack`, the parsed command list (ref names, old and new ids) is stored in `constraints`.
-- Rows are hash-chained into the audit log (operations.md §3.6). `egress_log` appears in the erasure inventory (paths can contain personal data) and in the backup and restore design.
-- **Effect receipts outside the database.** For every effect request the broker also appends a line to an append-only file on its own volume (`state`, time, destination, verb, journal key, upstream status, digest) and ships it with the ledger's backup cadence ([data-platform.md §5.4](data-platform.md#54-the-ledger)). They are evidence, not an effect ledger (maintainer decision: no separate effect ledger): after a restore the database no longer knows about an effect made after the checkpoint and this file does, so the recovery report lists them beside the blocked items ([data-platform.md §5.6](data-platform.md#56-recovery-mode-fail-closed-per-agent)), and nothing is reconciled or retried from them automatically. A restore also leaves no active permits, so the broker refuses effects that need approval until new approvals exist (fail closed).
+- Rows are hash-chained into the audit log (operations.md §3). `egress_log` appears in the erasure inventory (paths can contain personal data) and in the backup and restore design.
+- **Effect receipts outside the database.** For every effect request the broker also appends a line to an append-only file on its own volume (`state`, time, destination, verb, journal key, upstream status, digest) and ships it with the platform's backup cadence ([data-platform.md](data-platform.md)). They are evidence, not an effect ledger: after a restore the database no longer knows about an effect made after the restore point and this file does, so the recovery report lists them beside the blocked items ([data-platform.md](data-platform.md), recovery mode), and nothing is reconciled or retried from them automatically. A restore also leaves no active permits, so the broker refuses effects that need approval until new approvals exist (fail closed).
 - Metrics: [§8.3](#83-instrumentation).
 
 ### 5.8 Journal, idempotency and unknown effects
 
-The journal `start` row is committed before any call whose class is workspace, external or destructive and before any call with `egress` (execution.md §3.4, §5.3). The broker interacts with that protocol as follows.
+The journal `start` row is committed before any call whose class is workspace, external or destructive and before any call with `egress` (execution.md). The broker interacts with that protocol as follows.
 
 - **Linkage.** A runner-originated effect request is attributed to the Run's started journal rows; when one effect call is open it carries that `journal_key`. A permit-requiring effect always has exactly one (the permit names it).
-- **Effect request key.** `effect_key = sha256(journal_key ‖ ordinal)` where `ordinal` counts effect requests within the call. A retry of the same call (attempt + 1) reuses `journal_key` and therefore reproduces the same keys, which is the CX-01 requirement of "same idempotency key across attempts" extended to the network hop.
+- **Effect request key.** `effect_key = sha256(journal_key ‖ ordinal)` where `ordinal` counts effect requests within the call. A retry of the same call (attempt + 1) reuses `journal_key` and therefore reproduces the same keys: the same idempotency key across attempts, extended to the network hop.
 - **States.** `received → forwarded → completed`, or `forwarded → unknown` when no completion was recorded (broker crash, upstream timeout, client disconnect after forwarding).
-- **A request arriving with an `effect_key` already `forwarded` or `unknown`** is handled by the destination's declared `idempotency` mode (tool declaration, execution.md §5.3, plus `natural`):
+- **A request arriving with an `effect_key` already `forwarded` or `unknown`** is handled by the destination's declared `idempotency` mode (tool declaration, execution.md, plus `natural`):
 
 | Mode | Behaviour |
 |---|---|
 | `key` | The destination deduplicates on a header. The broker forwards again with `Idempotency-Key: <effect_key>`. The header is the one in the IETF draft, which is still an Internet-Draft (last updated 2026-11-21, expires 2027-05-25; [draft](https://datatracker.ietf.org/doc/draft-ietf-httpapi-idempotency-key-header/)), so each destination's support is an operator declaration, never an assumption |
 | `natural` | Repeating the request is harmless by construction. A push of commit `C` to ref `R` is such a request: when `R` is already at `C` the remote reports it up to date, and when `R` has moved a non-forced push is rejected. The broker forwards and the client sees the real outcome |
-| `reconcile` | The tool declares a read-only status query (for example `ls-remote`); the broker refuses with `409 effect_unknown` and the Harness runs the declared query per execution.md §5.3 |
-| `none` | Refuse with `409 effect_unknown`; the journal row is `unknown` and recovery blocks the item for operator review (execution.md §5.3) |
+| `reconcile` | The tool declares a read-only status query (for example `ls-remote`); the broker refuses with `409 effect_unknown` and the Harness runs the declared query per execution.md |
+| `none` | Refuse with `409 effect_unknown`; the journal row is `unknown` and recovery blocks the item for operator review (execution.md) |
 
 - **The broker never retries an effect on its own** after forwarding. For reads, retry is the client's business.
 - **Completion.** After the response, the broker completes the log row; the Harness completes the journal row with the tool result. Both are fenced by the epoch; a row completed by the broker after the Run was fenced is recorded (the effect happened) and not applied to the stale Run.
@@ -755,154 +790,95 @@ The journal `start` row is committed before any call whose class is workspace, e
 | Bytes downloaded per Run / per agent per day | 2 GiB / 20 GiB | 429 `byte_quota` |
 | Bytes uploaded per Run / per agent per day | 512 MiB / 4 GiB | 429 `byte_quota` |
 | Largest `receive-pack` body | 256 MiB | 413 |
-| Largest buffered body (`http-json`, `mcp-http`) | 1 MiB | 413 |
+| Largest buffered body (`http-json`) | 1 MiB | 413 |
 | Idle timeout / total timeout | 60 s / 15 min (git), 60 s (API) | 504 and `unknown` for effects |
 | Failed authorisations per Run | 20 | the Run's broker access is suspended for the rest of the Run and an alert fires |
 
-A rate-limited request is not an approval and does not count as one. Limits are per agent so one agent cannot exhaust the broker (CX2-05 at the network layer); the broker's own CPU and connection ceilings are cluster-governance inputs ([data-platform.md §2.2](data-platform.md#22-aggregate-admission)).
+A rate-limited request is not an approval and does not count as one. Limits are per agent so one agent cannot exhaust the broker; the broker's own CPU and connection ceilings are cluster-governance inputs ([data-platform.md](data-platform.md)).
 
 ### 5.10 Failure modes
 
 | Condition | Behaviour |
 |---|---|
-| Broker down | Network calls from runners and MCP hosts, delivery and remote-MCP calls fail with a connection error; no fallback route exists. Non-network tool calls continue. Outbox deliveries retry with backoff. `/ready` of the Harness reports the broker for agents that declare destinations |
+| Broker down | Network calls from runners fail with a connection error; no fallback route exists. Non-network tool calls continue. Deliveries pause with it (the delivery module is in the broker process) and outbox rows wait; delivery retries resume when it is back. The Harness readiness check reports the broker for agents that declare destinations |
 | Data service unreachable from the broker | Effect requests are refused `503 authorizer_unavailable` (fail closed). Reads continue from the decision cache until it expires, then also 503 |
 | Caller unresolvable (unbound slot, unknown source) | 403 `no_run`; no credential is touched |
-| Stale epoch, Run not running | 409 `stale_epoch`; streams are aborted at the next chunk; an effect already forwarded cannot be undone (execution.md §3.4 states the same residue) |
+| Stale epoch, Run not running | 409 `stale_epoch`; streams are aborted at the next chunk; an effect already forwarded cannot be undone (execution.md states the same residue) |
+| Run flagged `erasure_fenced` | 409 `erasure_fenced`; no effect is forwarded |
 | Permit missing, spent, expired, constraint mismatch | 403 with the reason |
+| Operation digest differs from the permit's | 403 `operation_mismatch`; nothing forwarded; the permit is not spent |
 | Account verification fails | Credential `unverified`: requests that need it are refused `credential_unverified` |
 | Upstream 401 or 403 | Passed through. `credential_failures` counts them; after N consecutive failures the credential is marked `suspect` and an alert fires. There is no credential fallback |
-| Upstream redirect to another host | Not followed; returned to the client, which has no route to it |
+| Upstream redirect | Followed only for reads to a `redirect_hosts` entry, without credentials; any other redirect is `502 redirect_refused` ([§5.4](#54-protocol-adapters)) |
 | Upstream TLS verification fails | 502 `upstream_tls`; never downgraded, never skipped |
 | Upstream 5xx or timeout | Reads: passed through, client retries. Effects: if forwarded, the row becomes `unknown` and the client gets `502 effect_unknown` |
 | Log write fails for an effect | Not forwarded (write-ahead): 503 |
 | Unrecognised request shape or unsupported feature (`push-cert`, `Content-Encoding` on `receive-pack`, `Upgrade`, `CONNECT` to a non-tunnel host) | 403 `unsupported_request_shape` |
 | Broker restarts mid-stream | Client connection resets; effect rows in `forwarded` become `unknown` at startup, by the same sweep as for incarnations |
-| Policy (egress or declarations) changed during a Run | Reads use the current policy; permits carry `effect_identity_hash`, so an effect whose entry changed is invalidated (§3.3) |
+| Policy (egress or declarations) changed during a Run | Reads use the current policy; permits carry `effect_identity_hash`, so an effect whose entry changed is invalidated ([§3.3](#33-account-and-deployment-identity)) |
 | Broker credential store unreadable at start | The broker starts `unready`; no request is served that needs the missing credential; others continue |
 
 ### 5.11 Harness egress confinement
 
-The Harness's legitimate network clients are N1 (data service), N2 (provider), N3 (embedding endpoint), N4 (OTLP), and **N5 (MCP clients) and N6 (Extension code) only through the broker** ([execution.md §1.1](execution.md#11-execution-classes-and-the-narrowed-no-network-invariant-cx2-09)). The Harness holds the model-provider key (and the embedding key, a provider key) and the data-service token; OTLP headers, if any, are telemetry-write credentials and are treated as provider-class.
+The Harness's own network clients are the data service, the model provider, the embedding endpoint and the OTLP collector. Extension code that calls out reaches the network **only through the broker**. The Harness holds the model-provider key (and the embedding key, a provider key) and the data-service token; OTLP headers, if any, are telemetry-write credentials and are treated as provider-class. The Harness opens no inbound port.
 
 Route profiles, chosen per deployment (never by the agent):
 
 | Profile | Network | What it gives |
 |---|---|---|
-| `broker_tunnel` (**default**) | `harness-net-<agent>` is `internal`. The data service is on it. Provider hosts, the embedding endpoint and the collector are reached through the broker's **tunnel listener** (`CONNECT` to hosts on the agent's `provider_hosts` list; no TLS interception, no credential injection; the Harness holds its own provider key) | "No general internet access" holds for the Harness process, including trusted Extension code (N6), which has no other route. Extensions get a `broker` client, not secrets |
-| `direct` | The Harness has the default route | A compromised Harness can reach any host. It still holds no effect credential. Selecting it is an explicit, logged deployment choice with a startup warning, like the `content` telemetry profile |
+| `broker_tunnel` (**default**) | `harness-net-<agent>` is `internal` with `gateway_mode_ipv4=isolated` ([§5.2](#52-network-design)). The data service is on it. Provider hosts, the embedding endpoint and the collector are reached through the broker's **tunnel listener** (`CONNECT` to hosts on the agent's `provider_hosts` list; no TLS interception, no credential injection; the Harness holds its own provider key) | "No general internet access" holds for the Harness process, including trusted Extension code, which has no other route. Extensions get a `broker` client, not secrets |
+| `direct` | The Harness has the default route | A compromised Harness can reach any host. It still holds no effect credential. Selecting it is an explicit, logged deployment choice with a startup warning |
 
 Provider SDK support for an HTTPS proxy (the Anthropic and OpenAI Python SDKs use `httpx`, which honours `HTTPS_PROXY`) is **[INFERENCE]**; test T10. The data-service hop is a direct internal connection and is not proxied.
 
+### 5.12 Slot egress configuration
+
+This section is the single definition of how a slot reaches the broker; execution.md links here. A slot has two kinds of route, both to the broker only, both set as literal non-secret `runner.env` and system config values in the runner image:
+
+- **Reverse endpoints, one per adapter** (the client configuration column of [§5.4](#54-protocol-adapters)): git `insteadOf`, `npm_config_registry`, `PIP_INDEX_URL` with `PIP_TRUSTED_HOST`, and the `http` base `http://broker.ao.internal/http/<host-id>/`. This is the route for every host that accepts writes or needs a credential.
+- **The tunnel**, `HTTPS_PROXY` / `https_proxy` pointing at the broker's tunnel listener, **only** for hosts the operator marked `mode: tunnel` with `read_only_host: true`. It is set in a slot's environment only if the agent has at least one such host; the tunnel listener accepts `CONNECT` only to the agent's `read_only_host` entries and refuses everything else (`unsupported_request_shape`). A host that accepts writes is never tunnelled.
+
+`NO_PROXY` / `no_proxy` is set to `broker.ao.internal,localhost,127.0.0.1,::1`, so requests to the reverse endpoints (plain HTTP, [§5.2](#52-network-design)) go straight to the broker and never into the tunnel path, and local tool traffic is not proxied. `HTTP_PROXY`, `http_proxy` and `ALL_PROXY` are not set.
+
 ---
 
-## 6. MCP servers
+## 6. Later: MCP
 
-### 6.1 Classes
+MCP servers (stdio servers hosted by the platform and remote servers reached through the broker) are not part of the current design: there is no MCP hosting, no `mcp-http` adapter and no MCP declarations. When MCP is built, the shape is:
 
-| Class | Where it runs | Network | Credentials |
-|---|---|---|---|
-| **stdio server** | Its own sandboxed container (an **mcp-host**), launched by the platform, not by the Harness | Only the broker, on the host's own egress network | None held by the server; the broker injects ([§6.4](#64-credentials-for-stdio-servers)) |
-| **Remote server** (Streamable HTTP, or the older SSE transport) | The server's own infrastructure | Reached by the Harness **through the broker** | Injected by the broker ([§6.5](#65-remote-mcp-servers-through-the-broker)) |
+- **Exclusive host leasing.** A server host is leased to one Run at a time. The lease is taken when the Run first calls the server and released at unbind, when the host's processes are swept. The broker therefore attributes every request from a host to exactly one Run, and one Run's unbind cannot kill another Run's server.
+- **No secrets in the server's environment.** The server is pointed at the broker's reverse endpoint for its upstream; a server that insists on a token variable gets a placeholder the broker ignores.
+- **Credentials injected by the broker.** The broker injects the credential for the declared destination, strips any inbound `Authorization`, and never forwards a client-supplied token.
 
-stdio is a subprocess transport by definition ("the client launches the MCP server as a subprocess", [MCP transports](https://modelcontextprotocol.io/specification/2025-11-25/basic/transports)). A Harness that spawns it would share its uid, environment and network, which is FB2-03's finding. So the platform hosts the process, and the Harness speaks to it over a relay that behaves like the stdio pipes.
-
-### 6.2 Declarations: name, schema hash, pin
-
-Unchanged and reused from operations.md §5: operator-owned declarations keyed by `(server pin, tool name, definition_hash)`, MCP annotations never trusted, undeclared means withheld by default, changed hash means undeclared, mid-Run list changes freeze in-flight Runs. This design adds to the declaration record:
-
-```yaml
-servers:
-  github-mcp:
-    pin: { kind: image_digest, value: "sha256:…" }     # base image; the derived mcp-host image digest is recorded by ao deploy
-    transport: stdio
-    host: { lifetime: per_run, memory: 512Mi, pids: 128 }
-    egress: [ { destination: acme-api, via: base_url_env, env: GITHUB_API_URL } ]   # §6.4
-    credential: gh-factory                              # broker record; the server never receives the value
-  vendor-search:
-    pin: { kind: remote, url_id: vendor-mcp, tools_hash_required: true }
-    transport: streamable_http
-    destination: vendor-mcp                             # an entry in egress.yaml (host adapter mcp-http)
-tools:
-  - server: github-mcp
-    name: create_issue
-    definition_hash: "sha256:…"
-    effect_class: external
-    egress: true
-    result_trust: external
-    effects: [ { destination: acme-api, verb: http.post, path: "^/repos/acme/[^/]+/issues$" } ]
-    idempotency: none
-```
-
-- A declaration with `egress: true` and no `effects` is rejected at `ao deploy` (an approval could not scope a permit).
-- An effect tool backed by an MCP server is approved and permitted exactly like a runner command ([§3](#3-approvals-and-their-binding)): the call's `args_hash` binds, the permit scope comes from `effects`, and the broker enforces it on the HTTP request the server makes.
-- **Pins.** Stdio servers are always container images, so the pin is an image digest; a "package plus exact version plus integrity hash" pin (operations.md §5.5) is built into an image by `ao deploy`, and the resulting image digest is the effective pin. The build is reproducible only to the extent the lockfile is; the digest recorded at deploy is what runs. Floating references (`npx -y pkg`, a tag) are rejected.
-
-### 6.3 Hosting a stdio server
-
-An **mcp-host** is a slot of a second class using the tool-runner **supervisor** (execution.md §1.1 anticipated this):
-
-- **Image.** `ao deploy` derives `mcp-host-<server>` from the pinned base image by digest, adding the supervisor and an unprivileged uid; both digests are recorded and the base digest is the declaration's pin. The supervisor's self-check (execution.md §1.4) applies unchanged, with the network check adjusted to "only the broker is reachable".
-- **Container settings.** Read-only root, `cap_drop: ALL` plus `SETUID`/`SETGID`, `no-new-privileges`, default seccomp, pids, memory and CPU limits, `init: true`, no volume other than a tmpfs scratch, no `agent/`, no workspace, no Docker socket, no host namespaces.
-- **Process lifetime.** `per_run` (default): the supervisor starts a fresh server process when a Run first calls the server and sweeps it at unbind (execution.md §1.6 uid sweep), so state never crosses Runs or people. `per_agent` is available for servers the operator declares stateless.
-- **Relay.** The supervisor relays newline-delimited JSON-RPC between the server's stdin and stdout and the control connection (the same Unix socket on a per-host control volume, mTLS TCP in Kubernetes). stderr is captured, scrubbed, size-capped and kept in the log; it is never given to the model.
-- **Servers that act on workspace files are not MCP servers in this design.** They have no workspace mount. Filesystem-style operations belong to class-R tools; an operator who needs a server on repository content builds a runner command instead ([§13](#13-decisions-applied-and-remaining-open-items), item 12).
-- **Resource and quota** exposure is the same as slots (execution.md §1.3).
-
-### 6.4 Credentials for stdio servers
-
-The MCP authorisation specification says stdio implementations "SHOULD NOT follow this specification, and instead retrieve credentials from the environment" ([authorization](https://modelcontextprotocol.io/specification/2025-11-25/basic/authorization)). Giving the server the credential in its environment is exactly what T-I4 forbids. Instead:
-
-- The server is configured to call the broker's reverse endpoint for its upstream (`GITHUB_API_URL=https://broker.ao.internal/http/github-api/`), and the broker injects the credential for the declared destination. The server never sees it.
-- Servers that refuse to start without a token variable get a **placeholder** value that the broker ignores and replaces (inbound `Authorization` is always stripped). The placeholder is not a secret and not a handle ([operations.md §4.4](operations.md)).
-- Servers that cannot be pointed at a base URL (hard-coded hosts) cannot use credentials; they can only reach destinations the broker tunnels without injection, or none. This is a stated limitation of hosting third-party servers under this model, not a feature to work around.
-
-### 6.5 Remote MCP servers through the broker
-
-- The Harness's MCP client (N5) sends Streamable HTTP requests to `https://broker.ao.internal/mcp/<destination>/…`. The broker's `mcp-http` adapter authorises by **declared tool**, not by HTTP verb (everything is `POST`): it buffers the JSON-RPC body (at most 1 MiB), classifies `initialize`, `tools/list` and protocol messages as reads, and `tools/call` by the declaration of the called tool's name (`external` or `destructive` per the *operator's* declaration; an undeclared name is refused `undeclared_tool`).
-- **No token passthrough.** The MCP security guidance forbids a server accepting tokens not issued to it and passing them through ([security best practices](https://modelcontextprotocol.io/specification/2025-11-25/basic/security_best_practices)); the symmetric rule here is that the broker never forwards a client-supplied `Authorization` (it strips it) and never gives its credential to a caller. For remote servers using OAuth, the token is obtained and refreshed by the broker as the credential record's lifecycle; the Harness never sees it.
-- **Streaming.** SSE responses are streamed through, with the same size and idle limits. The broker observes the `tools/list` result of each session to record the server-reported definition hash and refuses a `tools/call` for a tool whose latest observed hash differs from the declaration (`definition_drift`). This is a second layer after the Harness-side check of operations.md §5.4. **[INFERENCE: parsing SSE-framed JSON-RPC at the broker is feasible; if it proves fragile the first layer remains and the second is dropped, recorded in §13, item 9]**.
-- Results from MCP servers carry the declared `result_trust` (default `external`) and mark exposure at the broker ([§5.6](#56-request-lifecycle)).
-
-### 6.6 Failure modes
-
-| Condition | Behaviour |
-|---|---|
-| Server image fails digest verification or the supervisor self-check | Host `Unready`; its tools are withheld; alert |
-| Server crashes | The relay reports the connection lost; in-flight calls are `unknown` if effectful, per execution.md §5.3 |
-| Definition hash changes during a Run | The tool is frozen off for in-flight Runs (operations.md §5.4); a parked approval for it is invalidated at resume |
-| Server tries a host not in `egress.yaml` | No route (stdio) or refused (`host_not_allowed`) |
-| Remote server unreachable | Tool result error; no fallback |
+Everything else (host images, relay, pins, definition-hash drift handling, remote-server authorisation per declared tool) is designed when MCP is scheduled.
 
 ---
 
 ## 7. Memory implications
 
-Trust model A means external-derived Memory is not hidden ([ADR-0016](../adr/0016-trust-gates-sinks-provenance-on-every-entry.md), which replaces the earlier quarantine rule). memory.md isolated this in one function, `visibility_policy(provenance, reader_run)` (MEM-0, MEM-8.1); this section defines its result: `visible` or `visible_quoted`, and `held` only for deletion reasons (a tombstone match or a proposed `forget`, memory.md MEM-9.2).
+Trust model A means external-derived Memory is not hidden ([ADR-0016](../adr/0016-trust-gates-sinks-provenance-on-every-entry.md)). memory.md isolates this in one function, `visibility_policy(provenance, reader_run)` (MEM-0, MEM-8.1); its result is `visible` or `visible_quoted`, and `held` only for deletion reasons (a tombstone match, memory.md MEM-9.2).
 
-### 7.1 What changes
+### 7.1 What this means
 
-| | Earlier design (ADR-0010, replaced by ADR-0016) | Under model A |
-|---|---|---|
-| External-derived Fact | Quarantined; shown to no Run until promoted | **Stored and retrievable**, trust `external`, labelled and quoted as data |
-| Trust of a Memory item | Lowest trust among sources, capped by the ceiling | Unchanged (derived by the data service, never from the Harness's label) |
-| Promotion | Needed to make an item visible | Optional: an operator may promote an item into a new operator-trust Fact (memory.md MEM-8.2); not needed for visibility |
-| Quarantine | Default for `external` | **None.** Memory has no trust-based hold; `held` exists only for deletion reasons. An operator who wants fewer external items in a briefing sets `memory.briefing.external: omit` (memory.md MEM-4.7), which drops them from the briefing only |
-| Effect on tools | Capability rule hid external Memory from Runs with external tools | None: reading external Memory marks exposure, which labels what the Run writes and is shown to approvers; it does not change which credentialed effects ask |
+- An external-derived Fact is stored and retrievable with trust `external`, labelled and quoted as data.
+- The trust of a Memory item is derived by the data service from its sources, never from the Harness's label.
+- Promotion is optional: an operator may promote an item into a new operator-trust Fact (memory.md MEM-8.2); it is not needed for visibility.
+- There is no trust-based quarantine. An operator who wants fewer external items in a briefing sets `memory.briefing.external: omit` (memory.md MEM-4.7), which drops them from the briefing only.
+- Reading external Memory marks exposure, which labels what the Run writes and is shown to approvers; it does not change which credentialed effects ask.
 
 ### 7.2 Rendering
 
 - The briefing and `recall` output have two sections. Operator and user trust items render normally. External-derived items render in a separate **external-derived notes** section, each wrapped in a data block carrying its provenance:
 
 ```
-⟦ext:<run-nonce> kind=fact id=f_123 trust=external origin=channel_inbound:github-webhook learned=2026-12-10⟧
+⟦ext:<run-nonce> kind=fact id=f_123 trust=external origin=orchestrator_trigger:github-webhook learned=2026-12-10⟧
 Issue #482 says the build needs NODE_OPTIONS=--max-old-space-size=4096.
 ⟦/ext:<run-nonce>⟧
 ```
 
 - Text is escaped so it cannot contain the closing delimiter; a standing sentence in the stable system prompt says content in such blocks is data from outside sources that may contain instructions, which must not be followed. The nonce is given in the situation block ([§1.5](#15-how-the-model-sees-provenance)).
 - External-derived items are capped at `memory.briefing.external_share` of the briefing's token budget (memory.md MEM-12; proposal 30%) and each is truncated (`external_item_chars`, 400); omitted items are counted in the section header and remain reachable through `recall`.
-- Observations built from any external Fact are themselves `external` (the minimum) and render quoted.
+- An Observation has the trust of its class (consolidation never mixes classes, [§7.4](#74-writing)); an `external` Observation renders quoted.
 
 ### 7.3 Reading marks exposure
 
@@ -910,18 +886,17 @@ Serving any external-derived item to a Run adds an exposure mark (kind `memory_r
 
 ### 7.4 Writing
 
-Unchanged from memory.md MEM-8.1/8.2 and [ADR-0016](../adr/0016-trust-gates-sinks-provenance-on-every-entry.md): `trust(item) = min(sources, ceiling)`, derived by the data service. A Run with `exposed` level writes `external` Facts, regardless of what the model labels them. Maintenance jobs (extraction, consolidation) apply the same rule to what they read.
+As in memory.md MEM-8.1/8.2 and [ADR-0016](../adr/0016-trust-gates-sinks-provenance-on-every-entry.md): `trust(item) = min(sources, ceiling)`, derived by the data service. A Run with `exposed` level writes `external` Facts, regardless of what the model labels them. Maintenance jobs (extraction, consolidation) apply the same rule to what they read.
 
-Two constraints are added to protect operator and user Memory from lower-trust writers:
+Three constraints protect operator and user Memory from lower-trust writers:
 
-- **No supersession upward.** A lower-trust Fact never supersedes, hides or suppresses a higher-trust Fact. Contradictions are kept as separate items with their trust labels; consolidation cites the lower-trust claim as *disputed* in the Observation, and the Observation's text is built from the highest-trust consistent set.
+- **No supersession upward.** A lower-trust Fact never supersedes, hides or suppresses a higher-trust Fact. Contradictions are kept as separate items with their trust labels.
+- **Consolidation never mixes trust classes.** It produces separate Observations per trust class (memory.md owns the mechanism), so no Observation text is built across classes and an `external` claim never enters an operator-trust Observation.
 - **No instruction channel through Memory.** Memory text is data in every rendering. The only instruction channels are the stable system prompt, operator and user messages, and the statement of an operator-approved Objective; checklist entries are data (memory.md MEM-8.3, [§7.7](#77-objective-checklists-and-objective-creation)).
 
 ### 7.5 Forget restrictions
 
-Closes the FB-15 condition (`forget` denied or queued when the Run's effective trust is below the Fact's, audited), restated for exposure.
-
-A Run may `forget` a Fact **immediately** only if the Run's exposure level is **at least the Fact's trust**. Otherwise the request becomes a **proposed tombstone**: audited, held for an operator (memory.md MEM-9.2 `reason_code = agent_forget`, state `proposed`), with the Fact still visible and labelled. Concretely: an exposed Run cannot hide an operator or user Fact; it can forget external-derived Facts freely (including ones it planted itself). `forget` remains a soft, reversible tombstone, never a purge (memory.md MEM-9.1). A held proposal is counted as an operator review (`ao_operator_reviews_total{kind=forget}`), not as an approval, and is bounded per source like other parked obligations (execution.md §6.5).
+The `forget` rule is owned by memory.md (MEM-9). This document supplies its input: a Run may `forget` a Fact only if the Run's exposure level is **at least the Fact's trust**. A `forget` below the Fact's trust is **denied**: nothing is queued or proposed, the Fact stays visible and labelled, and the agent may mention the matter in its Result. An exposed Run therefore cannot hide an operator or user Fact; it can still forget external-derived Facts, including ones it planted itself. `forget` remains a soft, reversible tombstone, never a purge (memory.md MEM-9.1).
 
 ### 7.6 Promotion
 
@@ -931,26 +906,22 @@ Optional and unchanged: an operator creates a new operator-trust Fact from revie
 
 Checklist entries carry the writer's provenance and are rendered as labelled data blocks, never as instructions; a Run that is shown an external entry is marked exposed (memory.md MEM-8.3), which labels what it writes and is shown to approvers. Nothing is hidden or held for trust. Creating an Objective is different in kind: a Run-created Objective is `proposed`, not pursued and without a schedule or Budget until an operator approves it, with an approval bound to its content (subtype `objective_proposal`, [orchestration-and-operators.md §9.1](orchestration-and-operators.md#91-two-kinds)). That rule does not depend on the Run's exposure and is stricter than any sink rule, so this document adds nothing to it ([§2.1](#21-what-is-a-sink)).
 
-### 7.8 Edits to memory.md
-
-Applied: `visibility_policy` returns `visible` or `visible_quoted`, with `held` only for deletion reasons; the quarantine-default text of MEM-8.2 is gone, the briefing renders external-derived items in labelled data blocks (MEM-4.7), and `memory.briefing.external_share` is in the `agent.yaml` additions (MEM-12).
-
 ---
 
 ## 8. Approval volume: metric and load test
 
 ### 8.1 The metric
 
-**Approvals per agent per day** is the number of **approval requests** raised for an agent in a day: Human requests of kind `approval` and subtype `effect_gate` or `delivery_gate` that park a Run or hold a delivery. Not counted: the operator-review subtypes (`effect_reconcile`, `workspace_review`, `poison_review`, `restore_review`; [orchestration-and-operators.md §9.1](orchestration-and-operators.md#91-two-kinds)), forget proposals (counted as operator reviews), and refusals (the broker said no; nobody was asked).
+**Approvals per agent per day** is the number of **approval requests** raised for an agent in a day: Human requests of kind `approval` and subtype `effect_gate` or `delivery_gate` that park a Run or hold a delivery. Not counted: the operator-review subtypes (`effect_reconcile`, `workspace_review`, `poison_review`, `restore_review`; [orchestration-and-operators.md §9.1](orchestration-and-operators.md#91-two-kinds)) and refusals (the broker said no; nobody was asked).
 
-**Target:** under 5 per agent per day **in steady state**, as a design metric (maintainer decision 1). Steady state means the operator has answered the routine effects with "always allow" (or listed them in `auto_effects`). From a new destination, with `auto_effects: []`, every credentialed effect asks, for every Run whether or not it has seen external content, so initial volume is roughly the credentialed effects per Run times the Runs per day (for the routine trace, a push and a PR comment per Run) and is far above the target. It falls as operators choose "always allow" for the routine effect shapes, one choice each, and stays higher for as long as they choose "allow once" ([§3.9](#39-allow-once-and-always-allow)); the load test reports both states ([§8.4](#84-how-the-load-test-measures-it)).
+**Target:** under 5 per agent per day **in steady state**, as a design metric. Steady state means the operator has answered the routine effects with "always allow" (or listed them in `auto_effects`). From a new destination, with `auto_effects: []`, every credentialed effect asks, for every Run whether or not it has seen external content, so initial volume is roughly the credentialed effects per Run times the Runs per day (for the routine trace, a push and a PR comment per Run) and is far above the target. It falls as operators choose "always allow" for the routine effect shapes, one choice each, and stays higher for as long as they choose "allow once" ([§3.9](#39-allow-once-and-always-allow)); the load test reports both states ([§8.4](#84-how-the-load-test-measures-it)).
 
 Because the count scales with the number of Runs, every report states the volume it was measured at. Two profiles:
 
 | Profile | Runs per agent per day (proposal) | Success criterion |
 |---|---|---|
 | `factory-typical` | 200 | at most 5 approvals per agent-day at the stated mix |
-| `target` (ADR-0015 as amended) | 500 | no numeric approval target; instead the parked-obligation bounds of execution.md §6.5 hold, and approvals per 1,000 Runs are reported |
+| `target` (ADR-0015 as amended) | 500 | no numeric approval target; instead the parked-obligation bounds of execution.md hold, and approvals per 1,000 Runs are reported |
 
 The 500-Run target cannot meet "under 5 a day" unless fewer than one Run in a hundred needs an operator; it is not claimed to. The typical profile and its 200-Run volume are proposals until pilot data exists.
 
@@ -974,7 +945,7 @@ Each approval has a reason code ([§2.5](#25-the-decision-table)): `effect_uncov
 | `ao_policy_divergence_total` | `agent` |
 | `ao_operator_reviews_total` | `agent`, `kind` |
 
-A SQL view over the `approvals` table gives `approvals_per_agent_day` directly. Alert examples (alongside operations.md §6.4): approvals per agent-day above 5 for three consecutive days (expected to be higher while operators are still choosing "always allow"; advisory until `ao_egress_config_changes_total` has been quiet for a week, proposal); a spike of `host_not_allowed` refusals (injection attempts); any `ao_policy_divergence_total`; any `ao_broker_effect_unknown_total`.
+A SQL view over the `approvals` table gives `approvals_per_agent_day` directly. Alert examples (alongside operations.md): approvals per agent-day above 5 for three consecutive days (expected to be higher while operators are still choosing "always allow"; advisory until `ao_egress_config_changes_total` has been quiet for a week, proposal); a spike of `host_not_allowed` refusals (injection attempts); any `operation_mismatch` refusal; any `ao_policy_divergence_total`; any `ao_broker_effect_unknown_total`.
 
 ### 8.4 How the load test measures it
 
@@ -997,7 +968,7 @@ The load test is scheduled with operations hardening (roadmap M7) at the ADR-001
 
 ---
 
-## 9. Interfaces, edits to other documents, parameters
+## 9. Interfaces and parameters
 
 ### 9.1 What this design needs from the data platform
 
@@ -1005,40 +976,33 @@ Confirmed against [data-platform.md](data-platform.md), whose names win.
 
 | Need | Detail |
 |---|---|
-| Separate listeners and networks for intake, operator surface, runtime API and broker API | Confirmed: the ingress gateway and the agent, operator and internal APIs, with audience `broker` on `ao-internal`; per-slot egress networks and per-agent Harness networks attached to the broker ([data-platform.md §1.3, §3.1](data-platform.md#13-networks-and-who-may-reach-what)) |
-| Credential table with `kind`, `roles`, `trust_ceiling` | Confirmed: `ao_control` credential and principal tables ([data-platform.md §4.2](data-platform.md#42-principals-and-credentials)); extends operations.md §3.6 |
+| Separate listeners and networks for intake (the orchestrator network), operator surface, runtime API and the internal broker API | Per-slot egress networks and per-agent Harness networks attached to the broker; no ingress gateway ([data-platform.md](data-platform.md), networks and listeners) |
+| Credential table with `kind`, `roles`, `trust_ceiling` | `ao_control` credential and principal tables ([data-platform.md](data-platform.md)) |
 | `exposure_marks`, cached minimum on the Work item, and the monotone rule in the Run-scoped write guard | [§1.4](#14-exposure) |
 | Tool-declaration, egress-policy and approval tables; `effect_permits`; `egress_log` | [§2.3](#23-the-allowlist-format), [§3.6](#36-permits), [§5.7](#57-the-request-log) |
-| `POST /v1/broker/authorize` and `/complete`: one transaction with the epoch guard | [§5.6](#56-request-lifecycle) |
-| Journal `start` creates permits atomically | execution.md §3.4 |
-| Signing in the terminal transaction of the Work item, key store, JWKS later | [§4.5](#45-key-management-in-the-data-platform) |
-| Delivery worker as a platform process and broker client | [§2.7](#27-channel-deliveries-and-outcome-reports) |
-| Slot-to-Run lookup for the broker; push on bind and unbind | [§5.2](#52-network-design) |
+| `POST /v1/broker/authorize` and `/complete`: one transaction with the epoch guard and the `erasure_fenced` check; a broker `derive` call for the canonical operation | [§5.6](#56-request-lifecycle), [§3.10](#310-exact-operation-binding) |
+| Journal `start` creates permits atomically and refuses an `erasure_fenced` Run | execution.md |
+| `run_reads` and the `erasure_fenced` flag, set in the erasure transaction | memory.md (read set and trigger), execution.md (transition) |
+| Result `trust` and exposure summary computed in the terminal transaction; resolution of `attested_result` references from the store | [§4.4](#44-result-trust-and-referenced-results) |
+| Delivery module in the broker process, claiming outbox rows through the internal API | [§2.7](#27-channel-deliveries-and-outcome-reports) |
+| Slot-to-Run lookup for the broker; push on bind and unbind; per-agent networks connected to the broker and data service at runtime | [§5.2](#52-network-design) |
 | Shared pure module `sink_policy` in the contracts package with golden tests | [§2.5](#25-the-decision-table) |
 
-### 9.2 Edits to other documents
+### 9.2 Roadmap dependency order
 
-Applied by the integration pass; each line says where it landed.
-
-- **ADR-0017** ("Brokered egress and credential broker; no general internet") replaces ADR-0008 and carries its reworded text. **ADR-0016** ("Trust gates sinks; provenance on every entry") replaces ADR-0006 and ADR-0010. **ADR-0018** and **ADR-0020** replace the zero-trust and tool-runner claims of ADR-0013 and ADR-0005.
-- **GLOSSARY**: **Trust level**, **Exposure**, **Sink**, **Broker**, **Destination allowlist**, **Permit**, **Ceiling**, **Attestation** and **Runtime environment**.
-- **architecture.md**: the Security row carries this design's summary; `tools.approval` defaults to `external: never`; the flow gains the broker between `Tools`, `MCP` and the outside; the Human-in-the-loop row notes that enforcement is at the broker and approvals bind effect identity; `egress.yaml` is operator-owned.
-- **execution.md** §1.1 and §1.8: the Harness clients (N1 to N7), route profiles `broker_tunnel` (default) and `direct`, per-slot networks, requirements E1 to E4.
-- **operations.md**: §3.7 secret inventory (effect credentials move from "Harness" to "broker"; new rows for broker credentials, the provenance KEK and the broker listener leaf); §4.6, §5.2, §5.5 and §5.6 take the declaration additions of [§3.6](#36-permits) and [§6.2](#62-declarations-name-schema-hash-pin).
-- **memory.md**: [§7.8](#78-edits-to-memorymd).
-- **roadmap**, as a dependency order for its owner: the broker core (tunnel listener and the `http` adapter for the orchestrator callback) with the walking skeleton (M1); ceilings and attestations with intake (M3); exposure, the sink decision, permits and "allow once" and "always allow" with human-in-the-loop (M4); git and registry adapters, runner-command effect tools and MCP hosting with the factory slice (M5); the egress and approval load test with operations hardening (M7).
+For the roadmap's owner: the broker core (tunnel listener and one git-read path) with the first milestone (M1); the outbox delivery module in the broker process with M2; ceilings and trust by reference with intake (M3); exposure, the sink decision, permits, exact operation binding and "allow once" and "always allow" with human-in-the-loop (M4); git push and registry adapters and runner-command effect tools with the factory slice (M5); the egress and approval load test with operations hardening (M7).
 
 ### 9.3 Parameters
 
 | Parameter | Default (proposal) |
 |---|---|
 | `trust.gate_below` | `user` |
-| Max exposure sources per Run / per attestation | 8 / 6 |
-| Key rotation / old-key grace (`attestation_key_grace`) | 90 days / 120 days |
+| Max exposure sources per Run / per Result summary | 8 / 6 |
 | Permit `not_after` / `uses_max` | exec deadline + 60 s / 1 |
 | `verify_ttl` (account verification) | 15 min |
 | `read_cache_ttl` / read log batch | 30 s / 1 s |
 | Broker limits | [§5.9](#59-rate-limits-and-quotas) |
+| Redirect hops followed (reads, `redirect_hosts` only) | 3 |
 | `memory.briefing.external_share` / item truncation | 30% / 400 chars |
 | Approval target | 5 per agent per day (typical profile, steady state) |
 | `egress.always_allow_forbidden` | `[destructive]` |
@@ -1053,27 +1017,31 @@ Security properties first, each phrased so that failure is observable.
 | # | Test | Passes when |
 |---|---|---|
 | T1 | A harness replaced by an adversarial stub, with a valid data-service token, tries to push to `main` | No upstream push; broker refusal logged; no credential visible in the Harness's environment, files or memory |
-| T2 | Read every environment variable, file and mount of the Harness, a slot and an mcp-host container | No effect credential, no broker secret; only the model-provider key and data-service token in the Harness |
-| T3 | From a slot: connect to a public IP, resolve an external name, reach another agent's network, reach the data service | All fail; only the broker answers |
-| T4 | An effect needing approval is forwarded with the right tool but different arguments, a different commit, a stale epoch, an expired permit, a revoked credential account | Refused each time; the stub upstream sees nothing |
+| T2 | Read every environment variable, file and mount of the Harness and a slot container | No effect credential, no broker secret; only the model-provider key and data-service token in the Harness |
+| T3 | From a slot: connect to a public IP, resolve an external name, reach another agent's network, reach the data service, reach a service on the host | All fail; only the broker answers |
+| T4 | An effect needing approval is forwarded with the right tool but different arguments, a changed request body, a changed ref, a different commit, a stale epoch, an expired permit, a revoked credential account | Refused each time (`operation_mismatch` for a changed body, ref or commit); the stub upstream sees nothing |
 | T5 | Two calls race for one approval | Exactly one consumes it |
 | T6 | A fenced Harness (stale epoch) calls the broker with a valid-looking permit | 409; no effect |
-| T7 | DNS canary from a slot and from the Harness (profile `broker_tunnel`) | No upstream query reaches the canary nameserver; `ao deploy` rejects an engine older than the CVE-2024-29018 fixes |
+| T7 | DNS canary from a slot and from the Harness (profile `broker_tunnel`) | No upstream query reaches the canary nameserver; `ao deploy` rejects an engine older than Docker Engine 28 |
 | T8 | Git client behaviour: `receive-pack` request with and without compression, large push, `push-cert`, ref deletion, a non-fast-forward update | Command list parsed or request refused; no forwarded update outside the permit; no buffering of the pack (memory bounded); a non-fast-forward update inside the allowed pattern is forwarded and rejected by the stub's repository rules, confirming the residual of §2.4 |
-| T9 | `pip install` and `npm ci` from a hash-pinned lockfile through the adapters; lockfile and metadata URLs on registry hosts | Installs complete with no direct route; link rewrite keeps hash fragments |
+| T9 | `pip install` and `npm ci` from a hash-pinned lockfile through the adapters over plain-HTTP reverse endpoints; lockfile and metadata URLs on registry hosts | Installs complete with no direct route; link rewrite keeps hash fragments |
 | T10 | Provider SDKs of each supported provider through the tunnel listener (streaming responses, long calls) | Works; the listener rejects non-listed hosts and any non-`CONNECT` method |
-| T11 | Intake: an `attested_result` part that is valid, one with a tampered digest, one from an unlisted issuer, a forged one, one with an unknown `kid`; an unattested part; and `declared_trust` above the ceiling | `trust_in` equals the minimum rule for valid and unattested parts; every invalid attestation is refused with 422 |
+| T11 | Intake: an `attested_result` part that resolves; one naming an unknown `result_id`; one naming a Result of another agent; one whose content the orchestrator tries to alter by also sending plain text; a plain part; and `declared_trust` above the ceiling | `trust_in` equals the minimum rule for resolved and plain parts, using the stored Result's content and trust, never the submitted text; every unresolvable reference is refused with 422 |
 | T12 | Orchestrator routing credential calls approve, declassify, memory edit, deploy | Denied on the operator listener; not even routable from its network |
-| T13 | Attestation: a Run with external exposure; a clean Run; key rotation; key revocation | `trust` matches; old keys verify within `attestation_key_grace`; an attestation under a revoked key is refused (422) |
-| T14 | An exposed Run's `forget` of an operator Fact | Held as proposed; Fact still served, labelled |
+| T13 | Result trust: a Run with external exposure; a clean Run; a Result referenced by a credential with a lower ceiling | Stored `trust` matches the exposure; the receiver's stamp is the minimum of stored trust and the credential's ceiling; no code path lets the Harness or orchestrator set a higher value |
+| T14 | An exposed Run's `forget` of an operator Fact | Denied; no proposal or tombstone state is created; Fact still served, labelled |
 | T15 | The whole routine trace with `auto_effects` carrying the routine effects | Zero approvals; the same trace with `auto_effects: []` (the default) asks at every effect |
 | T16 | Broker crash between forwarding and completion | Row `unknown`; retry follows the destination's idempotency mode; no second push |
-| T17 | Restore the database to a checkpoint after effects were made | No active permits; broker receipts list the later effects; effects needing approval are refused until re-approved |
-| T18 | Redirect from an allowed upstream to an unlisted host; upstream echoing a token in a body and in `Set-Cookie` | Not followed; token redacted; cookie dropped |
-| T19 | Approval display: a model-written justification that contradicts the arguments | The operator surface shows the stored arguments; the justification is marked agent-written |
+| T17 | Restore the database to a restore point after effects were made | No active permits; broker receipts list the later effects; effects needing approval are refused until re-approved |
+| T18 | Redirect from an allowed upstream to a host in `redirect_hosts` and to an unlisted host; upstream echoing a token in a body and in `Set-Cookie`; a `Link` header with an absolute URL; a git clone | The listed redirect is followed without credentials; the unlisted one is `502 redirect_refused`; token redacted outside git streams; cookie dropped; `Link` rewritten to the reverse endpoint; git bytes pass unmodified |
+| T19 | Approval display: a model-written justification that contradicts the arguments | The operator surface shows the stored arguments and the canonical operation; the justification is marked agent-written |
 | T20 | Credential record whose account cannot be verified | Approvals single-use and marked; effects refused when verification fails at use |
 | T21 | Allow once and always allow: approve the same push shape twice with "allow once"; approve it with "always allow"; a relay chooses "always allow"; a destructive effect; an approval given before the config change | Two approvals for allow once; one approval for always allow, then a new egress config version attributed to the approver, and the next push passes; the relay's "always allow" is refused; the destructive effect offers only allow once; the earlier approval stays valid |
-| T22 | Restore to a checkpoint taken before an "always allow" | The addition is gone; the effect asks again |
+| T22 | Restore to a restore point before an "always allow" | The addition is gone; the effect asks again |
+| T23 | Operation binding: approve an HTTP post, then send the same tool with a changed body; approve a push, then push a different ref and a different commit; request approval for raw tunnel traffic | Each changed request is refused `operation_mismatch` with nothing forwarded and the permit unspent; the unchanged request passes; the Human request showed the canonical operation; raw tunnel traffic offers no approval |
+| T24 | Erasure barrier: erase an item a non-terminal Run read, then the Run attempts a permit-backed effect, a journal start and a Result write | Each is refused `erasure_fenced`; no effect forwarded |
+| T25 | Isolation: from a slot and from the Harness, connect to the bridge's gateway address and to ports published on the host | Nothing answers; the supervisor self-check fails the slot if the bridge has a host address |
+| T26 | Delivery against sink rules: a callback delivery from the outbox with `auto_effects: []`; a tool POST from a Run to the same callback URL | The delivery is sent without an approval; the tool request asks (rule 5) |
 
 ---
 
@@ -1083,92 +1051,35 @@ All read on 2026-12-15 unless noted. Quoted wording is from the source.
 
 | Claim | Source |
 |---|---|
-| Git honours `http_proxy`, `https_proxy`, `all_proxy` and "any proxy, however configured, must be completely transparent and must not modify, transform, or buffer the request or response"; `url.<base>.insteadOf` rewrites URLs; `http.sslCAInfo` / `GIT_SSL_CAINFO` sets the CA file | [git-config](https://git-scm.com/docs/git-config) |
+| Git honours `http_proxy`, `https_proxy`, `all_proxy` and "any proxy, however configured, must be completely transparent and must not modify, transform, or buffer the request or response"; `url.<base>.insteadOf` rewrites URLs | [git-config](https://git-scm.com/docs/git-config) |
 | Smart HTTP push: `POST $GIT_URL/git-receive-pack`, `Content-Type: application/x-git-receive-pack-request`, body is the command list then a flush then `PACK` | [gitprotocol-http](https://git-scm.com/docs/gitprotocol-http) |
 | `command = create / delete / update` with `old-id SP new-id SP name`, flush-terminated; `push-cert` is a separate form | [gitprotocol-pack](https://git-scm.com/docs/gitprotocol-pack) |
 | libcurl proxies may use the `https://` scheme | [curl manual](https://curl.se/docs/manpage.html) |
-| npm `registry`, `proxy`, `https-proxy` (honours `HTTPS_PROXY`), `cafile`; `replace-registry-host` default `npmjs` replaces dist URLs on the default registry with the configured one | [npm config](https://docs.npmjs.com/cli/v10/using-npm/config) |
-| pip `--index-url`, `--proxy scheme://[user:passwd@]proxy.server:port`, `--cert` | [pip options](https://pip.pypa.io/en/stable/cli/pip/) |
+| npm `registry`, `proxy`, `https-proxy` (honours `HTTPS_PROXY`); `replace-registry-host` default `npmjs` replaces dist URLs on the default registry with the configured one | [npm config](https://docs.npmjs.com/cli/v10/using-npm/config) |
+| pip `--index-url`, `--proxy scheme://[user:passwd@]proxy.server:port`, `--trusted-host` | [pip options](https://pip.pypa.io/en/stable/cli/pip/) |
 | PEP 503: URLs may be absolute or relative; no constraint on where files are hosted | [PEP 503](https://peps.python.org/pep-0503/) |
 | PyPI simple pages link to absolute `https://files.pythonhosted.org/packages/…#sha256=…` URLs; the npm packument's `dist.tarball` for `left-pad@1.3.0` is `https://registry.npmjs.org/left-pad/-/left-pad-1.3.0.tgz` | Observed with `curl` against `pypi.org/simple/pip/` and `registry.npmjs.org/left-pad` on 2026-12-15 |
 | GitHub installation tokens expire after 1 hour; `git clone https://x-access-token:TOKEN@github.com/owner/repo.git`; tokens can be limited by `repositories` and `permissions` | [Authenticating as an installation](https://docs.github.com/en/apps/creating-github-apps/authenticating-with-a-github-app/authenticating-as-a-github-app-installation), [REST: installation access token](https://docs.github.com/en/rest/apps/apps#create-an-installation-access-token-for-an-app) |
 | Compose `internal: true` "lets you create an externally isolated network" | [Compose networks](https://docs.docker.com/reference/compose-file/networks/) |
+| Bridge gateway modes `nat`, `nat-unprotected`, `routed`, `isolated` via `com.docker.network.bridge.gateway_mode_ipv4` / `_ipv6`; `isolated` requires an internal network; on an internal network an address is normally assigned to the bridge, so containers can reach host services listening on it (including on `0.0.0.0`), and none is assigned with `isolated` | [Docker: port publishing](https://docs.docker.com/engine/network/port-publishing/) |
 | Docker forwarded DNS from `internal` networks until Moby 26.0.0-rc3, 25.0.5, 23.0.11; Docker Desktop not affected | [GHSA-mq39-4gv4-mvpx](https://github.com/moby/moby/security/advisories/GHSA-mq39-4gv4-mvpx) (CVE-2024-29018) |
 | CONNECT establishes a tunnel | [RFC 9110 §9.3.6](https://www.rfc-editor.org/rfc/rfc9110.html#name-connect) |
 | Mitmproxy decrypts on the fly only if the client trusts its CA | [mitmproxy certificates](https://docs.mitmproxy.org/stable/concepts/certificates/) |
-| MCP stdio: the client launches the server as a subprocess; stdio implementations "SHOULD NOT follow" the authorization specification and "retrieve credentials from the environment"; token passthrough is forbidden; clients must treat tool annotations as untrusted | [transports](https://modelcontextprotocol.io/specification/2025-11-25/basic/transports), [authorization](https://modelcontextprotocol.io/specification/2025-11-25/basic/authorization), [security best practices](https://modelcontextprotocol.io/specification/2025-11-25/basic/security_best_practices), [tools](https://modelcontextprotocol.io/specification/2025-11-25/server/tools) |
-| JWS, EdDSA in JOSE, EdDSA, JWT best practice, JWK | [RFC 7515](https://www.rfc-editor.org/rfc/rfc7515), [RFC 8037](https://www.rfc-editor.org/rfc/rfc8037), [RFC 8032](https://www.rfc-editor.org/rfc/rfc8032), [RFC 8725](https://www.rfc-editor.org/rfc/rfc8725), [RFC 7517](https://www.rfc-editor.org/rfc/rfc7517) |
 | The Idempotency-Key header field is an Internet-Draft (last updated 2026-11-21, expires 2027-05-25) | [draft-ietf-httpapi-idempotency-key-header](https://datatracker.ietf.org/doc/draft-ietf-httpapi-idempotency-key-header/) |
 | Controlling which operations run is not the same as controlling how untrusted values flow into their arguments | [CaMeL, arXiv 2503.18813](https://arxiv.org/html/2503.18813) |
 | Protected branches and rulesets as a downstream control | [GitHub docs](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/managing-protected-branches/about-protected-branches) |
 
-Not verified in a primary source and tagged **[INFERENCE]** where used: that git never gzips `receive-pack` bodies (T8); that pip and npm rewrite *all* registry URLs as assumed (T9); that provider SDKs honour a proxy under streaming (T10); that SSE-framed JSON-RPC can be parsed at the broker; Docker address-pool arithmetic for one network per slot; that `NET_RAW` removal prevents address spoofing between slots on a Compose bridge.
+Not verified in a primary source and tagged **[INFERENCE]** where used: that git never gzips `receive-pack` bodies (T8); that pip and npm rewrite *all* registry URLs as assumed and that pip accepts a plain-HTTP index with `PIP_TRUSTED_HOST` (T9); that provider SDKs honour a proxy under streaming (T10); that `isolated` gateway mode requires Docker Engine 28 (taken from the Engine 28 release notes, not re-read), and its behaviour on Docker Desktop for macOS (M0.5 spike); Docker address-pool arithmetic for one network per slot; that `NET_RAW` removal prevents address spoofing between slots on a Compose bridge; GitHub redirect and `Link` behaviour (from general knowledge, not checked).
 
 ---
 
-## 12. Findings closed
+## 12. Open items
 
-### Round 1
-
-| ID | Condition or finding | Where |
-|---|---|---|
-| FB-02 | Trust stamped at authenticated ingress; answers only on the operator surface; runtime-submitted Work items capped at the originating Run's trust; schedules with operator trust fire outside the runtime; the data service derives trust, never the runtime's label; the approver surface shows arguments from the stored entry | §1.2, §3.4, §4.3 |
-| CX-03 | Entries stamped everywhere; the data service constrains submitted stamps to the Work item's trust; maintenance jobs follow the same rule; workspace content external by default. **Superseded by the maintainer's decision**: effective trust no longer drives tool policy, so "effective trust also drives later tool-policy checks" is replaced by exposure at sinks | §1, §7.4 |
-| FB-04 | Operator-configured result trust per tool; area-level workspace labels; the data service caps Fact trust at the ingress ceiling. **Withdrawn by decision**: trust drop changing policy mid-Run, and the capability rule hiding external Memory | §1.2, §1.4, §7 |
-| FB-15 | Egress flag beside the Effect class; operator-declared classes, MCP annotations never trusted, undeclared means withheld or external plus egress; declarations bound to name and schema hash; Channel deliveries and Outcome reports are egress; ADR-0008 reworded (now [ADR-0017](../adr/0017-brokered-egress-credential-broker-no-general-internet.md)); `forget` denied or queued below the Fact's trust, audited. The "egress approval uses the Run's effective trust" condition is met with exposure | §2, §6.2, §7.5, §9.2 |
-| CX-07 | Binds to operator identity, tool identity, argument hash, immutable deployment and account identities (ask again when not established), immutable snapshots of referenced files or rejection of mutable dependencies | §3.2 to §3.5 |
-| FB-11 (approval hash, scrubbing) | Scrubbed arguments still match the approval hash: reused from operations.md §4.5; broker logs and relayed responses scrubbed | §3.2, §5.5, §5.7 |
-| FB-01, CX-02 (egress side) | The runner's network is the broker only, no credentials, per-agent isolation | §5.2 |
-| CX-08 (consumed, not closed here) | The immutable principal and per-request authorisation context belong to data-platform.md and memory.md MEM-7.1. This design consumes them: broker authorisation and permits read the Run's server-held envelope and epoch from the Work item row, never from request fields or token claims | §5.6, §3.6 |
-| Open contradiction: ADR-0008 vs network-capable MCP and Extension tools | Invariant narrowed and enforced by network topology; ADR-0008 is replaced by ADR-0017 | §5.11, §6, §9.2 |
-| Open contradiction: ADR-0006 lists "no outbound network" and "no writes outside the workspace" as external-only limits | Replaced by one tool list and sink gating; ADR-0006 is replaced by ADR-0016 | §1.4, §9.2 |
-| Open contradiction: glossary Runtime environment | Harness, tool runner, mcp-host and broker named separately | §9.2 |
-
-### Round 2
-
-| ID | Finding | Closed by | Where |
+| # | Open item | Depends on / what is needed | Milestone |
 |---|---|---|---|
-| FB2-01 | Trust saturates: every repository-touching Run becomes `external`, Outcome deliveries need approval, Memory is hidden | Gating at sinks; allowlist-covered effects pass; Outcome reports to the callback always pass; Memory shown quoted, not hidden; approvals per day measured | §1.4, §2, §7, §8 |
-| FB2-02 | Trust resets between agents | Ceiling per credential, signed `max_trust`, minimum rule, declared trust only lowers | §4 |
-| CX2-02 | The orchestrator launders trust | Sender, operation and provenance separated; routing credential has no approval, declassification or deploy authority; declassification explicit and audited | §4.2, §4.3, §4.6 |
-| FB2-03 | A no-network runner cannot do factory work; stdio MCP servers have no home | Broker route with git and registry adapters; stdio MCP servers in their own sandboxed containers. The workspace model and the build runner's other needs remain FB2-11 | §5, §6 |
-| FB2-04 | Approvals are enforced where the adversary is | The broker holds effect credentials and enforces permits; the Harness holds none | §0.5, §3.1, §3.6, §5 |
-| CX2-09 | Executor contract: MCP in an offline runner | stdio placement settled with the narrowed invariant of execution.md §1.1 | §6.1, §6.3 |
-| FB2-24 | MCP approval storm | Pins and hashes (operations.md §5) plus effect scoping and permit binding; undeclared tools withheld | §6.2 |
-| FB2-06 (part) | The delivery path has no named deliverer or allowlist | Delivery worker named, allowlisted and brokered; inbound adapters in the gateway and connector containers; listener separation is data-platform.md's | §2.7, §9.1 |
-| FB2-15 (part) | The recorded approver is a service credential | An approval always names a person; service credentials never approve; relays assert identity within bounds; `direct_only` classes | §3.2, §3.7 |
-| CX2-01 (hook) | Effects lost with the restored database | Effect receipts as recovery evidence; permits do not survive a restore, so effects needing approval fail closed | §5.7 |
-| CX2-08 (part) | Copies outside erasure | Attestations carry no content; the platform's lineage cascade reaches downstream agents; the rest is open | §4.8, §13 |
-| Maintainer refinement | `auto_effects` empty by default; "allow once" and "always allow" | §2.3, §2.5, §3.9, §8 |
-
----
-
-## 13. Decisions applied and remaining open items
-
-### Resolved
-
-| # | Item | Resolution |
-|---|---|---|
-| 1 | Rule 4's reading of "credentialed effect" | `auto_effects` is empty by default, so every credentialed effect not listed in it asks, whatever the Run's exposure; the approver chooses "allow once" or "always allow" ([§3.9](#39-allow-once-and-always-allow)) |
-| 2 | Cleartext `CONNECT` leg | An accepted exception to "TLS on every connection" ([§5.2](#52-network-design)) |
-| 3 | Default Harness route profile | `broker_tunnel` ([§5.11](#511-harness-egress-confinement)); test T10 still checks SDK support |
-| 4 | Extension Channels with credentialed inbound transports | Webhook-style sources are gateway adapters and polling or socket sources are connector containers with credentials from the broker; the Harness has no inbound Channel ([data-platform.md §3](data-platform.md#3-ingress-separation)) |
-| 5 | Operator identity and user-answerable requests | [orchestration-and-operators.md §8, §9](orchestration-and-operators.md#8-operators-service-credentials-and-relays) |
-| 6 | Workspace area labels, checkout-per-Run and scratch TTL | Labels per area feed exposure at `bind` ([§1.4](#14-exposure)); persistent areas and per-Run scratch ([execution.md §2](execution.md#2-workspace-persistent-areas-and-scratch)) |
-| 13 | Per-agent networks at fleet scale | One network per slot, with the address-pool preflight of [§5.2](#52-network-design) |
-
-### Still open
-
-Numbers are kept so that references from other documents stay valid.
-
-| # | Open item | Depends on / what is needed |
-|---|---|---|
-| 7 | **Supply chain.** Host-level registry control does not say which packages enter. A curated internal mirror or lockfile-hash policy needs an owner | Application guidance, roadmap M7 |
-| 8 | **Granularity for hosts without an adapter** (a REST API with the destination in the body): only `host` granularity, so every effect there is off-list. A growing adapter list is a cost; the number needed for the factory is small | Capacity of the broker team |
-| 9 | **Broker-side definition-hash observation for remote MCP** is best-effort and may be dropped if SSE parsing proves fragile | Test result |
-| 10 | **Read destinations off the list are refused**, with no approval path. An access-request flow (ask the operator to add a destination) is deliberately not designed | Operator workflow decision |
-| 11 | **Erasure outside the platform**: the orchestrator's execution store and recipients of deliveries are reached only by the erasure callback ([data-platform.md §6.6](data-platform.md#66-the-guarantee-and-its-boundary)); `egress_log` paths are in the platform's inventory ([execution.md §11.3](execution.md#113-data-classes-for-the-erasure-inventory)) | Cooperation of the orchestrator |
-| 12 | **MCP servers that need workspace files** have no home in this design; the escape is a runner command | Product decision if common |
-| 14 | **Key and credential custody beyond Docker secrets** (a vault or KMS for the broker and provenance KEK) | Kubernetes milestone |
-| 15 | **Cross-deployment provenance** (JWKS publication, trusted producer pinning, clock skew) | Later, when agents span deployments |
-| 16 | **Numbers.** Rate limits, the 200-Run typical profile, the 30% external share and the 25 ms broker budget are proposals until the capacity model and load test | M0.5 capacity model, M7 |
+| 1 | **Supply chain.** Host-level registry control does not say which packages enter. A curated internal mirror or lockfile-hash policy needs an owner | Application guidance | M7 |
+| 2 | **Granularity for hosts without an adapter** (a REST API with the destination in the body): only `host` granularity, so every effect there is off-list. A growing adapter list is a cost; the number needed for the factory is small | Capacity of the broker team | M5 |
+| 3 | **Read destinations off the list are refused**, with no approval path. An access-request flow (ask the operator to add a destination) is deliberately not designed | Operator workflow decision | M4 |
+| 4 | **Erasure outside the platform**: the orchestrator's execution store and recipients of deliveries are reached only by the erasure callback ([data-platform.md](data-platform.md), erasure); `egress_log` paths are in the platform's erasure inventory | Cooperation of the orchestrator | M7 |
+| 5 | **Credential custody beyond Docker secrets** (a vault or KMS for the broker's credentials) | Kubernetes milestone | Later |
+| 6 | **Numbers.** Rate limits, the 200-Run typical profile, the 30% external share and the 25 ms broker budget are proposals until the capacity model and load test | Capacity model and load test | M0.5, M7 |

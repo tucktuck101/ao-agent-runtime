@@ -6,7 +6,7 @@ A foundational template for building **always-on AI agents** in Python.
 
 Agent harnesses such as [Pi](https://github.com/earendil-works/pi) are built around an interactive conversation. An agent that runs continuously needs more than that: lifecycle and recovery, Triggers and schedules, a Work item queue, persistent state and objectives, human approval that can wait for days, observability and security boundaries. This repo is a Python agent harness with those capabilities built in, not bolted on. It uses Pi as its reference architecture.
 
-**Status:** design done, implementation not started. See the [roadmap](docs/roadmap.md).
+**Status:** design in progress (M0.5); implementation not started. See the [roadmap](docs/roadmap.md).
 
 ## Architecture
 
@@ -15,7 +15,7 @@ Agent harnesses such as [Pi](https://github.com/earendil-works/pi) are built aro
 | Application: purpose, instructions, objectives, skills, extensions, tools | You | `agent/` |
 | Harness: agent loop, providers, sessions, recovery, scheduling client, human requests, memory, observability | This template | `src/ao_harness/` |
 | Tool runner: one offline container per slot, no credentials; the only place tools run | This template | `src/ao_runner/` |
-| Platform, one per factory: data service, ingress gateway, delivery worker, egress broker, PgBouncer, one Postgres with a database per agent | This template | `src/ao_data/`, `deploy/` |
+| Platform, one per factory: data service, egress broker (with the delivery module), one Postgres with a database per agent | This template | `src/ao_data/`, `deploy/` |
 
 An orchestrator such as n8n or Kestra moves work between agents through the Trigger API and receives signed Results. Tools run in Docker on every host, and the only network route out is the credential broker. See [architecture](docs/architecture.md), [glossary](GLOSSARY.md) and [decisions](docs/adr/).
 
@@ -25,7 +25,7 @@ An orchestrator such as n8n or Kestra moves work between agents through the Trig
 agent/            application layer: agent.yaml, skills, extensions, prompts (yours)
 src/ao_harness/   the always-on harness
 src/ao_runner/    the tool-runner supervisor
-src/ao_data/      the platform: data service, gateway, delivery worker, broker
+src/ao_data/      the platform: data service, broker
 examples/         reference agents
 deploy/docker/    container deployment (agent stacks and the platform)
 docs/             vision, architecture, design specs, roadmap, ADRs
@@ -51,7 +51,7 @@ The repo includes engineering skills from [mattpocock/skills](https://github.com
 - Design specs in [docs/design/](docs/design/):
   [execution](docs/design/execution.md) (tool runner, workspace, Work items, recovery),
   [memory](docs/design/memory.md),
-  [operations](docs/design/operations.md) (Budgets, migrations, TLS, telemetry),
+  [operations](docs/design/operations.md) (Budgets, migrations, secrets, telemetry),
   [data platform](docs/design/data-platform.md) (topology, backup, erasure),
   [trust and egress](docs/design/trust-and-egress.md),
   [orchestration and operators](docs/design/orchestration-and-operators.md);

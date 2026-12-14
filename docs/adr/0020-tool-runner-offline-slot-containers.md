@@ -1,6 +1,6 @@
 # Tool runner: offline slot containers with brokered egress
 
-Tool calls used to run as subprocesses of the Harness, which holds provider credentials and state, so a prompt-injected agent could reach both. Every untrusted process or file operation now runs in a **tool runner**: a Docker container per **slot**, always, with no credentials, no Harness code and no general network. Its only route is the link to the broker (ADR-0017). A Run is bound to one slot while it executes tools. Each slot has per-Run scratch, and the deploy-time persistent workspace areas are mounted behind permission gates so a tool process enters only the areas its Run is attached to. Stdio MCP servers run in their own sandboxed host containers. Built-in shell and file tools, hooks and policy checks stay as before, with the tool runner as the wall.
+Tool calls used to run as subprocesses of the Harness, which holds provider credentials and state, so a prompt-injected agent could reach both. Every untrusted process or file operation now runs in a **tool runner**: a Docker container per **slot**, always, with no credentials, no Harness code and no general network. Its only route is the link to the broker (ADR-0017). A Run is bound to one slot while it executes tools. Each slot has per-Run scratch (kept 24 hours by renaming inside the slot volume, not backed up) and its own private copy of every persistent area declared in `agent.yaml`, persistent across that slot's Runs, so nothing is shared between slots and read-write caches need no serialisation. Controls bypass slots, and a resumed Run takes the next free ordinary slot ahead of new work. MCP hosting is Later (ADR-0017). Built-in shell and file tools, hooks and policy checks stay as before, with the tool runner as the wall.
 
 Details: `docs/design/execution.md`.
 
@@ -10,3 +10,6 @@ Details: `docs/design/execution.md`.
 - **Container boundary only.** Rejected: a prompt-injected agent could read credentials and state inside the container.
 - **A microVM or gVisor sandbox per tool call.** Rejected for now as heavy and infrastructure-bound; the slot interface leaves room for another runner.
 - **A runner that is optional in dev.** Rejected: two behaviours to keep in sync.
+- **Shared persistent areas behind permission gates** (gate groups, double mounts, attachment locks, area-blocked selection, pinning). Replaced by private areas per slot: one copy per slot costs disk and an extra clone, and removes every lock and the selection constraints they caused.
+- **Borrowed slots** (a Run lending its slot to controls or resumptions). Removed: controls bypass slots and resumptions take priority at the next free ordinary slot, so the borrowing state machine is unnecessary.
+- **Scratch retention by tar export.** Replaced by a rename inside the slot volume with 24-hour retention.

@@ -155,3 +155,75 @@ Written by spec subagents and then integrated into the ADRs and architecture:
 | [orchestration-and-operators.md](../design/orchestration-and-operators.md) | CX2-06, CX2-08 (callbacks), FB2-12, FB2-15 |
 
 Technical decisions Main took during integration: the CONNECT request line in cleartext on the isolated internal network is an accepted exception to "TLS on every connection" (TLS inside the tunnel is end to end); the default Harness provider route is through the broker tunnel.
+
+# Round 3
+
+Reviews: [codex-critique-3.md](codex-critique-3.md) (CX3-01..17, CX3-S1..S7) and [fable-critique-3.md](fable-critique-3.md) (FB3-01..37, FB3-S01..S22). First round under the simplification mandate in [review-brief.md](review-brief.md).
+
+| Reviewer | Critical | Major | Minor | Simplify-High |
+|---|---|---|---|---|
+| Codex | 1 | 13 | 3 | 2 |
+| Fable | 0 | 8 | 29 | 6 |
+
+No finding was rebutted. Every Critical and Major finding was accepted, or closed by a simplification that removed the mechanism it attacked.
+
+## Pre-round decision
+
+Approval default: every credentialed action not in `auto_effects` asks, whatever the Run has seen. Exposure no longer decides whether to ask; it still governs Memory labelling, `forget` and what approvers see. Off-allowlist effects also ask (or are refused where the host is set to refuse).
+
+## Maintainer decisions (round 3)
+
+All visible simplifications were accepted as recommended.
+
+| # | Source | Decision |
+|---|---|---|
+| 1 | FB3-S06, CX3-04, FB3-07 | **M1 trimmed:** Postgres, data service, broker, Harness, one slot; n8n reads Results by GET. Outbox, delivery and webhook signing move to M2. Interfaces carry incarnation and epoch from M1 |
+| 2 | FB3-S02 | **Zero-pause backup:** base backup, WAL archive (RPO about 2 minutes), continuous blob copy, recovery mode. Replaces the fleet Checkpoint (round-1 decision 1) |
+| 3 | FB3-S03 | **No signed attestations:** Results are resolved by reference inside the platform. Cross-platform provenance: Later |
+| 4 | FB3-S04 | **No confidentiality labels:** no private Memory scopes in v1 |
+| 5 | FB3-S05 | **Private persistent areas per slot**, replacing shared gated areas |
+| 6 | FB3-S07 | **No built-in inbound adapters or connectors;** the orchestrator handles inbound Channels. The ingress gateway leaves the default topology. Reverses round-2 decision 14 |
+| 7 | FB3-S09 | **Ledger** out of M1; later holds only erasure and security records |
+| 8 | FB3-S10 | **No shared provider limiter;** per-agent provider workspaces or projects with provider-side limits |
+| 9 | FB3-S11 | **Daily-budget machinery deferred** (reconciliation, memory floor, boost, daily scopes) until a daily cap is requested |
+| 10 | FB3-S12 | **MCP deferred** to Later (exclusive host leasing when built) |
+| 11 | FB3-S15 | **No internal PKI or TLS on single-host Compose;** TLS on every connection crossing a host. Narrows round-2's "TLS on every connection" |
+| 12 | FB3-S17 | **Archival deferred** to Later |
+| 13 | FB3-S19 | **No `content` telemetry profile;** the viewer is the visibility path |
+| 14 | FB3-S20 | **Three operator roles:** viewer, approver, admin |
+| 15 | FB3-S21 | **No lineage cascade;** erasure uses the subject index plus a complete scan of every agent |
+| 16 | CX3-S6 | **Orchestrator Pattern A only** at first |
+
+## Technical resolutions
+
+Applied by spec owners from a single resolution contract:
+
+- **Simplifications:**
+  - PgBouncer removed; per-agent psycopg pools plus `CONNECTION LIMIT` (CX3-S1, FB3-S01).
+  - `pg_textsearch` replaces the bespoke BM25, with a spike in M0.5 and built-in full-text search as the fallback (CX3-S2).
+  - Engine ports collapsed to the HTTP client, retrieval seam and `BlobStore` (CX3-S3, FB3-S22).
+  - Delivery runs as a module in the broker process (CX3-S4, FB3-S08).
+  - Borrowed slots removed (CX3-S5).
+  - Scratch retained by rename, not tar export (FB3-S13).
+  - Migration machinery reduced to expand-only until the first contract migration (FB3-S14).
+  - Review residue removed from the specs (CX3-S7, FB3-S16).
+- **Approval binding (CX3-01):** the broker derives the canonical outbound operation and its digest at approval time and compares it at send. Raw tunnel traffic cannot be approved.
+- **Erasure:**
+  - A server-side read set per Run and an erasure fence checked atomically by Result writes, journal start and permits (CX3-07).
+  - A complete streaming scan rather than ranked search (CX3-08).
+  - An explicit erased Result form (CX3-09).
+- **Recovery and cursors:**
+  - A recovery claim (`recovering` state) before repair writes (CX3-11).
+  - Result cursors carry a restore generation (CX3-13).
+  - Blocked items are never auto-failed; the orchestrator gets a non-terminal notification (FB3-05).
+- **Isolation:**
+  - Docker `isolated` gateway mode on every slot and Harness network, with Engine 28+ (FB3-01).
+  - A pre-forked reaper kills tools even when the PID limit is full (CX3-06).
+  - Platform-owned per-agent networks connected at runtime (FB3-08).
+- **Other:**
+  - Fact cap enforced by retirement (CX3-14).
+  - Parks and blocks never refuse the Human request for lack of stash space (FB3-02, FB3-16).
+  - Scrubbing on workspace reads limited to known secret values (FB3-03).
+  - A durable router inbox (CX3-05).
+  - Redirect and `Link` handling in the broker (FB3-14).
+  - Every cross-document contradiction (FB3-17..37, CX3-15..17) resolved to a single owning document.

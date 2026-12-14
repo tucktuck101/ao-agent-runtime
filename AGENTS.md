@@ -10,7 +10,7 @@ A reusable template for always-on AI agents: a Python agent **Harness** (`src/ao
 
 - `src/ao_harness/`: the Harness. Must stay project-agnostic; no domain concepts. Never imports `ao_data`. Holds no effect credentials.
 - `src/ao_runner/`: the tool-runner supervisor. Contains no `ao_harness` code and no secrets.
-- `src/ao_data/`: the platform. The data service talks to Postgres and never calls a model; the ingress gateway, delivery worker and egress broker are separate subpackages that hold no database credentials and never import the database code.
+- `src/ao_data/`: the platform. The data service talks to Postgres and never calls a model; the egress broker (with its delivery module) is a separate subpackage that holds no database credentials and never imports the database code.
 - `docs/design/`: the six specs (execution, memory, operations, data-platform, trust-and-egress, orchestration-and-operators) and `technical-decisions.md`, the numbered implementation decisions (`TD-n`); cite them in code and reviews.
 - `agent/`: application layer owned by projects created from the template.
 - `examples/`, `deploy/docker/`: reference agents and deployment. A deployed agent repository starts no Postgres or data service; it attaches to the platform.
@@ -26,7 +26,7 @@ A reusable template for always-on AI agents: a Python agent **Harness** (`src/ao
 
 - Before designing a Harness component, check how [Pi](https://github.com/earendil-works/pi) solves it, then design for always-on operation. Borrow ideas, not code; copied code needs its MIT notice in `THIRD_PARTY_NOTICES.md`.
 - Use the vocabulary in `GLOSSARY.md`.
-- Tools run only in tool-runner containers, on every host; no code path runs tool subprocesses in the Harness. Never put an effect credential, approval or signing key in the Harness or the runner.
+- Tools run only in tool-runner containers, on every host; no code path runs tool subprocesses in the Harness. Never put an effect credential, approval or signing key in the Harness or the runner. The Harness holds only its own model-provider key and its data-service token.
 - Operator-owned files (`grants.yaml`, `egress.yaml`, tool declarations) are never written by the agent or read for secrets by the Harness.
 - Test-first with pytest and the faux provider; no real LLM calls in tests.
 - Record hard-to-reverse, non-obvious trade-offs as ADRs in `docs/adr/` (format: `.agents/skills/domain-modeling/ADR-FORMAT.md`).

@@ -1,6 +1,6 @@
 # Agent memory: research for an "elephant memory" Harness
 
-Research date: 2026-12-14. Question: what does an always-on agent need to remember, how do current systems do it, what evidence says it works, and what does that imply for the **Harness** and its data store? Terms in **bold** that match [GLOSSARY.md](../../GLOSSARY.md) (**Session**, **Context**, **Context policy**, **Run**, **Work item**, **Sub-run**, **Objective**, **Trust level**, **Effect class**) refer to this repo's vocabulary. The open item this feeds is [data-store-requirements.md item 9](data-store-requirements.md#9-memory-short-and-long-term-open) and its provisional-retention note; prior art on storage is in [data-store-prior-art.md](data-store-prior-art.md); the always-on context is in [always-on-agents.md](always-on-agents.md).
+Research date: 2026-12-14. Question: what does an always-on agent need to remember, how do current systems do it, what evidence says it works, and what does that imply for the **Harness** and its data store? Terms in **bold** that match [GLOSSARY.md](../../GLOSSARY.md) (**Session**, **Context**, **Context policy**, **Run**, **Work item**, **Sub-run**, **Objective**, **Trust level**, **Effect class**) refer to this repo's vocabulary. The open item this feeds is [data-store-requirements.md item 9](data-store-requirements.md) and its provisional-retention note; prior art on storage is in [data-store-prior-art.md](data-store-prior-art.md); the always-on context is in [always-on-agents.md](always-on-agents.md).
 
 Method and labels: every link below was opened during this research (docs, papers, source files, vendor posts). Quotes are verbatim from the page opened. My own reasoning is marked **[Inference]** or sits under sections labelled analysis. "Vendor" results are flagged wherever the author sells the system being measured. A separate research file covers Hindsight in depth (`docs/research/hindsight-reference.md`, written by another agent); this file only summarises it.
 
@@ -260,7 +260,7 @@ An always-on gateway whose memory is [plain Markdown in the agent workspace](htt
 
 ## Retention options with evidence
 
-The question from [data-store-requirements.md](data-store-requirements.md#9-memory-short-and-long-term-open): 90-day retention for raw history (Work items, Session logs, blobs) conflicts with "remember like an elephant". Evidence on how real systems reconcile them:
+The question from [data-store-requirements.md](data-store-requirements.md): 90-day retention for raw history (Work items, Session logs, blobs) conflicts with "remember like an elephant". Evidence on how real systems reconcile them:
 
 | System | Raw history | Derived memory | Link between them |
 |---|---|---|---|

@@ -1,41 +1,51 @@
 # Docker deployment
 
-Docker is the initial supported deployment environment ([vision](../../docs/vision.md#deployment-model)). Tools run in Docker on every host; there is no local mode ([ADR-0020](../../docs/adr/0020-tool-runner-offline-slot-containers.md)). Not yet implemented. The designs are [data-platform.md](../../docs/design/data-platform.md), [execution.md](../../docs/design/execution.md), [trust-and-egress.md](../../docs/design/trust-and-egress.md) and [operations.md](../../docs/design/operations.md).
+Docker is the initial supported deployment environment ([vision](../../docs/vision.md#deployment-model)). Tools run in Docker on every host; there is no local mode ([ADR-0020](../../docs/adr/0020-tool-runner-offline-slot-containers.md)). Docker Engine 28 or newer is required. Not yet implemented. The designs are [data-platform.md](../../docs/design/data-platform.md), [execution.md](../../docs/design/execution.md), [trust-and-egress.md](../../docs/design/trust-and-egress.md) and [operations.md](../../docs/design/operations.md).
 
-Two compose files: one **platform** per factory (`deploy/platform/` once split out of this repository) and one stack per agent that attaches to the platform's external networks. An agent repository starts no Postgres and no data service ([ADR-0018](../../docs/adr/0018-one-data-platform-per-factory.md)).
+Two compose files: one **platform** per factory (`deploy/platform/` once split out of this repository) and one stack per agent. An agent repository starts no Postgres and no data service ([ADR-0018](../../docs/adr/0018-one-data-platform-per-factory.md)).
 
 ## Platform services
 
 | Service | Contents | Database credentials |
 |---|---|---|
-| `data-service` | Domain operations for every agent, routed by the caller's credential; three listeners (agent, operator, internal); blobs; schedules; checkpoints and erasure coordinators; the ledger writer; the Run viewer | Yes |
-| `ingress-gateway` | The only host-published port; Trigger intake, results, signed artefact links, inbound Channel adapters (generic signed webhook, GitHub, Slack) | No |
-| connector containers | Polling inbound sources such as email and RSS, with credentials from the broker | No |
-| `delivery-worker` | Delivers signed Result callbacks and Channel messages from the outbox to allowlisted recipients | No |
-| `broker` | Credential broker and egress proxy: the only network route of tool runners and MCP hosts, and the Harness's tunnel to its model provider | No |
-| `pgbouncer` | Transaction-mode pool with one entry per agent database | holds role secrets |
-| `postgres` | One server: `ao_control` and a database per agent; pgvector and `pg_trgm`; `pg_wal` on its own volume; WAL archiving | n/a |
-| ledger volume, backup target | An append-only ledger outside every database; base backups, WAL archive, checkpoint bundles on a separate disk | n/a |
+| `data-service` | Domain operations for every agent, routed by the caller's credential; four listeners (agent, intake, operator, internal); blobs; schedules; erasure coordinator; backup jobs; the ledger writer (M7); the Run viewer | Yes |
+| `broker` | Credential broker and egress proxy: the only network route of tool runners and the Harness's tunnel to its model provider; plus the delivery module that sends signed Result callbacks from the outbox | No |
+| `postgres` | One server: `ao_control` and a database per agent; pgvector, `pg_textsearch` and `pg_trgm`; `pg_wal` on its own volume; WAL archiving. No pooler: the data service holds bounded pools per agent | n/a |
+| ledger volume (M7), backup target | An append-only record of erasures and security events outside every database; base backups, the WAL archive and copied blobs on a separate disk | n/a |
+
+There is no ingress gateway and no connector container. The orchestrator reaches the data service's intake listener on its own network.
 
 ## Agent services
 
 | Service | Contents | Networks |
 |---|---|---|
-| `agent` | The Harness and the project's `agent/` directory; no inbound port | `ao-agent`, its own `harness-net` to the broker tunnel |
-| `tool-runner-0 ... N` | One slot each (`max_concurrent_runs` plus borrow capacity): offline, scratch and control volumes, the declared workspace areas mounted behind permission gates | one internal egress network per slot, shared only with the broker (profile `none` if the agent declares no destination) |
-| `mcp-<name>` | One container per declared stdio MCP server, same hardening as a slot | its own internal egress network |
+| `agent` | The Harness and the project's `agent/` directory; no inbound port; healthcheck is the exec command `ao-harness health` | its own `harness-net-<agent>` |
+| `tool-runner-0 ... N-1` | One slot each (`max_concurrent_runs` slots): offline, scratch and control volumes, the declared workspace areas as one private copy per slot | one `egress-<agent>-<slot>` network per slot, shared only with the broker |
 
-Platform networks: `ao-ingress` (gateway only), `ao-agent`, `ao-operator` (loopback or VPN), `ao-internal`, `ao-data`, `ao-egress` (broker and delivery worker), `ao-backup`. `data-service` and `postgres` are never on `ao-egress`; no Harness can reach `ao-data`.
+## Networks
+
+Per-agent networks (`harness-net-<agent>` and the per-slot `egress-<agent>-<slot>`) are created by `ao deploy` as external networks owned by the platform, with `internal: true` and `com.docker.network.bridge.gateway_mode_ipv4=isolated` (and the IPv6 equivalent). `ao deploy` connects `data-service` and `broker` to them with `docker network connect` on the running containers, so adding an agent never recreates or restarts a shared service.
+
+| Platform network | Members |
+|---|---|
+| `ao-orchestrator` | `data-service` (intake listener) and the orchestrator |
+| `ao-operator` | `data-service` (operator listener); loopback or VPN |
+| `ao-internal` | `data-service` (internal listener) and `broker` |
+| `ao-data` | `data-service`, `postgres`, the provisioning and backup jobs |
+| `ao-egress` | `broker` only: its route to the Internet |
+| `ao-backup` | backup jobs, `postgres` WAL archive, the backup target |
+
+`data-service` and `postgres` are never on `ao-egress`; no Harness can reach `ao-data`. The full table and invariants are in [data-platform §1.3](../../docs/design/data-platform.md).
 
 ## `ao deploy`
 
-`ao deploy [--plan] [--finalize]` provisions the deployment from `agent.yaml` and the operator-owned files: the agent's roles and database, the PgBouncer entry, credentials, the deployment PKI and secrets, expand migrations, grants, schedules and Objectives, tool declarations, prices, alert rules, and the generated slot and area services. `--plan` shows the effect on every registered agent and refuses a 21st agent or an unsupported engine version.
+`ao deploy [--plan]` provisions the deployment from `agent.yaml` and the operator-owned files: the agent's roles and database, credentials and secrets, expand migrations, grants, schedules and Objectives, tool declarations, prices, alert rules, and the generated slot services and networks. `--plan` shows the effect on every registered agent and refuses a 21st agent or an unsupported engine version.
 
 ## Planned properties
 
-- Zero trust and least privilege: each agent authenticates with its own secret, exchanged for short-lived tokens, and gets only the grants configured for it. TLS on every connection; the deployment CA is trusted explicitly by each tool, never added to a system store.
+- Zero trust and least privilege: each agent authenticates with its own secret, exchanged for short-lived tokens, and gets only the grants configured for it. There is no internal PKI or TLS on single-host Compose; TLS is required on every connection that crosses a host boundary ([data-platform §4.7](../../docs/design/data-platform.md)).
 - Slot containers: all capabilities dropped except `SETUID` and `SETGID`, `no-new-privileges`, Docker's default seccomp profile, read-only root, process, memory and CPU limits, named volumes only, no Docker socket.
-- Effect credentials live only in the broker's Docker secrets. The Harness holds its model-provider key and data-service token; provider keys are passed as secrets, never baked into images.
-- Compose needs a snapshot-capable volume layout if the checkpoint pause cannot otherwise fit its bound; the supported layout is stated here once the M0.5 spike has measured it.
+- Effect credentials live only in the broker's Docker secrets. The Harness holds its own model-provider key and data-service token; keys are passed as secrets, never baked into images.
+- Backups pause nothing: no special volume layout is needed for them. Workspaces are not backed up; after a restore persistent areas are re-created.
 - Graceful shutdown on `SIGTERM` with a drain period; restarts are handled by the container restart policy.
 - Nothing in `src/ao_harness/` depends on Docker. The same shape maps onto Kubernetes (later): Deployments for the stateless components, CloudNativePG, NetworkPolicies and ServiceAccount identity.

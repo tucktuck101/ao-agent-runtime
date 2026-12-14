@@ -25,7 +25,7 @@ The agent processing one **Work item**, from handing it over until the agent has
 _Avoid_: Turn, execution, invocation
 
 **Session**:
-The complete, append-only history a **Run** takes place in. Several **Runs** can share one **Session**. Nothing is removed from it.
+The complete, append-only history a **Run** takes place in. Several **Runs** can share one **Session**. Entries are never edited or removed; a whole **Session** can only be deleted deliberately, with an audit record.
 _Avoid_: Conversation, thread, chat, transcript
 
 **Session strategy**:

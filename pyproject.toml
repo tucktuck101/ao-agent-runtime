@@ -1,0 +1,37 @@
+[project]
+name = "ao-agent-runtime"
+version = "0.0.0"
+description = "Foundational runtime template for always-on AI agents built on the Pi coding agent harness."
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "Jeff.R", email = "jeffreytaylorrobertson@gmail.com" }]
+requires-python = ">=3.12"
+dependencies = []
+
+[dependency-groups]
+dev = [
+    "mypy>=2.4.1",
+    "ruff>=0.17.7",
+]
+
+[build-system]
+requires = ["uv_build>=0.12.20,<0.13.0"]
+build-backend = "uv_build"
+
+[tool.uv.build-backend]
+module-name = "ao_runtime"
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+# Vendored third-party skills (see skills-lock.json); keep byte-identical to upstream.
+extend-exclude = [".agents", ".claude"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP", "SIM", "RUF", "ASYNC"]
+
+[tool.mypy]
+python_version = "3.12"
+strict = true
+files = ["src"]

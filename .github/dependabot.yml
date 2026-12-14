@@ -1,0 +1,12 @@
+version: 2
+updates:
+  # Upstream Pi harness: adopt new releases deliberately, one reviewed PR at a time.
+  - package-ecosystem: npm
+    directory: /pi
+    schedule:
+      interval: weekly
+
+  - package-ecosystem: uv
+    directory: /
+    schedule:
+      interval: weekly

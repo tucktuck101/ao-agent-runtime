@@ -1,0 +1,11 @@
+{
+  "name": "ao-agent-runtime-pi-harness",
+  "private": true,
+  "description": "Pinned Pi coding agent harness driven by the ao_runtime Python runtime over RPC.",
+  "engines": {
+    "node": ">=22.19.0"
+  },
+  "dependencies": {
+    "@earendil-works/pi-coding-agent": "1.10.0"
+  }
+}

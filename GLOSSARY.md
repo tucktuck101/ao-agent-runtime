@@ -107,3 +107,7 @@ _Avoid_: Runtime (on its own), sandbox, pod, host
 **Data layer**:
 The separate boundary that holds all durable state (**Sessions**, **Memory**, queues, audit, blobs) and serves it only through an API, with explicit grants per **Runtime environment**.
 _Avoid_: Database, store, backend, persistence layer
+
+**Grant**:
+An explicit permission for one **Runtime environment** to read or write something in the **Data layer**, such as a **Memory** scope, its **Sessions**, a blob area or a queue. Nothing is allowed without one.
+_Avoid_: Permission, role, ACL, access

@@ -13,4 +13,4 @@ Everything is zero trust and least privilege by default. Each runtime authentica
 ## Consequences
 
 - Every storage operation is a network call to the data service; the API must batch and stream sensibly.
-- The grant model (format, defaults, how grants are issued and rotated) is designed with the data service.
+- The grant model and credential issuance are defined in [ADR-0014](0014-data-service-contract.md); where grants are configured is still to be confirmed.

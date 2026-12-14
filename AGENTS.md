@@ -8,7 +8,9 @@ A reusable template for always-on AI agents: a Python agent **Harness** (`src/ao
 
 ## Layout
 
-- `src/ao_harness/`: the Harness. Must stay project-agnostic; no domain concepts.
+- `src/ao_harness/`: the Harness. Must stay project-agnostic; no domain concepts. Never imports `ao_data`.
+- `src/ao_data/`: the data engine and data service (the Data layer). Talks to Postgres; never calls a model.
+- `docs/design/technical-decisions.md`: numbered implementation decisions (`TD-n`); cite them in code and reviews.
 - `agent/`: application layer owned by projects created from the template.
 - `examples/`, `deploy/docker/`: reference agents and deployment.
 - `.agents/skills/` (symlinked in `.claude/skills/`): development skills from mattpocock/skills, tracked in `skills-lock.json`. Update with `npx skills@latest update`; do not hand-edit them unless deliberately forking.

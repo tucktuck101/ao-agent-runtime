@@ -69,7 +69,7 @@ How far a **Work item**'s origin is trusted: operator, user or external. It deci
 _Avoid_: Trust label, privilege, clearance
 
 **Effect class**:
-What a tool call can change: nothing (read), only the workspace, the outside world (external), or something irreversible (destructive). Approval rules are written against effect classes.
+What a tool call can change: nothing (read), only the workspace, the agent's own **Memory** (memory), the outside world (external), or something irreversible (destructive). Approval rules are written against effect classes.
 _Avoid_: Risk level, permission level, tool category
 
 **Outcome**:

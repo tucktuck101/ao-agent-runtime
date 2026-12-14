@@ -13,4 +13,4 @@ Everything is zero trust and least privilege by default. Each runtime authentica
 ## Consequences
 
 - Every storage operation is a network call to the data service; the API must batch and stream sensibly.
-- The grant model and credential issuance are defined in [ADR-0014](0014-data-service-contract.md); where grants are configured is still to be confirmed.
+- The grant model and credential issuance are defined in [ADR-0014](0014-data-service-contract.md). Grants live in an operator-owned `grants.yaml` mounted into the data service, never in `agent.yaml`.

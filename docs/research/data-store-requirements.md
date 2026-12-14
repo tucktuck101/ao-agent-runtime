@@ -121,7 +121,7 @@ The workspace is the confined directory where tools read and write the agent's w
 | Access | Workspace: a real directory that subprocesses use through the ordinary filesystem. Blobs: write once, read by hash. |
 | Volume | Workspace: as large as the Application makes it, with a size quota. Blobs: likely larger than the Session logs. |
 | Retention | Workspace: managed by the Application and the agent, never pruned by the Harness. Blobs: expire after 90 days unless cited by Memory; garbage-collected once nothing refers to them. |
-| Backup | **Must** snapshot workspace and structured state at the same moment, so a restore gives a consistent pair. |
+| Backup | Back up the Data layer first, then the workspace; on restore, the tool-call journal reconciles any divergence (unconfirmed actions are marked unknown). Separate containers cannot snapshot at the same moment, so this replaces the earlier simultaneous-snapshot requirement. |
 | Security | **Must** keep the state store, blobs and credentials outside the workspace, where tools cannot reach them. |
 
 ### 9. Memory
@@ -149,7 +149,7 @@ These apply to the store as a whole. The R-numbers refer to [data-store-prior-ar
 |---|---|---|
 | R13 | Several writers (concurrent Runs and agents in a fleet) coordinate safely: Work items are claimed under leases with owner tokens, and shared objects use versioned updates. Replaces the single-writer requirement ([ADR-0009](../adr/0009-concurrent-runs-and-shared-store.md)) | Must |
 | R16 | The schema is versioned and migrated forward on open, atomically, with the previous version recoverable | Must |
-| R20 | All durable state can be backed up as one consistent unit while the agent runs, with a tested restore | Must |
+| R20 | All durable state can be backed up as one consistent unit while the agent runs, with a tested restore. Deleted data stays in backups until they expire (30 days by default) | Must |
 | R3 | Each entry has a fixed type and timestamp plus a flexible JSON body; entries of unknown types are kept, not rejected | Should |
 | R21 | Growth is measured per kind of data, and old Sessions are compressed or archived (separate from Context compaction) | Should |
 | R22 | High-volume diagnostic writes do not share the write path with Session, journal and queue writes | Should |

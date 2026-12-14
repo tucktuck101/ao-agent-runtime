@@ -97,14 +97,19 @@ Rotating a static secret means adding the new one, letting it overlap with the o
 
 **TD-21: Tests.** Harness unit tests use the faux provider and an in-memory fake of the storage client, which must pass the same client-contract tests as the real client. Integration tests run the real data service against a throwaway Postgres (testcontainers). The adapter conformance suite (R24) runs against every adapter. `make check` stays static (lint and type checks); `make test` runs the suites and needs Docker.
 
-## Decisions needing the maintainer
+## Decisions confirmed by the maintainer
 
-These affect what a user, developer or operator sees. They are reported separately and stay open until confirmed.
+These affect what a user, developer or operator sees. Each was proposed and then confirmed.
 
-- **M-1: Where grants are configured.** Proposed: an operator-owned `grants.yaml` mounted into the data service, never in `agent.yaml`, so an agent cannot grant itself access.
-- **M-2: Humans editing Memory.**
-- **M-3: Procedural memory (agent-proposed skills).**
-- **M-4: Effect class of `remember`.**
-- **M-5: Deleted data in backups.**
-- **M-6: Consistency between the workspace and the data layer on restore.**
-- **M-7: Visible deployment and upgrade changes.**
+- **M-1: Grants live in an operator-owned `grants.yaml`** mounted into the data service, never in `agent.yaml`, so an agent cannot grant itself access. With no entry, an agent can reach only its own Sessions, its own Memory scopes and its own queues.
+- **M-2: Humans can edit Memory** through the data service API and the `ao memory` CLI (`list`, `show`, `edit`, `promote`, `forget`). A human edit has operator trust and overrides what the agent learned; the agent's version is kept as superseded, so the change stays visible.
+- **M-3: The agent may propose skills but not install them.** A skill proposed from experience, or a change to an existing skill, is held until an operator approves it through a Human request.
+- **M-4: Memory writes are their own Effect class, `memory`**, never asked about by default. An operator can turn approval on for it; ADR-0010's quarantine already covers external input.
+- **M-5: Deleted data stays in backups until they expire**, 30 days by default, and the docs say so. Deletion takes effect immediately in the live system; backups are not rewritten.
+- **M-6: Backups and restores of the workspace and the Data layer are ordered, not simultaneous.** Back up the Data layer first, then the workspace. On restore the agent reconciles using the tool-call journal: anything it cannot confirm is marked unknown and checked before it is retried. This replaces the earlier "snapshot at the same moment" requirement, which separate containers cannot meet.
+- **M-7: Visible deployment changes are accepted:**
+  - `docker compose up` starts three services (`agent`, `data-service`, `postgres`), and an agent cannot run without the Data layer.
+  - Postgres stays on 18 until CloudNativePG publishes pgvector for 19.
+  - GenAI telemetry attribute names may change when the semantic conventions are upgraded.
+  - `reflect` arrives in M5 as a capped loop, becoming a Sub-run in M7 with the same interface.
+  - A Run whose data-service writes keep failing stops and resumes later, instead of continuing with unconfirmed writes.

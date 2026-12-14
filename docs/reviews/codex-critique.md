@@ -140,7 +140,7 @@ There is a second unresolved issue: a policy restricting rows to the caller’s 
 
 ### CX-09 — Major: The pgmq schema does not implement the stated tenancy schema
 
-**Location:** TD-9, TD-11 and TD-13; `docs/adr/0012-data-engine-postgres-pgvector-pgmq.md:3`.
+**Location:** TD-9, TD-11 and TD-13; `docs/adr/0012-data-engine-postgres-pgvector.md:3`.
 
 **Verified:** The inspected [pgmq SQL](https://github.com/pgmq/pgmq/blob/main/pgmq-extension/sql/pgmq.sql) creates queue and archive tables containing message IDs, visibility metadata, message JSON and headers—not the promised `agent_id` column. Its archive operation explicitly transfers its known columns. Its functions run with invoker privileges.
 

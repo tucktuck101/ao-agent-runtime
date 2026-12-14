@@ -1,1 +1,1 @@
-"""Scheduling: cron, interval and one-off Triggers with missed-run policy."""
+"""Scheduling: schedule definitions registered at deploy; the data service fires them."""

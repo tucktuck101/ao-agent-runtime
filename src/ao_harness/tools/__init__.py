@@ -1,1 +1,1 @@
-"""Built-in tools (read, write, edit, bash, ...) and tool registration."""
+"""Tools: built-in tools and registration; process and file tools run in tool-runner slots."""

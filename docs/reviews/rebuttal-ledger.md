@@ -117,3 +117,41 @@ Taken one at a time after the load-target change. They resolve the remaining ope
 | 7 | **Identity:** compose uses a per-agent Docker secret exchanged for short-lived tokens over TLS. Each token records the secret that issued it, so revoking the secret revokes its tokens, and issuance is audited. The support policy is stated plainly. A later milestone adds Kubernetes (CloudNativePG, NetworkPolicies, ServiceAccount identity). |
 | 8 | **Erasure and encryption:** audited entry-level redaction that reaches derived copies; a subject index plus an operator-reviewed keyword sweep (`ao delete --subject … --sweep`); exclusions documented (backups until expiry with erasure replay, the `content` telemetry profile, data already sent to providers); volume encryption plus TLS on every connection; encryption inside the application dropped; secrets scrubbed before the model sees them and before storage. |
 | 9 | **Roadmap:** M0.5 design closure (doc rewrite, capacity model, sandbox spike, threat model), then M1 thin slice, M2a durable work, M2b always-on, M3 human-in-the-loop, M4 Extensions and MCP, M4.5 operations, M5 memory stages, M6 Objectives and threads, M7 packaging and examples; later: Kubernetes, replicas, Sub-runs, web access. |
+
+# Round 2
+
+Reviews: [codex-critique-2.md](codex-critique-2.md) (CX2-) and [fable-critique-2.md](fable-critique-2.md) (FB2-). This round, technical faults were fixed directly by spec subagents (`docs/design/*.md`), and faults that change behaviour were escalated to the maintainer. Maintainer decisions were not defended as requirements.
+
+## Maintainer decisions (round 2)
+
+| # | Findings | Decision |
+|---|---|---|
+| 1 | CX2-04, CX2-05, FB2-05, FB2-07, FB2-09 | **Topology A:** one data platform per factory: one data service routing by agent credential, an ingress gateway and a delivery worker (no database credentials), one Postgres with a database per agent behind PgBouncer, connection allocations and quotas per agent; fleet-wide backup and restore with per-agent logical export and import |
+| 2 | FB2-01 | **Trust gates sinks, not tools:** provenance on every entry; per-agent destination allowlists; approval for non-allowlisted or credentialed effects when the Run has seen external content; external Memory labelled, not hidden; approvals per day as a design metric |
+| 3 | CX2-02, FB2-02 | **Trust across agents:** a ceiling per ingress credential (the orchestrator defaults to external); Outcomes carry signed provenance; the receiver takes the minimum; routing credentials separate from operator authority |
+| 4 | FB2-03, FB2-04 | **Credential broker and egress proxy** in the data platform: the tool runner's only route is the broker; allowlisted destinations only; credentials never in the Harness or runner; approvals enforced at the broker; stdio MCP servers sandboxed; ADR-0008 reworded to "no general internet access" |
+| 5 | FB2-08 | **Targets from the workload:** per agent 500 Runs/day, about 20 model calls per Run, 10k calls/day, 4 concurrent, 10 Triggers/s bursts; up to 20 agents per platform; a shared provider rate limiter. **No daily Budget by default** until one is set (the $50 default was dropped after it proved inconsistent with 500 Runs/day) |
+| 6 | CX2-06, FB2-12 | **Orchestrator contract:** correlation IDs, exactly one result each, the versioned `ao.result` schema, signed webhook delivery with acknowledgement plus lookup, signed artefact links, machine results separate from human notifications |
+| 7 | FB2-15 | **Operator principals:** individual identities; service credentials never approve; relayed approvals carry the person's identity through a trusted integration; separate `approval` and `question` requests |
+| 8 | CX2-08, FB2-20 | **Erasure reach:** complete inside the platform (archives, workspaces, hashed ledger), cascading along lineage across agents, an erasure event to registered callbacks, the outside boundary documented |
+| 9 | FB2-11 | **Workspaces:** persistent areas declared in agent.yaml (one writer at a time, provenance per area) plus per-Run scratch deleted after 24 hours; size limits |
+| 10 | FB2-18, FB2-19 | **Roadmap:** M0.5 design closure with exit criteria; M1 walking skeleton driven by n8n; M2 durable work; M3 always-on; M4 human-in-the-loop; M5 factory slice; M6 memory stages gated on the slice's replay set; M7 operations hardening; M8 Objectives, threads, examples |
+| 11 | FB2-25 | **Viewer:** a read-only, per-operator, view-audited endpoint on the data service, linked from traces |
+| 12 | FB2-21 | **No server-side plugins:** a scoped per-agent document store instead |
+| 13 | (spec follow-up) | **auto_effects:** configurable, default empty; every credentialed action asks; approvers choose "allow once" (intended default) or "always allow", which updates the egress config as an audited change |
+| 14 | (spec follow-up) | **Inbound Channels:** adapters in the ingress gateway for webhooks (built-in generic, GitHub, Slack) and connector containers for polling sources; never inside the Harness |
+
+## Technical fixes
+
+Written by spec subagents and then integrated into the ADRs and architecture:
+
+| Spec | Round-2 findings addressed |
+|---|---|
+| [execution.md](../design/execution.md) | FB2-10, FB2-11, FB2-13, FB2-14, FB2-22, FB2-27, CX2-07, CX2-09 |
+| [memory.md](../design/memory.md) | CX2-03, FB2-16, FB2-17, FB2-18 (gating) |
+| [operations.md](../design/operations.md) | FB2-08 (budgets, rate limiter), FB2-23, FB2-24, FB2-25, FB2-26 |
+| [data-platform.md](../design/data-platform.md) | CX2-01, CX2-04, CX2-05, FB2-05, FB2-06, FB2-07, FB2-09, FB2-20, FB2-21 |
+| [trust-and-egress.md](../design/trust-and-egress.md) | FB2-01, FB2-02, FB2-03, FB2-04, CX2-02 |
+| [orchestration-and-operators.md](../design/orchestration-and-operators.md) | CX2-06, CX2-08 (callbacks), FB2-12, FB2-15 |
+
+Technical decisions Main took during integration: the CONNECT request line in cleartext on the isolated internal network is an accepted exception to "TLS on every connection" (TLS inside the tunnel is end to end); the default Harness provider route is through the broker tunnel.

@@ -1,1 +1,1 @@
-"""Work items and the queue: priorities, steering, follow-ups, one Run at a time."""
+"""Work items: claim under epochs, admission, Run slots, steering and Results."""

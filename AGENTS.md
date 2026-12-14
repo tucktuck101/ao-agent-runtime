@@ -4,15 +4,16 @@ Guidance for coding agents working **on this repository**. It is not instruction
 
 ## What this repo is
 
-A reusable template for always-on AI agents: a Python agent **Harness** (`src/ao_harness/`) with the always-on capabilities built in. Pi is its reference architecture, not a dependency. Start with `GLOSSARY.md`, `docs/architecture.md` and `docs/adr/`.
+A reusable template for always-on AI agents: a Python agent **Harness** (`src/ao_harness/`) with the always-on capabilities built in. Pi is its reference architecture, not a dependency. Start with `GLOSSARY.md`, `docs/architecture.md` and `docs/adr/`; the detailed designs are the six specs in `docs/design/`, indexed by `docs/design/technical-decisions.md`. Where a doc and a spec differ, the spec wins; report it.
 
 ## Layout
 
-- `src/ao_harness/`: the Harness. Must stay project-agnostic; no domain concepts. Never imports `ao_data`.
-- `src/ao_data/`: the data engine and data service (the Data layer). Talks to Postgres; never calls a model.
-- `docs/design/technical-decisions.md`: numbered implementation decisions (`TD-n`); cite them in code and reviews.
+- `src/ao_harness/`: the Harness. Must stay project-agnostic; no domain concepts. Never imports `ao_data`. Holds no effect credentials.
+- `src/ao_runner/`: the tool-runner supervisor. Contains no `ao_harness` code and no secrets.
+- `src/ao_data/`: the platform. The data service talks to Postgres and never calls a model; the ingress gateway, delivery worker and egress broker are separate subpackages that hold no database credentials and never import the database code.
+- `docs/design/`: the six specs (execution, memory, operations, data-platform, trust-and-egress, orchestration-and-operators) and `technical-decisions.md`, the numbered implementation decisions (`TD-n`); cite them in code and reviews.
 - `agent/`: application layer owned by projects created from the template.
-- `examples/`, `deploy/docker/`: reference agents and deployment.
+- `examples/`, `deploy/docker/`: reference agents and deployment. A deployed agent repository starts no Postgres or data service; it attaches to the platform.
 - `.agents/skills/` (symlinked in `.claude/skills/`): development skills from mattpocock/skills, tracked in `skills-lock.json`. Update with `npx skills@latest update`; do not hand-edit them unless deliberately forking.
 
 ## Commands
@@ -25,6 +26,8 @@ A reusable template for always-on AI agents: a Python agent **Harness** (`src/ao
 
 - Before designing a Harness component, check how [Pi](https://github.com/earendil-works/pi) solves it, then design for always-on operation. Borrow ideas, not code; copied code needs its MIT notice in `THIRD_PARTY_NOTICES.md`.
 - Use the vocabulary in `GLOSSARY.md`.
+- Tools run only in tool-runner containers, on every host; no code path runs tool subprocesses in the Harness. Never put an effect credential, approval or signing key in the Harness or the runner.
+- Operator-owned files (`grants.yaml`, `egress.yaml`, tool declarations) are never written by the agent or read for secrets by the Harness.
 - Test-first with pytest and the faux provider; no real LLM calls in tests.
 - Record hard-to-reverse, non-obvious trade-offs as ADRs in `docs/adr/` (format: `.agents/skills/domain-modeling/ADR-FORMAT.md`).
 

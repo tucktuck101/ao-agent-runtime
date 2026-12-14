@@ -1,1 +1,1 @@
-"""Lifecycle: startup, recovery and graceful shutdown."""
+"""Lifecycle: Incarnation registration, startup, recovery, drain and shutdown."""

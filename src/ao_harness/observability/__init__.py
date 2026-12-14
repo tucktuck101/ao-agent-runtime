@@ -1,1 +1,1 @@
-"""Observability: structured logs, health/status endpoints and OpenTelemetry."""
+"""Observability: structured logs, health/status endpoints and OpenTelemetry profiles."""

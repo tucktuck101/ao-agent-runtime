@@ -13,18 +13,22 @@ Agent harnesses such as [Pi](https://github.com/earendil-works/pi) are built aro
 | Layer | Provided by | Location |
 |---|---|---|
 | Application: purpose, instructions, objectives, skills, extensions, tools | You | `agent/` |
-| Harness: agent loop, providers, sessions, tools, queue, scheduling, channels, human requests, state, observability | This template | `src/ao_harness/` |
+| Harness: agent loop, providers, sessions, recovery, scheduling client, human requests, memory, observability | This template | `src/ao_harness/` |
+| Tool runner: one offline container per slot, no credentials; the only place tools run | This template | `src/ao_runner/` |
+| Platform, one per factory: data service, ingress gateway, delivery worker, egress broker, PgBouncer, one Postgres with a database per agent | This template | `src/ao_data/`, `deploy/` |
 
-Details: [architecture](docs/architecture.md), [glossary](GLOSSARY.md) and [decisions](docs/adr/).
+An orchestrator such as n8n or Kestra moves work between agents through the Trigger API and receives signed Results. Tools run in Docker on every host, and the only network route out is the credential broker. See [architecture](docs/architecture.md), [glossary](GLOSSARY.md) and [decisions](docs/adr/).
 
 ## Repository layout
 
 ```text
 agent/            application layer: agent.yaml, skills, extensions, prompts (yours)
 src/ao_harness/   the always-on harness
+src/ao_runner/    the tool-runner supervisor
+src/ao_data/      the platform: data service, gateway, delivery worker, broker
 examples/         reference agents
-deploy/docker/    container deployment
-docs/             vision, architecture, roadmap, ADRs
+deploy/docker/    container deployment (agent stacks and the platform)
+docs/             vision, architecture, design specs, roadmap, ADRs
 GLOSSARY.md       project vocabulary
 .agents/skills/   development skills for coding agents (mattpocock/skills)
 ```
@@ -44,9 +48,17 @@ The repo includes engineering skills from [mattpocock/skills](https://github.com
 
 - [Vision](docs/vision.md): the original brief (partly superseded; see the note at its top)
 - [Architecture](docs/architecture.md): layers, flow and decisions
+- Design specs in [docs/design/](docs/design/):
+  [execution](docs/design/execution.md) (tool runner, workspace, Work items, recovery),
+  [memory](docs/design/memory.md),
+  [operations](docs/design/operations.md) (Budgets, migrations, TLS, telemetry),
+  [data platform](docs/design/data-platform.md) (topology, backup, erasure),
+  [trust and egress](docs/design/trust-and-egress.md),
+  [orchestration and operators](docs/design/orchestration-and-operators.md);
+  [technical decisions](docs/design/technical-decisions.md) index them by `TD-n`
 - [Glossary](GLOSSARY.md)
 - [Roadmap](docs/roadmap.md)
-- [Decisions](docs/adr/)
+- [Decisions](docs/adr/) and the [adversarial review](docs/reviews/rebuttal-ledger.md)
 
 ## License
 

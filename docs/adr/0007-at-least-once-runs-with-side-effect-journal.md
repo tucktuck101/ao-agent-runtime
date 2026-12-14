@@ -1,11 +1,14 @@
 # At-least-once Runs with a side-effect journal
 
-A Run interrupted by a crash or deploy is resumed, not restarted or failed. Its context is rebuilt from the append-only Session log, the Work item goes back to the front of the queue, and the agent sees a "recovered after interruption" marker. Work items are delivered at least once: Trigger dedup keys stop duplicate Work items, and after N crashes the Work item is marked failed and raises a Human request, so it cannot crash-loop the agent.
+A Run interrupted by a crash or deploy is resumed, not restarted or failed. Its context is rebuilt from the append-only Session log and the agent sees a "recovered after interruption" marker. Work items are delivered at least once: Trigger dedup keys stop duplicate Work items. Ownership is an **Incarnation** (one life of the Harness process) and every run-scoped write carries the Work item's **Epoch**, which any change of ownership increments, so a stale process cannot write. After an unclean death, running Work items become **suspects** and are resumed one at a time on probation; the crash limit is counted on solo resumption. Past the limit the Work item is marked failed and raises a Human request, or `blocked` when it carries a Correlation ID, so it cannot crash-loop the agent.
 
-Because resuming can repeat a tool call, tools with side effects are journalled in the durable store: a record is written before the call and another with its result afterwards, and each call carries a stable idempotency key. On recovery, a call that started but never completed is marked unknown and is never re-run automatically. The model is told to check before retrying, or the policy raises a Human request.
+Because resuming can repeat a tool call, tools with side effects are journalled in the durable store: a record is written before the call and another with its result afterwards, and each call carries a stable idempotency key. On recovery, a call that started but never completed is marked unknown and is never re-run automatically. The model is told to check before retrying, or the policy raises a Human request. A parked Run resumes by a state transition of the same Work item, not a new one.
+
+Details: `docs/design/execution.md`.
 
 ## Considered Options
 
 - **Restart the Work item in a fresh Session.** Rejected because it wastes spend and repeats reasoning, and still needs the journal.
 - **Fail the Work item and notify someone.** Rejected because every routine deploy or crash would need a human.
 - **Retry interrupted calls automatically.** Rejected because few real tools are idempotent, and a duplicate email or payment cannot be undone.
+- **Wall-clock leases for ownership.** Rejected in favour of incarnations and epochs, which fence stale writers exactly.

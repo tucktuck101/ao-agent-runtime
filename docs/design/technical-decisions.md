@@ -1,115 +1,124 @@
 # Technical decisions
 
-These are implementation-level decisions that settle the questions left open by the ADRs and research reports. They change nothing a user or developer sees beyond what the ADRs already say; decisions that do change visible behaviour are listed in [Decisions needing the maintainer](#decisions-needing-the-maintainer). Terms are defined in [GLOSSARY.md](../../GLOSSARY.md).
+An index of the implementation-level decisions, numbered `TD-n` so code and reviews can refer to them. Each entry says whether it still holds, was amended, or was replaced, and where the detail lives. The six specs own the detail: [execution](execution.md), [memory](memory.md), [operations](operations.md), [data-platform](data-platform.md), [trust-and-egress](trust-and-egress.md), [orchestration-and-operators](orchestration-and-operators.md). Terms are defined in [GLOSSARY.md](../../GLOSSARY.md).
 
-Each decision is numbered `TD-n` so code and reviews can refer to it. A decision that turns out to be hard to reverse is promoted to an ADR.
+A decision that turns out to be hard to reverse is promoted to an ADR. Decisions that change visible behaviour are listed in [Decisions confirmed by the maintainer](#decisions-confirmed-by-the-maintainer); the round-2 decisions are in the [rebuttal ledger](../reviews/rebuttal-ledger.md).
+
+| TD | Status | Subject | Detail |
+|---|---|---|---|
+| 1 | Amended | Packages and images | below |
+| 2 | Amended | Postgres major version | below |
+| 3 | Amended | Database access | below |
+| 4 | Amended | Migration runner | below |
+| 5 | Amended | Domain operations | below |
+| 6 | Amended | HTTP API | below |
+| 7 | Amended | Client retries | below |
+| 8 | Amended | Runtime identity | below |
+| 9 | Amended | Grants | below |
+| 10 | Amended | Postgres roles | below |
+| 11 | **Replaced** | Tenancy | [data-platform §1, §4.6](data-platform.md) |
+| 12 | Amended | Session partitions | below |
+| 13 | **Replaced** | Queues | [execution §3, §4](execution.md), [data-platform §3.5](data-platform.md) |
+| 14 | Amended | Blobs | below |
+| 15 | **Replaced** | Memory schema | [memory MEM-2 to MEM-6](memory.md) |
+| 16 | Amended | Time | below |
+| 17 | Amended | No model calls in the platform | below |
+| 18 | **Replaced** | Extraction selection | [memory MEM-10](memory.md) |
+| 19 | Amended | `reflect` | below |
+| 20 | Amended | OpenTelemetry | below |
+| 21 | Amended | Tests | below |
+| 22 | New | Cleartext `CONNECT` leg | below |
+| 23 | New | Default Harness provider route | below |
+| 24 | New | Pooled-connection rules | below |
+| 25 | New | BM25 in SQL, no extension | below |
 
 ## Packaging and code layout
 
-**TD-1: Two import packages, one distribution, two images.** `src/ao_harness/` is the agent Harness. `src/ao_data/` is the data engine and data service. Both ship in the one `ao-agent-runtime` distribution (`uv_build` accepts several modules). Server-only dependencies sit behind a `data` extra (`ao-agent-runtime[data]`). The repo builds two images, `agent` and `data-service`. The Harness never imports `ao_data`; it reaches the data layer only through the HTTP client in `ao_harness.storage`. Contract types (request and response models) live in `ao_harness.storage.contracts` and are imported by `ao_data`, never the other way round.
+**TD-1: Three import packages, one distribution, several images.** `src/ao_harness/` is the agent Harness. `src/ao_data/` is the Data layer: the data service plus the gateway, delivery worker and broker components, each its own subpackage. `src/ao_runner/` is the tool-runner supervisor. All ship in the one `ao-agent-runtime` distribution (`uv_build` accepts several modules); server-only dependencies sit behind a `data` extra. Images: `agent` (Harness), `tool-runner` (supervisor and toolchain, no `ao_harness` code), `data-service`, `ingress-gateway`, `delivery-worker`, `broker`. The gateway, delivery worker and broker hold no database credentials and never import the database access code. The Harness never imports `ao_data`; it reaches the platform only through the HTTP client in `ao_harness.storage`. Contract types live in `ao_harness.storage.contracts` and are imported by `ao_data`, never the other way round. The sink decision function is a shared pure module in the contracts package with golden tests ([trust §2.5](trust-and-egress.md)).
 
-**TD-2: Postgres 18, pinned.** pgmq supports Postgres 15–18, and CloudNativePG's pgvector extension image is published for 18 but lags 19. Moving to a new major version is a deliberate change.
+**TD-2: The Postgres major version is chosen on its merits, then pinned.** pgmq no longer constrains it. pgvector 1.0.0 is available for PostgreSQL 18 and 19 on CloudNativePG. The spec statements were verified against the 18 documentation and are unverified for 19 ([operations §2.9](operations.md)). The platform spike (M0.5) picks the major version; moving to a new major version is a deliberate platform event for all agents at once.
 
-**TD-3: Database access uses `psycopg` 3 (async) with `psycopg_pool`, and no ORM.** Queries are typed functions returning Pydantic models. pgmq is used by calling its SQL functions directly (`pgmq.send`, `pgmq.read`, `pgmq.set_vt`, `pgmq.archive`), so `pgmq-py` is not a dependency.
+**TD-3: Database access uses `psycopg` 3 (async) with `psycopg_pool`, and no ORM.** Queries are typed functions returning Pydantic models. The service reaches Postgres through PgBouncer in transaction mode and obeys TD-24. The migration runner uses a direct connection.
 
-**TD-4: An in-house migration runner.** Plain SQL files (`NNNN_name.sql`) are applied forward-only, each in its own transaction. The runner takes a Postgres advisory lock so concurrent starters wait, and records a checksum per file so an edited migration is refused. It runs as `ao-data migrate`: a Kubernetes Job, or an init step in compose. The data service refuses to start against a schema newer or older than it expects. Application migrations live in `agent/migrations/`, apply to their own schema (`app_<name>`), and run after the engine's. The pgmq SQL install is vendored as an engine migration at a pinned version, with its licence (PostgreSQL licence) in `THIRD_PARTY_NOTICES.md`. Alembic was rejected because it brings SQLAlchemy for a forward-only workflow.
+**TD-4: An in-house migration runner.** Plain SQL files (`NNNN_name.sql`), forward-only, each in its own transaction unless the header says otherwise. Each file declares a phase (`expand`, `online`, `contract`) and the service-version range it needs or breaks; the runner records both with a checksum, refuses an edited file, and refuses a `contract` step whose gates do not hold. The service starts when every migration it requires is applied and no applied migration breaks it, and tolerates unknown `expand` and `online` migrations, so the supported combinations are data service {N, N-1} with Harness {N, N-1} ([operations §2.3, §2.4](operations.md)). The runner is `ao-data migrate`, run by `ao deploy` per database as `agent_<id>_owner` over a direct connection, holding a transaction-level or session lock on that connection. There are no Application migrations: server-side plugins were dropped, and applications use the per-agent document store ([data-platform §7](data-platform.md)). Alembic was rejected because it brings SQLAlchemy for a forward-only workflow.
 
 ## Data service API
 
-**TD-5: Domain operations, not generic CRUD or remote transactions.** Every atomicity requirement in the data store requirements becomes one server-side operation that commits in a single transaction. Examples:
+**TD-5: Domain operations, not generic CRUD or remote transactions.** Every atomicity requirement in the [data store requirements](../research/data-store-requirements.md) becomes one server-side operation that commits in one transaction, for example Trigger intake with dedup, work claim under an epoch, appending Session entries with spend rows and journal completions, terminal completion (Result, outbox rows and the Work item state), journal start (which creates Permits), answering a Human request (consume once, audit, resume), broker authorise and complete, and document-store writes. The set grows with the specs ([orchestration §12](orchestration-and-operators.md) lists the orchestrator and operator surface). The Harness never holds a database transaction open across the network.
 
-- `POST /v1/triggers` (dedup check plus enqueue)
-- `POST /v1/work/claim`
-- `POST /v1/runs/{id}/entries` (append Session entries, plus spend rows, journal completions and blob references)
-- `POST /v1/runs/{id}/complete` (Outcome plus outbox delivery records plus archiving the Work item message)
-- `POST /v1/journal/{key}/start`
-- `POST /v1/human-requests/{id}/answer` (consume exactly once, audit, enqueue the resuming Work item)
-- `POST /v1/memory/facts`
-- `POST /v1/deletions`
+**TD-6: HTTP/JSON under `/v1`, FastAPI, three listeners.** OpenAPI schema; contracts are the shared Pydantic models (TD-1). The agent, operator and internal listeners each have their own network and token audience ([data-platform §3.1](data-platform.md)).
 
-The Harness never holds a database transaction open across the network.
-
-**TD-6: HTTP/JSON under `/v1`, built with FastAPI.** It has an OpenAPI schema, and the contracts are the shared Pydantic models from TD-1.
-
-- Writes carry an `Idempotency-Key`; the service stores the result for 24 h and replays it for a retried request.
-- Mutable objects (Objectives, Observations) use `ETag`/`If-Match` for versioned updates.
+- Writes carry an `Idempotency-Key`; the service stores the result for 24 h and replays it.
+- Mutable objects use `ETag`/`If-Match`; conflicts are `412`.
 - Session appends are batched.
-- `GET /v1/work/stream` long-polls the queue (default 20 s), using `LISTEN/NOTIFY` on the server.
-- Large blobs are streamed: uploaded with `PUT /v1/blobs/{sha256}` (the service verifies the hash), downloaded by range.
-- Errors use RFC 9457 problem details.
+- `GET /v1/work/stream` wakes a waiting claim in process and polls the database (every 1 s, jittered, backing off to 5 s when idle). There is no `LISTEN` or `NOTIFY`: transaction pooling breaks `LISTEN`, and one notification queue would couple 20 databases ([data-platform §1.5, T2](data-platform.md)).
+- Large blobs are streamed: `PUT /v1/blobs/{sha256}` (the service verifies the hash), range reads.
+- Errors use RFC 9457 problem details; `503` with `Retry-After` for `db_busy` and `checkpoint_pause`.
+- `GET /v1/meta` returns the service version and API level; the API is additive within a major version.
 
-**TD-7: The client retries.** `ao_harness.storage` retries idempotent requests with jittered backoff and the same idempotency key. A Run whose data-service calls keep failing stops with the stop reason `error` and is resumed under ADR-0007. A Run never continues while its writes are unconfirmed.
+**TD-7: The client retries.** `ao_harness.storage` retries idempotent requests with jittered backoff and the same idempotency key. A `checkpoint_pause` or planned-outage `503` is an outage pause, never a crash. A Run whose data-service calls keep failing stops with the stop reason `error` and is resumed under ADR-0007. A Run never continues while its writes are unconfirmed.
 
 ## Identity and grants
 
-**TD-8: Runtime identity by token exchange.** Each runtime environment presents a bootstrap credential to `POST /v1/auth/token` and receives a short-lived access token (a JWT, 15 minutes, signed by the data service with a rotating key, audience `ao-data`). It refreshes before expiry. Bootstrap credentials are pluggable identity providers:
+**TD-8: Runtime identity by token exchange.** The Harness presents its credential to `POST /v1/auth/token` on the agent listener and receives a 15-minute JWT carrying `sub` (agent), `cid` (credential), `gen` (generation), `inc` (Incarnation, minted by the service), `jti` and an audience per listener. The service looks up `cid` on every request, so revocation takes effect on the next request and is written to the ledger first. Credential kinds: `agent` (a per-agent secret mounted as a Docker secret, stored as a SHA-256 of 256 random bits), `service` (orchestrator, CI: scoped roles that can never approve), `relay`, and `principal` (an individual operator, never shared). Static secrets are described by the support policy in [operations §3.9](operations.md). The Kubernetes provider (a projected ServiceAccount token checked with TokenReview) comes with the Kubernetes milestone. Rotation overlaps the old and new secret.
 
-- `static`: a per-agent secret mounted as a Docker secret, stored hashed by the data service. This is the default in compose.
-- `kubernetes`: a projected ServiceAccount token checked with TokenReview.
-- SPIFFE/mTLS later, as another provider.
+**TD-9: Grants are deny-by-default, operator-owned, and enforced by the service.** A grant names an agent and what it may do: Memory scopes with read, write and promote rights, document-store collections, blob areas and shared scopes. Grants live in `grants.yaml`, never in `agent.yaml` ([M-1](#decisions-confirmed-by-the-maintainer)); `ao deploy` loads them into `agent_grants`, versioned. Agents are separated by database, not by row-level security (TD-11); the routing layers are in [data-platform §4.5](data-platform.md). Scope and confidentiality enforcement inside an agent stays in the query ([memory MEM-7](memory.md)).
 
-Rotating a static secret means adding the new one, letting it overlap with the old, then removing the old.
-
-**TD-9: Grants are deny-by-default, operator-owned, and enforced twice.** A grant names an agent identity and lists what it may do: its own Sessions and Work items; Memory scopes with read, write and promote rights; blob areas; queues and topics; and shared scopes. The data service enforces grants on every operation. As a second layer, every table carries `agent_id`, and Postgres row-level security filters on a per-transaction setting (`SET LOCAL ao.agent_id`) applied by the service. A service bug therefore cannot leak another agent's rows. Where grants are configured is a visible choice; see [M-1](#decisions-needing-the-maintainer).
-
-**TD-10: Postgres roles.** `ao_owner` owns the schema and is used only by migrations. `ao_service` has data-level rights with row-level security enforced; it is not the owner and does not bypass it. `ao_readonly` is for operator tooling. Connections require TLS (`sslmode=verify-full` in Kubernetes). In compose, Postgres is reachable only on the `data` network.
+**TD-10: Postgres roles.** `ao_admin` exists only for provisioning, held by the `ao-provision` job. Per agent: `agent_<id>_owner` (DDL, migrations only), `agent_<id>` (runtime role: data rights, no DDL, no `CREATE`) and optionally `agent_<id>_ro`. The control database has its own roles. The data service never holds `CREATEDB`, `CREATEROLE` or superuser rights. Connections use TLS (`verify-full`); Postgres and PgBouncer are reachable only on the `ao-data` network.
 
 ## Schema and storage
 
-**TD-11: Multi-agent tenancy uses an `agent_id` column on every table, not a schema per agent.** One schema scales to a fleet without per-agent migrations. Row-level security (TD-9) gives the isolation.
+**TD-11: Replaced. One database per agent, no `agent_id` column.** One Postgres server holds `ao_control` and a database per agent, behind PgBouncer with an allocation, a byte quota and monitoring per agent ([data-platform §1, §2](data-platform.md), [ADR-0018](../adr/0018-one-data-platform-per-factory.md)). Row-level security between agents is dropped.
 
-**TD-12: Session entries are range-partitioned by month.** Each entry has a typed envelope (type, version, timestamp) and a `jsonb` body; unknown types are preserved (R3). Large values use `lz4` TOAST compression. Old partitions can later be detached and archived to object storage (R21) without rewriting live tables. Entries are never updated (the service role has no `UPDATE` on the table); a whole Session is removed only by a deletion operation, which writes an audit record.
+**TD-12: Session entries are range-partitioned by month.** Each entry has a typed envelope (type, version, timestamp, provenance, trust) and a `jsonb` body; unknown types are preserved (R3). Large values use `lz4` TOAST compression. Partitions older than six months are archived to object storage and become searchable after a thaw; digests stay available ([memory MEM-2.7](memory.md)). Entries are never updated; a whole Session is removed only by a deletion operation that writes an audit record. Erasure rewrites archived objects without the matched rows within `erasure_archive_sla` ([data-platform §6.1](data-platform.md)).
 
-**TD-13: Queues are a fixed set of pgmq queues:** `triggers`, `work_high`, `work_normal`, `work_low`, `deliveries`, `maintenance`, plus an `events` topic for later messages between agents.
+**TD-13: Replaced. There are no queues.** Work items, outbox rows, schedule fires and maintenance jobs are rows in the agent's own tables, claimed with `SKIP LOCKED` under claim epochs and fencing. Ownership belongs to an Incarnation, not a wall-clock lease. One Run per Session is a lock row taken in the claim transaction. Admission is by Session heads, earliest deadline and fair sharing across sources. Advisory locks, if any, are transaction-level ([execution §3, §4](execution.md), [ADR-0007](../adr/0007-at-least-once-runs-with-side-effect-journal.md)).
 
-- **Priority:** strict, with aging. A low-priority message older than a configurable age (default 10 minutes) is claimed as if it were one level higher, so it cannot starve.
-- **Leases:** the lease is pgmq's visibility timeout (default 5 minutes). A running Run heartbeats with `set_vt` every minute, and a lost heartbeat means another worker can take the Work item over (ADR-0015 (replacing ADR-0009)).
-- **One Run per Session:** enforced by a `session_locks` row taken in the claim transaction. pgmq FIFO groups are not used for this, because they apply within one queue and our Work items span three priority queues.
-- **Dedup keys:** in `trigger_keys`, with an expiry. A periodic job archives processed messages.
+**TD-14: Blobs are content-addressed (SHA-256) and immutable.** On disk under `blobs/<agent>/ab/cd/<hash>`, with reference rows in the agent database and garbage collection by a maintenance job once nothing refers to them and their expiry has passed. Blobs are written before their references commit. A fleet **Checkpoint** reads each agent's blob manifest inside the bounded pause and suspends GC until the blob copy completes ([data-platform §5.2](data-platform.md)), which replaces "back up the database first, then the blobs".
 
-**TD-14: Blobs are content-addressed (SHA-256) and immutable.** On disk they sit under `blobs/ab/cd/<hash>`, with reference rows in Postgres and garbage collection by a maintenance job once nothing refers to them and their expiry has passed. Because blobs are immutable and always written before their references commit, a backup that copies the database first and the blobs second is always consistent (R20).
+**TD-15: Replaced. Memory schema.** See [memory MEM-3 to MEM-6](memory.md): scope as a column, confidentiality labels, `tsvector` with BM25 statistics maintained by the service, embeddings registered per model with a partial HNSW index per model, entity tables from Stage A, a derived-table registry for the deletion cascade, an active-Fact cap with archival. Reciprocal rank fusion with k = 60 stays.
 
-**TD-15: Memory schema.**
-
-- **Facts and Observations:** tables with generated `tsvector` columns (text-search configuration `simple` by default, configurable per agent) plus `pg_trgm` indexes for fuzzy names.
-- **Embeddings:** one table with an untyped `vector` column and an `embedding_models` registry. For each registered model, a partial HNSW expression index (`(embedding::vector(N)) WHERE model_id = …`). Changing the embedding model triggers re-embedding by maintenance jobs; both models' vectors are kept until the switch completes.
-- **Graph:** `entities`, `entity_aliases` and `fact_entities` link tables, traversed with recursive queries limited to depth 2.
-- **Time:** `valid_from` and `valid_to` (when true) and `learned_at` (when learned), indexed for range queries.
-- **Ranking:** results are fused with reciprocal rank fusion (k = 60) in SQL, then packed to the token budget in the service.
-- **Index partitioning:** every index is partitioned by `agent_id` and filtered by scope before ranking, so one large agent cannot slow another. This is the lesson from Hindsight's measured single-bank limits.
-
-**TD-16: Time.** All timestamps are `timestamptz` in UTC. The database's `now()` is the authority for leases, expiries and dedup windows, so clock skew between runtimes does not matter.
+**TD-16: Time.** All timestamps are `timestamptz` in UTC. The database's `now()` is the authority for expiries and dedup windows. Each schedule carries its own time zone for evaluating cron and daylight-saving changes; the budget day follows the agent's `timezone`.
 
 ## Model calls and memory processing
 
-**TD-17: The data service never calls a model.** All model and embedding calls happen in the Harness, which holds the provider credentials. The data layer holds no LLM keys.
+**TD-17: The platform never calls a model.** All model and embedding calls happen in the Harness, which holds the provider credentials; the data service holds no LLM keys and has no route to the internet. Recall embeds the query in the Harness. Memory maintenance (extraction, consolidation, re-embedding) runs as leased jobs in the agent's own tables, executed by a low-priority worker in the agent's Harness, using its provider key and the protected maintenance floor of its Budget.
 
-- Recall: the Harness embeds the query and sends the vector with the query text.
-- Memory maintenance (extraction, Observation consolidation, re-embedding) runs as jobs on the `maintenance` queue, claimed by Harness processes that have a grant for the scope. By default each agent maintains its own Memory, using its own provider keys and Budget, in a low-priority worker inside the agent process.
+**TD-18: Replaced.** Extraction selection is in [memory MEM-10](memory.md): one job per Run with a non-empty Run note or any `remember` call; a Run skips extraction only if it is quiet in every observed respect. This is user-visible behaviour.
 
-**TD-18: Extraction selection.** Each Run's Run note and `remember` calls produce one extraction job. A Run whose Outcome is `nothing_to_report` and that made no `remember` calls produces no job. The full Session is read again only for Runs marked significant: a failed Outcome, a Human request, Objective progress, or a flag set by the agent. Extraction uses the configured `memory.model`, falling back to the main model.
-
-**TD-19: `reflect` is a bounded internal loop until Sub-runs exist.** In M5 it is a capped loop (at most 6 model calls) inside the calling Run, counted against that Run's Budget, and its trace nests under the calling tool span. When Sub-runs land in M7, it becomes a Sub-run with the same interface.
+**TD-19: `reflect` is a bounded internal loop until Sub-runs exist.** At most 6 model calls inside the calling Run, counted against its Budget, nested under the calling tool span. It becomes a Sub-run with the same interface when Sub-runs land (later milestone).
 
 ## Observability and testing
 
-**TD-20: OpenTelemetry GenAI semantic conventions.** These conventions are still marked as in development, so the attribute names are isolated in one module (`ao_harness.observability.genai`), pinned to a semantic-conventions version, and opted in via `OTEL_SEMCONV_STABILITY_OPT_IN`. Message content is emitted as the conventions' content events when `telemetry.capture_content` is on. The data service is instrumented too, with trace context propagated over HTTP (W3C `traceparent`), so one trace spans the runtime and the data layer.
+**TD-20: OpenTelemetry GenAI semantic conventions, three profiles.** The conventions are still in development, so attribute names are isolated in one module (`ao_harness.observability.genai`), pinned to a version (resource attribute `ao.semconv.version`) and opted in via `OTEL_SEMCONV_STABILITY_OPT_IN`. Profiles: `metadata` (default; an attribute allowlist), `reference` (adds entry references; content is fetched through the viewer or `ao inspect`), `content` (opt-in; needs a `grants.yaml` entry; outside the deletion boundary). The Harness builds its exporters itself, ignores `OTEL_EXPORTER_OTLP_*` variables, and applies the allowlist at the export boundary. Trace context propagates over HTTP (W3C `traceparent`) so one trace spans the Harness and the platform ([operations §6](operations.md)).
 
-**TD-21: Tests.** Harness unit tests use the faux provider and an in-memory fake of the storage client, which must pass the same client-contract tests as the real client. Integration tests run the real data service against a throwaway Postgres (testcontainers). The adapter conformance suite (R24) runs against every adapter. `make check` stays static (lint and type checks); `make test` runs the suites and needs Docker.
+**TD-21: Tests.** Harness unit tests use the faux provider and an in-memory fake of the storage client, which must pass the same client-contract tests as the real client. Integration tests run the real data service against a throwaway Postgres with a real PgBouncer in transaction mode (testcontainers). The tool-runner conformance suite runs on Linux and Docker Desktop; the adapter and storage conformance suites run against every adapter. `make check` stays static; `make test` runs the suites and needs Docker.
+
+## Decisions added in the integration pass
+
+**TD-22: The `CONNECT` request line is cleartext on the isolated broker network.** "TLS on every connection" has one accepted exception: a client that cannot speak TLS to an HTTPS proxy sends `CONNECT host:443` in cleartext to the broker on its isolated internal network. The payload inside the tunnel is TLS to the origin, end to end. Reverse endpoints on the broker use TLS ([trust §5.2, §13 item 2](trust-and-egress.md)).
+
+**TD-23: The default Harness provider route is `broker_tunnel`.** The Harness reaches model providers, the embedding endpoint and the collector through the broker's tunnel listener, restricted to the agent's provider hosts. The profile `direct` is an explicit, logged deployment choice with a startup warning ([trust §5.11](trust-and-egress.md)).
+
+**TD-24: Pooled-connection rules.** The data service uses only transaction-scoped constructs through PgBouncer: no `SET`, `LISTEN`, SQL `PREPARE`, `WITH HOLD` or session advisory locks; protocol-level prepared statements with `max_prepared_statements`; `SET LOCAL` only inside a transaction. A lint and test P4 enforce it ([data-platform §1.5](data-platform.md)).
+
+**TD-25: BM25 keyword search is computed in SQL.** No extension: none fits CloudNativePG's supported set with an acceptable licence. The service maintains corpus statistics, global across partitions ([memory MEM-2](memory.md), [ADR-0012](../adr/0012-data-engine-postgres-pgvector.md)).
 
 ## Decisions confirmed by the maintainer
 
 These affect what a user, developer or operator sees. Each was proposed and then confirmed.
 
-- **M-1: Grants live in an operator-owned `grants.yaml`** mounted into the data service, never in `agent.yaml`, so an agent cannot grant itself access. With no entry, an agent can reach only its own Sessions, its own Memory scopes and its own queues.
-- **M-2: Humans can edit Memory** through the data service API and the `ao memory` CLI (`list`, `show`, `edit`, `promote`, `forget`). A human edit has operator trust and overrides what the agent learned; the agent's version is kept as superseded, so the change stays visible.
-- **M-3: The agent may propose skills but not install them.** A skill proposed from experience, or a change to an existing skill, is held until an operator approves it through a Human request.
-- **M-4: Memory writes are their own Effect class, `memory`**, never asked about by default. An operator can turn approval on for it; ADR-0010's quarantine already covers external input.
-- **M-5: Deleted data stays in backups until they expire**, 30 days by default, and the docs say so. Deletion takes effect immediately in the live system; backups are not rewritten.
-- **M-6: Backups and restores of the workspace and the Data layer are ordered, not simultaneous.** Back up the Data layer first, then the workspace. On restore the agent reconciles using the tool-call journal: anything it cannot confirm is marked unknown and checked before it is retried. This replaces the earlier "snapshot at the same moment" requirement, which separate containers cannot meet.
+- **M-1: Operator-owned files the agent cannot write.** Grants live in `grants.yaml`, egress allowlists and credential records in `egress.yaml`, tool declarations in `tool-declarations.yaml`, provider limits in `providers.yaml`, prices in `prices.yaml`; all are mounted into the platform, never `agent.yaml`. With no grant entry, an agent can reach only its own Sessions, its own Memory scopes and its own database.
+- **M-2: Humans can edit Memory** through the operator API and the `ao memory` CLI (`list`, `show`, `edit`, `promote`, `forget`). A human edit has operator trust and overrides what the agent learned; the agent's version is kept as superseded.
+- **M-3: The agent may propose skills but not install them.** A proposed skill, or a change to one, is held until an operator approves it through a Human request.
+- **M-4: Memory writes are their own Effect class, `memory`,** never asked about by default. External-derived Memory is labelled and quoted as data, and reading it marks the Run's Exposure ([ADR-0016](../adr/0016-trust-gates-sinks-provenance-on-every-entry.md)).
+- **M-5: Deleted data stays in backups until they expire,** 30 days by default, and the docs say so. Deletion takes effect at once in the live system; the ledger replays erasures after any restore or import.
+- **M-6: Backups are consistent through Checkpoints.** The unit of backup is the whole cluster; a Checkpoint aligns the WAL restore point, workspace snapshots and blob manifests inside a bounded pause. Restores go to a Checkpoint or a point in time, and every Work item unfinished at the restore point is blocked for operator review. This replaces "back up the Data layer first, then the workspace".
 - **M-7: Visible deployment changes are accepted:**
-  - `docker compose up` starts three services (`agent`, `data-service`, `postgres`), and an agent cannot run without the Data layer.
-  - Postgres stays on 18 until CloudNativePG publishes pgvector for 19.
+  - A platform (`data-service`, `ingress-gateway`, `delivery-worker`, broker, PgBouncer, Postgres) runs once per factory; an agent's compose file holds its Harness and tool-runner slots and attaches to the platform's networks. An agent cannot run without the platform.
+  - Tools run in slot containers on every host; there is no local mode.
   - GenAI telemetry attribute names may change when the semantic conventions are upgraded.
-  - `reflect` arrives in M5 as a capped loop, becoming a Sub-run in M7 with the same interface.
+  - `reflect` arrives with Memory Stage D as a capped loop, becoming a Sub-run later with the same interface.
   - A Run whose data-service writes keep failing stops and resumes later, instead of continuing with unconfirmed writes.
+  - There is no daily Budget unless `agent.yaml` sets one.
+  - A credentialed effect asks for approval unless the operator's destination entry lists it in `auto_effects`; approving offers "allow once" or "always allow".

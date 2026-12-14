@@ -299,7 +299,7 @@ Hindsight's own swarm post states the shape of this risk: a worker that reads a 
 - Every memory unit carries `trust` (min of its sources) and `origin`; consolidation output never has higher trust than its lowest-trust contributing fact, and the evidence count is per origin class.
 - Retain eligibility by trust: by default `external` Runs retain nothing, or retain only into a quarantined scope with its own observations.
 - Recall is scope-checked in the store query, with strict matching (Hindsight's default tag match includes untagged items, which would leak across scopes).
-- Anything below operator trust is rendered inside delimited data blocks ([ADR-0006](../adr/0006-trust-level-gates-tool-policy.md)), whatever the Run's own trust.
+- Anything below operator trust is rendered inside delimited data blocks (ADR-0006 (since replaced by [ADR-0016](../adr/0016-trust-gates-sinks-provenance-on-every-entry.md))), whatever the Run's own trust.
 - No memory may satisfy an **Objective**'s `done_when` check or become standing guidance without a **Human request** when any contributing source is not operator-trusted.
 - Provenance-keyed quarantine: invalidate everything derived from a **Work item** in one operation, reversibly, with an audit record.
 
@@ -311,7 +311,7 @@ An **Objective**'s review schedule is the natural trigger for a Hindsight-style 
 
 #### No-internet core
 
-[ADR-0008](../adr/0008-no-internet-until-web-capability.md): The Harness itself may call LLM providers, so extraction and consolidation through our provider interface are allowed. Hindsight's default embedder and reranker download from Hugging Face on first start; we would have to bake weights into the image or embed through a provider. Tool subprocesses stay offline, so the memory tools must run in the Harness process, not in a tool sandbox.
+ADR-0008 (since replaced by [ADR-0017](../adr/0017-brokered-egress-credential-broker-no-general-internet.md)): The Harness itself may call LLM providers, so extraction and consolidation through our provider interface are allowed. Hindsight's default embedder and reranker download from Hugging Face on first start; we would have to bake weights into the image or embed through a provider. Tool subprocesses stay offline, so the memory tools must run in the Harness process, not in a tool sandbox.
 
 #### Baselines to beat
 

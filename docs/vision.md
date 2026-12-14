@@ -1,6 +1,6 @@
 # Always-On Agent — Foundational Runtime Template
 
-> Original design brief, kept verbatim. Later decisions supersede parts of it; see [ADR-0003](adr/0003-own-python-harness-pi-as-reference.md). This project builds its own Python harness with Pi as the reference architecture, not on the Pi SDK. That replaces "Pi native first", the success criterion about adopting upstream Pi improvements, and the three-layer split (now two layers: Application and Harness). The current design is in [architecture.md](architecture.md).
+> Original design brief, kept verbatim. Later decisions supersede parts of it; the current design is in [architecture.md](architecture.md). Superseded: building on the Pi SDK and "Pi native first" ([ADR-0003](adr/0003-own-python-harness-pi-as-reference.md)); the success criterion about adopting upstream Pi improvements; the three-layer split, which is now Application and Harness on a shared data platform; "standalone operation" and "minimal dependencies", since an agent needs the data platform ([ADR-0018](adr/0018-one-data-platform-per-factory.md)); and the single-agent scope, since agents are sized for a Software Factory coordinated by an external orchestrator ([ADR-0015](adr/0015-load-target-team-tier-external-orchestration.md)). The criterion that simple agents are built "primarily through YAML configuration" still holds, with `ao deploy`.
 
 ## Vision
 

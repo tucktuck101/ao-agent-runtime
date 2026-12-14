@@ -2,7 +2,7 @@
 
 What an always-on agent must store, and the properties each piece of state needs. This document deliberately names no technology. Terms are defined in [GLOSSARY.md](../../GLOSSARY.md); prior art is in [data-store-prior-art.md](data-store-prior-art.md).
 
-Status: in progress. Each item below was agreed one at a time.
+Status: requirements agreed, one item at a time. Next step: score storage options against them.
 
 ## State inventory
 
@@ -32,7 +32,7 @@ The append-only history of every message, model response, tool call, tool result
 | Atomicity | Each entry is appended atomically. Appending a tool result and completing its journal record happen as one step. |
 | Access | Append; read a whole Session in order; read the latest N entries; look up a Session by its thread key. |
 | Volume | The largest item, dominated by tool results. Illustrative: 50–500 KB per Run, roughly 10–100 GB a year at 500 Runs a day. Large tool results go to separate blob storage and are referenced from the log. |
-| Retention | Configurable, 90 days by default; Sessions of active keyed threads are kept while in use. Whole Sessions are pruned, never entries from the middle. |
+| Retention | Session text is kept indefinitely as evidence for **Memory** ([ADR-0011](../adr/0011-memory-architecture.md)). Whole Sessions are removed only by a deliberate deletion, never entries from the middle. |
 | Concurrency | One writer process; later, parallel **Sub-runs** write their own Sessions. |
 | Latency | Appends under 10 ms (every turn); rebuilding a Context happens once per Run. |
 | Query | Inspect and replay a Run; usage and cost totals; full-text search (**should**). |
@@ -64,7 +64,7 @@ A "started" record and a "completed" record for every tool call with side effect
 | Atomicity | **Must** consume each request exactly once: one step checks it is still open, records the answer, writes the audit entry and queues the resuming Work item. |
 | Access | List open requests; look up by ID; scan by expiry time. |
 | Volume | Tiny: a handful to hundreds per day. |
-| Retention | The audit log is append-only and kept 1 year by default, longer than Sessions; requests follow Work item retention. |
+| Retention | The audit log is append-only and kept 1 year by default; requests follow Work item retention. |
 | Concurrency | One writer, but answers from Channels race against expiry, so exactly-once consumption is essential. |
 | Latency | Not critical. |
 | Query | Who approved what and when; time to answer; requests that expired. |
@@ -120,15 +120,26 @@ The workspace is the confined directory where tools read and write the agent's w
 | Durability | The workspace survives restarts but is not transactional; the journal's "unknown" state covers half-finished writes. Blobs **must** be flushed to disk before the Session entry that refers to them is committed. |
 | Access | Workspace: a real directory that subprocesses use through the ordinary filesystem. Blobs: write once, read by hash. |
 | Volume | Workspace: as large as the Application makes it, with a size quota. Blobs: likely larger than the Session logs. |
-| Retention | Workspace: managed by the Application and the agent, never pruned by the Harness. Blobs: garbage-collected once no Session refers to them. |
+| Retention | Workspace: managed by the Application and the agent, never pruned by the Harness. Blobs: expire after 90 days unless cited by Memory; garbage-collected once nothing refers to them. |
 | Backup | **Must** snapshot workspace and structured state at the same moment, so a restore gives a consistent pair. |
 | Security | **Must** keep the state store, blobs and credentials outside the workspace, where tools cannot reach them. |
 
-### 9. Memory (short and long term): open
+### 9. Memory
 
-Deliberately left open for dedicated research and design. Memory is meant to be a defining strength of the Harness: the agent should remember like an elephant. The requirements are not settled until that research is done. Candidates on the table: files the agent reads and writes, full-text search over Sessions, structured remember/recall records, and semantic (vector) retrieval.
+**Facts**, **Observations** (with their superseded versions), **Entities**, embeddings, **Run notes**, the links from Memory to its source Session entries, quarantine state, and the maintenance job queue ([ADR-0011](../adr/0011-memory-architecture.md), [ADR-0010](../adr/0010-memory-inherits-trust-external-quarantined.md)).
 
-**Retention is provisional.** The 90-day retention for raw history (items 1, 2 and 8) conflicts with the memory goal. The memory research decides how to reconcile them, and there is no working assumption until then.
+| Property | Requirement |
+|---|---|
+| Durability | **Must** be durable, though it can be rebuilt from Sessions; losing it costs extraction money, not truth. |
+| Atomicity | **Must** write a Fact together with its source links, scope and Trust level. **Must** apply a deletion cascade (Facts, Observations and their old versions, embeddings, entity links, blobs, audit record) as one step. |
+| Access | Keyword search; vector similarity search (with the embedding model recorded per vector); graph traversal over Entities and Facts; time-range queries on both time axes; filters by scope, kind and Trust level; reciprocal rank fusion across channels; following links from Memory back to its sources. |
+| Volume | Facts grow with Runs (illustrative: 1–20 per Run); embeddings dominate size (about 6 KB per vector at 1,536 floats). |
+| Retention | Kept indefinitely; removed only by a deletion cascade. Superseded Observations are kept for audit unless purged by deletion. |
+| Concurrency | Maintenance jobs are leased and run alongside Runs, possibly on several agents (ADR-0009); Observation updates are versioned. |
+| Latency | Building the briefing must take under about 200 ms before a Run starts; recall within a Run is under 1 s. |
+| Security | Quarantined Memories **must** never be returned to a Run until promoted; scope filters **must** be enforced by the store query, not after it. |
+
+**Retention, settled.** Session text is kept indefinitely as evidence (item 2, changed from 90 days). Blobs expire after 90 days unless Memory cites them (item 8). Finished Work items still expire after 90 days (item 1).
 
 ## Cross-cutting requirements
 

@@ -79,3 +79,23 @@ _Avoid_: Result, status, response
 **Sub-run**:
 A child **Run** started by a parent **Run** to do part of its work, in its own **Session**. It never has more trust, tools or **Budget** than its parent, and returns only a summary.
 _Avoid_: Subagent, child agent, worker
+
+**Memory**:
+What the agent has learned across **Sessions**: curated, revisable knowledge, each piece traceable to the **Session** entries it came from. **Sessions** are the evidence; **Memory** can be rebuilt from them.
+_Avoid_: Knowledge base, context, history, recall
+
+**Run note**:
+A short structured account the agent writes at the end of a **Run**: what happened, what it learned and what is still open. It is the main source for new **Memory**.
+_Avoid_: Summary, recap, handoff (a handoff note is a **Context policy** artefact)
+
+**Fact**:
+A small, append-only piece of **Memory**: one statement with its source, **Trust level**, scope, when it was true and when it was learned.
+_Avoid_: Memory item, note, record
+
+**Observation**:
+A consolidated belief about one topic, built from **Facts** and citing them. When new **Facts** contradict it, it is superseded by a revised version rather than overwritten.
+_Avoid_: Summary, insight, belief, mental model
+
+**Entity**:
+A person, organisation, system or thing that **Facts** are about, recognised as the same one across different names. **Entities** link **Facts** together.
+_Avoid_: Node, subject (except as a **Memory** scope), object

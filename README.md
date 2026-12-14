@@ -17,7 +17,7 @@ Agent harnesses such as [Pi](https://github.com/earendil-works/pi) are built aro
 | Tool runner: one offline container per slot, no credentials; the only place tools run | This template | `src/ao_runner/` |
 | Platform, one per factory: data service, egress broker (with the delivery module), one Postgres with a database per agent | This template | `src/ao_data/`, `deploy/` |
 
-An orchestrator such as n8n or Kestra moves work between agents through the Trigger API and receives signed Results. Tools run in Docker on every host, and the only network route out is the credential broker. See [architecture](docs/architecture.md), [glossary](GLOSSARY.md) and [decisions](docs/adr/).
+An orchestrator such as n8n (the tested one in v1) moves work between agents through the Trigger API and receives signed Results. Tools run in Docker on every host, and the only network route out is the credential broker. See [architecture](docs/architecture.md), [glossary](GLOSSARY.md) and [decisions](docs/adr/).
 
 ## Repository layout
 

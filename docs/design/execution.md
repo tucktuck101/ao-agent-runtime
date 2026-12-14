@@ -28,7 +28,7 @@ The design applies these decisions ([§10.1](#101-decisions)): a workspace of pr
 
 **Out of scope (owned elsewhere):** trust computation, approval binding, and the credential broker with its allowlists and policy ([trust-and-egress.md](trust-and-egress.md)); the data platform, meaning one data service routing by agent credential to a database per agent ([data-platform.md](data-platform.md)); Budget accounting formulae; intake rules, schedules and delivery; backup and restore; erasure; telemetry. "The Data layer" in this document is that data service as one agent sees it. Where this document needs something from one of these, it names the interface it requires.
 
-**Build order.** From M1 the runner protocol, the journal and the write guard carry `incarnation_id` and `epoch` with trivial values (one incarnation, epoch 1); M1 ships one slot and one supervisor. Later milestones add the recovery, fencing and slot depth specified here, not new fields.
+**Build order.** From M1 the runner protocol and the write guard carry `incarnation_id` and `epoch` with trivial values (one incarnation, epoch 1); M1 ships one slot and one supervisor. In M1 a Harness restart ends every interrupted Run `failed(interrupted)` with a Result: there is no recovery claim, probation or repair. The journal, the effect gate and recovery ([§3.3](#33-incarnations-identifying-stale-ownership), [§5](#5-recovery)) arrive in M2, since M1 performs no credentialed effects. Later milestones add the recovery, journal, fencing and slot depth specified here, not new fields.
 
 New terms. The glossary carries **Incarnation**, **Epoch**, **Suspect**, **Tool runner**, **Slot**, **Workspace area**, **Scratch area** and **Broker**; this document uses "area" and "scratch" for the last two, and **Supervisor**, **Reaper** and **Workspace identity** only here:
 
@@ -137,7 +137,7 @@ Rootless Docker or `userns-remap` change nothing in this design (container root 
 
 **Process visibility.** Slot containers have a private PID namespace. A tool can read world-readable `/proc/<pid>/` files of the supervisor but not its `environ`, `fd`, `mem` or `maps` (different uid, not dumpable, no `CAP_SYS_PTRACE`). **[INFERENCE]**: acceptance test S1.
 
-**Operations.** Length-prefixed frames, one in-flight request id per call, streamed output, backpressure by window; the wire encoding is an implementation choice. Every operation except `hello`, `sweep` and `retained` is scoped to a bind and carries `(incarnation_id, run_id, epoch)`.
+**Operations.** Length-prefixed frames, one in-flight request id per call, streamed output, backpressure by window; the wire encoding is an implementation choice. Every operation except `hello`, `sweep`, `retained` and `area.reset` is scoped to a bind and carries `(incarnation_id, run_id, epoch)`; `area.reset` carries `incarnation_id` only.
 
 | Operation | Effect |
 |---|---|
@@ -149,6 +149,7 @@ Rootless Docker or `userns-remap` change nothing in this design (container root 
 | `unbind{mode}` | `wipe`: sweep, `syncfs` each area, delete the content of `/scratch/work` as `T`, slot becomes `idle`. `hold`: sweep, `syncfs`, keep scratch, slot stays `held`. `retain`: sweep, `syncfs`, move `/scratch/work` into `/scratch/retained/<run_id>` and create a new empty `/scratch/work`, slot becomes `idle` ([§2.5](#25-scratch-empty-at-start-deleted-after-kept-24-hours)). `export{exclude_ignored}`: sweep, `syncfs`, stream a tar of `/scratch/work` omitting git-ignored paths (created by a helper under `T`), then `wipe` on `ack`; the stream aborts if it exceeds `max_stash_bytes` and the slot then stays `held` ([§6.8](#68-the-workspace-of-a-parked-run)). Reports bytes used per area. |
 | `import{run_id, stream, sha256}` | Scratch only, into an `idle` slot, extracted by a helper under `T` with `--no-same-owner`; then `bind` as usual. |
 | `retained{list\|read\|remove, run_id, path?}` | Read-only listing and reading of a retained scratch directory, and removal of one (erasure, expiry). Executed by a helper under `T` with supplementary group `G_ctl`; paths resolve beneath `/scratch/retained/<run_id>` with `RESOLVE_BENEATH`. Not tied to a bind. |
+| `area.reset{incarnation_id, area_id}` | The slot must not be `Bound`. Sweeps, deletes the content of `/vol/<id>/data` as `T` and recreates it empty, increments the area's `incarnation` in `.ao/identity`, sets `gen = 0`, runs `syncfs` and returns the new identity, which the Data layer records in `slot_areas`. Restore, erasure, an operator reset (`ao area reset`) and `on_over_quota: reset` all use it. |
 | `sweep` | §1.6. |
 
 **Environment of a tool process.** Built from scratch: `PATH`, `HOME=/scratch/work`, `TMPDIR=/scratch/work/.tmp`, `LANG`, `TERM=dumb`, plus, when the Run's egress profile is `broker`, the proxy variables that [trust-and-egress.md §5.3](trust-and-egress.md#53-how-tools-reach-it-the-options) defines (addresses, not secrets), plus literal, non-secret values the Application declares under `runner.env`. The Harness's environment is never read or forwarded. No credential reaches a runner: git, registry and similar credentials are attached by the broker ([§1.8](#18-egress-route)).
@@ -180,7 +181,7 @@ stateDiagram-v2
 
 Rule: **no tool process outlives the control connection that started it.**
 
-Mechanism, "uid sweep": at slot start, before any tool runs, the supervisor forks the **reaper**. The reaper does `setresuid(T, T, T)` and then blocks reading a private pipe from the supervisor. To sweep, the supervisor writes to the pipe; the reaper calls `kill(-1, SIGKILL)` and repeats until `kill` reports no target (`ESRCH`) twice in a row, then answers on the pipe. With pid `-1` the signal goes to every process the caller may signal, except process 1 and the caller itself ([kill(2)](https://man7.org/linux/man-pages/man2/kill.2.html)); with real uid `T` that means exactly the tool processes of this container, including double-forked and `setsid` daemons that escaped their process group, and it needs no `CAP_KILL`. Every slot is its own container with a private PID namespace, so the uid shared across the agent's slots cannot reach another slot. Nothing else in the container runs as `T`, so nothing else is hit.
+Mechanism, "uid sweep": at slot start, before any tool runs, the supervisor forks the **reaper**. The reaper does `setresuid(T, T, T)` and then blocks reading a private pipe from the supervisor. To sweep, the supervisor writes to the pipe; the reaper calls `kill(-1, SIGKILL)`, then lists the processes of uid `T` by enumerating `/proc` (which needs no `fork`) and repeats both until none remain or `sweep_timeout` expires, and then answers on the pipe. With pid `-1` the signal goes to every process the caller may signal, except process 1 and the caller itself ([kill(2)](https://man7.org/linux/man-pages/man2/kill.2.html)); with real uid `T` that means exactly the tool processes of this container, including double-forked and `setsid` daemons that escaped their process group, and it needs no `CAP_KILL`. Every slot is its own container with a private PID namespace, so the uid shared across the agent's slots cannot reach another slot. Nothing else in the container runs as `T`, so nothing else is hit.
 
 Because the reaper exists before the tools do, a sweep needs no `fork`, and so still works when the PID cgroup is completely full of tool processes. The reaper runs under the tool uid, so a tool can signal it. The supervisor therefore watches it (`pidfd`): if the reaper has died, or does not answer within `sweep_timeout` (proposal 5 s), the supervisor forks a replacement; if that fork fails or the sweep still does not complete, the supervisor exits. PID 1 then ends and with it every process in the PID namespace; the container restart policy starts a fresh container, which passes the self-check and `hello` again. This fallback needs no Docker socket.
 
@@ -247,7 +248,7 @@ The only network route of a slot is a link to the **credential broker**, a proxy
 
 ### 1.10 Test-only runner fake
 
-* The Harness depends on a `RunnerClient` interface (`hello`, `bind`, `exec`, `fs.*`, `signal`, `unbind`, `import`, `retained`, `sweep`). The production implementation is selected from the **deploy descriptor** written by `ao deploy` (slot endpoints and transport), never from `agent.yaml`; the config schema forbids unknown keys and has no `runner` key. There is no entry-point or plugin lookup for runner backends.
+* The Harness depends on a `RunnerClient` interface (`hello`, `bind`, `exec`, `fs.*`, `signal`, `unbind`, `import`, `retained`, `area.reset`, `sweep`). The production implementation is selected from the **deploy descriptor** written by `ao deploy` (slot endpoints and transport), never from `agent.yaml`; the config schema forbids unknown keys and has no `runner` key. There is no entry-point or plugin lookup for runner backends.
 * The fake lives in `tests/support/fake_runner/`, outside both import packages. It is in neither the wheel, the sdist nor the `agent` and `tool-runner` images; a `make test` test builds the wheel and asserts that.
 * The fake reports `hello().kind = "fake"`. The data service refuses `bind` registration from a runner of kind `fake` unless the agent's database carries the `test_database` flag, which is set only by the testcontainers fixtures. Even a Harness constructed in code with the fake cannot operate against a real agent database.
 * The fake runs commands in a temporary directory with a scripted or real subprocess, and offers fault injection: `drop_connection()` (the kill-on-EOF path), `lose_workspace()`, `restore_old_workspace()` and `swap_area_volume()` (identity mismatch for scratch and areas), `unready(reason)`, `slow_call()`, `crash_harness_at(step)` (for recovery tests), `broker_deny()` and `effect_trail(rows)` (the broker evidence of [§1.8](#18-egress-route) E3, for the recovery table of §5.3). It models areas as per-slot directories, but not the kernel permissions or the reaper, which only the real runner can prove.
@@ -268,7 +269,7 @@ workspace:
   areas:                         # one private copy per slot, persistent across that slot's Runs
     repos/main:                  # a long-lived clone
       max_bytes: 10GiB           # per copy
-      label: external            # trust label until a writer lowers it (default external)
+      on_over_quota: reset       # reset | block (default reset): what happens to a copy over max_bytes (§2.6)
     cache/pip:
       max_bytes: 2GiB
   scratch: { max_bytes: 5GiB, retention: 24h, retention_max_bytes: 5GiB }   # retention cap is per slot
@@ -283,21 +284,21 @@ Field names are finalised in code. Rules:
 * **Names** are `[a-z0-9._-]+` with at most one `/` namespace; each copy has a stable `area_id`.
 * **Continuity.** A later Run of the same Session does not see earlier scratch.
 
-### 2.2 Provenance and trust labels
+### 2.2 Area state and write records
 
 Data-layer tables (indicative):
 
 ```text
-slot_areas(slot_id, name)   area_id, state ('ok'|'over_quota'|'quarantined'), incarnation int, gen bigint,
-                            label_trust, bytes_used, max_bytes, updated_at
+slot_areas(slot_id, name)   area_id, state ('ok'|'over_quota'|'mismatch'), incarnation int, gen bigint,
+                            bytes_used, max_bytes, updated_at
 area_writes(id PK)          slot_id, run_id, work_item_id, source_id, bound_at, unbound_at,
-                            wrote bool, writer_trust, end ('clean'|'swept'|'crashed'|'unknown')
+                            wrote bool, end ('clean'|'swept'|'crashed'|'unknown')
 ```
 
+* **Areas are always `external`.** An area carries no trust state: everything a tool reads from an area is `external` content, like any other tool output, whoever wrote it, and nothing about an area is folded into a Run's exposure at `bind`.
 * **`wrote`** is true if any journalled call (workspace, external or destructive Effect class, which includes every `bash` call) or any `fs.write` started while the Run was bound, and always true when the binding ended `crashed` or `unknown`. A Run can reach every area of its slot, so the row is per Run and slot and applies to every area copy in it. It is deliberately conservative: it is derived from the Harness's own journal, not from a filesystem scan.
-* **`writer_trust`** is the lowest **exposure** level the Run had while bound (non-increasing within a Run), as defined in [trust-and-egress.md §1.4](trust-and-egress.md#14-exposure).
-* **`label_trust`** of an area copy is the minimum of its configured `label` and the `writer_trust` of every `wrote` row of its slot since the last operator relabel (`ao area relabel`) or reset. It only decreases except by those audited operator actions. At `bind` the data service folds the labels of the slot's areas into the Run's exposure (trust-and-egress.md §1.4, item 5), where it affects Memory labelling and the trust of the Result but not whether a credentialed action asks.
-* `ao area show <name>` lists, per slot, writers, trust, times, `gen` and bytes.
+* `state` is `over_quota` only for an area with `on_over_quota: block` ([§2.6](#26-size-limits)) and `mismatch` after a failed identity check ([§5.5](#55-workspace-identity-and-incarnation-check)); either excludes the slot from new claims until the copy is reset.
+* `ao area show <name>` lists, per slot, writers, state, times, `gen` and bytes.
 
 ### 2.3 Mounting areas
 
@@ -322,7 +323,7 @@ What a slot container looks like (Docker; the Kubernetes analogue is in §1.7):
 ### 2.4 Areas across the Run lifecycle
 
 * **Bind.** A bind verifies the identity of the slot's scratch (resume only) and of every area copy ([§5.5](#55-workspace-identity-and-incarnation-check)). A mismatch blocks the item.
-* **Provenance.** One Data-layer transaction at each `unbind` (terminal, park, block) and at crash registration writes the `area_writes` row (`wrote`, `writer_trust`, `end`), recomputes `label_trust` and records the reported `bytes_used`.
+* **Provenance.** One Data-layer transaction at each `unbind` (terminal, park, block) and at crash registration writes the `area_writes` row (`wrote`, `end`) and records the reported `bytes_used`.
 * **Park and resume.** A parked Run holds no area. Its resume lands in any free slot and sees that slot's copies, which may differ from those it used before the park; the recovery marker says so, so the model does not rely on stale file knowledge ([§5.4](#54-rebuilding-the-run)).
 
 ### 2.5 Scratch: empty at start, deleted after, kept 24 hours
@@ -332,14 +333,14 @@ What a slot container looks like (Docker; the Kubernetes analogue is in §1.7):
 * **Expiry.** The supervisor deletes a retained directory 24 hours after retention (`scratch.retention`) and, when a slot's retained scratch exceeds `scratch.retention_max_bytes`, the oldest first. The Data layer's record is updated from the supervisor's report at each `hello` and `unbind`.
 * **Reading** during the window: `ao scratch <run_id>` (operator, read-only) lists and reads files through the runner's `retained` operation. After the window the directory is gone. Retained scratch is an item in the erasure inventory ([§10.3](#103-data-classes-for-the-erasure-inventory)).
 * **A parked Run's stash** (§6.8) is a different thing: a blob, used to resume. A Run that ends while parked or blocked with no slot has no retained scratch; its stash is unpinned and collected by blob GC.
-* **What is worth keeping:** (a) an **artefact blob**: the Harness-side `publish_artefact` tool ([orchestration-and-operators.md §5](orchestration-and-operators.md#5-artefact-export)) reads a path with `fs.read` and stores a blob recording the Run, the trust and the area labels it read from. (b) A **commit pushed through the broker**: `git push` from a slot, an external effect covered by the effect trail of §1.8 (E3).
+* **What is worth keeping:** (a) an **artefact blob**: the Harness-side `publish_artefact` tool ([orchestration-and-operators.md §5](orchestration-and-operators.md#5-artefact-export)) reads a path with `fs.read` and stores a blob recording the Run and its trust. (b) A **commit pushed through the broker**: `git push` from a slot, an external effect covered by the effect trail of §1.8 (E3).
 * **Trigger attachments** (blob parts of a Trigger) are written by the Harness into `/scratch/work/inputs/<name>` with `fs.write` before the first turn of the Run, and the Session records their digests. They are never written into an area.
 
 ### 2.6 Size limits
 
 * **Per area copy** `max_bytes`, **per scratch** `scratch.max_bytes`, **per agent** `workspace.max_bytes` (every slot's area copies at `bytes_used`, scratch in use, retained scratch and stashes). With `S = 4` and the example above: 4 × 12 GiB of areas, 4 × 5 GiB of scratch and 4 × 5 GiB of retention is 88 GiB, within 120 GiB.
 * **Hard where the storage can bound it:** a volume backed by a bounded filesystem (a `tmpfs`-type named volume with `size=`, which is memory-backed and so suits scratch only; an XFS project quota; a PVC capacity in Kubernetes).
-* **Soft on the default Docker `local` driver:** the supervisor samples usage of scratch and the area copies (every 30 s while a Run is bound, and at unbind) and stops the running call when usage exceeds 110% of the limit (the call fails with `workspace_quota`). After unbind an area copy over its limit becomes `over_quota`: its slot is not selected for new claims until an operator prunes or resets it (`ao area reset`); a metric and alert fire. A write burst between samples can overshoot; the bound on that overshoot is the disk reserve of the platform ([data-platform.md](data-platform.md)), not this design.
+* **Soft on the default Docker `local` driver:** the supervisor samples usage of scratch and the area copies (every 30 s while a Run is bound, and at unbind) and stops the running call when usage exceeds 110% of the limit (the call fails with `workspace_quota`). After unbind an area copy over its limit is handled by its `on_over_quota`: `reset` (the default) has the Harness issue `area.reset` on the now idle slot, so the copy returns empty under a new identity and the slot stays selectable; `block` sets the copy `over_quota` and the slot is not selected for new claims until an operator prunes or resets it (`ao area reset`). A metric and alert fire either way. A write burst between samples can overshoot; the bound on that overshoot is the disk reserve of the platform ([data-platform.md](data-platform.md)), not this design.
 * **Per agent:** a claim that would make the sum exceed `workspace.max_bytes` is refused; the item stays `queued` with reason `workspace_full`, a metric and alert fire, and intake is not rejected for that reason alone.
 
 ---
@@ -351,15 +352,15 @@ What a slot container looks like (Docker; the Kubernetes analogue is in §1.7):
 Only what the protocol needs. Table and column names are indicative. All timestamps come from the database clock ([TD-16](technical-decisions.md)).
 
 ```text
-agent_state(singleton)       current_incarnation_id, mode ('normal'|'recovery')
+agent_state(singleton)       current_incarnation_id, mode ('normal'|'recovery'), erasure_hold bool   -- hold set and lifted by the erasure procedure (§3.4)
 agent_pauses(id PK)          started_at, ended_at, reason ('data_unavailable'|'recovery')   -- recorded by the data service
 incarnations(id PK)          started_at, state ('live'|'closed'|'crashed'|'superseded'),
                              draining_since NULL, ended_at NULL, exec_identity jsonb
 work_items(id PK)            kind ('run'|'maintenance'), session_id NULL, source_id, priority,
                              delivery_mode, trust_ingress, provenance,
                              state, epoch bigint, owner_incarnation NULL, run_id NULL, segment int,
-                             arrival_seq bigint, enqueued_at, eligible_at, deadline_at, ttl_at NULL,
-                             suspect bool, solo_crashes int, blocked_reason NULL,
+                             arrival_seq bigint, enqueued_at, ttl_at NULL,
+                             suspect bool, solo_crashes int, recovery_active bool, blocked_reason NULL,
                              config_version, exec_identity jsonb,
                              active_ms bigint, hard_deadline NULL, retained_bytes bigint,
                              slot_id NULL,               -- set while the item holds a slot
@@ -407,6 +408,7 @@ stateDiagram-v2
     parked --> cancelled: control cancel
     resumable --> running: claim (resume)
     resumable --> blocked: unknown effect, review
+    resumable --> recovering: registration (repair needed)
     resumable --> cancelled: control cancel
     blocked --> resumable: operator unblock
     blocked --> failed: operator abandon
@@ -423,14 +425,14 @@ stateDiagram-v2
 * `steer` items are not claimed: while a Run is `running` for their Session, the Harness merges them at the next turn boundary (state `merged`, terminal, linked to the Run); if the Run is `parked` they are held for the resumed Run; if no Run is live they become `follow`.
 * **`epoch` increments** on every transition *into* `running` except from `recovering` (whose epoch registration already advanced), and on every transition that takes ownership away from a live owner without its cooperation (crash registration, supersession, `blocked`, the erasure fence). It does **not** change on `cancelling` (so the Run can still write its closing records), `park` or `complete`, which end the owner's authority by state.
 * **Blocked items** keep exactly their Session reservation and are released only by an operator (`ao work unblock`, abandon) or by cancel. Reasons: `poison_review`, `unknown_effect`, `workspace_mismatch`, `area_mismatch`, `restore_review`, `session_review`. `blocked_result_timeout` does not end a block: it sends a non-terminal `blocked` notification event to the orchestrator and escalates to operators ([orchestration-and-operators.md §3.1, §3.6](orchestration-and-operators.md#31-one-result-per-work-item)); the item stays blocked.
-* Terminal transitions release the Session lock, write the **Result** (which carries the **Outcome**) with its `deliveries` and notification outbox rows in the same transaction ([orchestration-and-operators.md §3.5](orchestration-and-operators.md#35-data-model-and-the-terminal-transaction)), and make the next Session head eligible. A `merged` item has no Result.
+* Terminal transitions release the Session lock, write the **Result** (which carries the **Outcome**) with its `deliveries` rows (one table; kinds `result`, `event`, `erasure`, `notification`) in the same transaction ([orchestration-and-operators.md §3.5](orchestration-and-operators.md#35-data-model-and-the-terminal-transaction)), and make the next Session head eligible. A `merged` item has no Result.
 * A `blocked` or `parked` item holds a slot only while its stash failed (§6.8); `slot_id` is cleared when the slot is wiped.
 
 ### 3.3 Incarnations: identifying stale ownership
 
 The owner of a running Work item is the **incarnation** recorded in `owner_incarnation`. There is no lease with a wall-clock expiry and no heartbeat between a live Harness and the Data layer.
 
-Registration (`POST /v1/incarnations`, the first call after the Harness gets a token; the data service, which routes by agent credential to that agent's database, mints the id and binds it into the token claims, so it cannot be self-declared) takes the **recovery claim** on everything the previous incarnation owned:
+Registration (`POST /v1/incarnations`, the first call after the Harness gets a token; the data service, which routes by agent credential to that agent's database, mints the id and binds it into the token claims, so it cannot be self-declared) takes the **recovery claim** on everything that needs recovery: items in `running`, items in `recovering` that an earlier incarnation owned (a crash during recovery), and `resumable` items that need repair (an `unknown` journal row, or a `tool_use` without a result):
 
 ```sql
 BEGIN;
@@ -440,14 +442,15 @@ UPDATE incarnations SET state = 'crashed', ended_at = now()
  WHERE id = $prev AND ended_at IS NULL;                              -- a clean drain already set 'closed' and ended_at
 -- 2. install the new incarnation
 INSERT INTO incarnations ... RETURNING id;  UPDATE agent_state SET current_incarnation_id = $new;
--- 3. recovery claim: every item the dead incarnation ran now belongs to the new one, state 'recovering', epoch + 1
-UPDATE work_items SET state = 'recovering', epoch = epoch + 1, owner_incarnation = $new, ...
- WHERE owner_incarnation = $prev AND state = 'running';
+-- 3. recovery claim: every such item now belongs to the new incarnation, state 'recovering', epoch + 1, recovery_active = false
+UPDATE work_items SET state = 'recovering', epoch = epoch + 1, owner_incarnation = $new, recovery_active = false, ...
+ WHERE (state IN ('running','recovering') AND owner_incarnation IS DISTINCT FROM $new)
+    OR (state = 'resumable' AND <needs repair>);
 UPDATE work_items SET state = 'cancelled', ... WHERE owner_incarnation = $prev AND state = 'cancelling';   -- a cancel already requested completes (terminal transaction)
 UPDATE journal SET state = 'unknown' WHERE state = 'started' AND work_item_id IN (...);
 UPDATE session_locks SET epoch = w.epoch FROM work_items w WHERE ...;  -- same transaction
 UPDATE slot_bindings SET open = false WHERE run_id IN (...);           -- the broker stops serving the dead Runs (§1.8 E1)
--- 4. crash attribution (§5.2), reservation settlement hook (§5.6)
+-- 4. crash attribution (§5.2), charge of interrupted model calls (§5.6)
 COMMIT;
 ```
 
@@ -455,12 +458,12 @@ Consequences:
 
 * **Stale ownership at restart is recognised by identity, not by time:** any item whose `owner_incarnation` is not the current incarnation is stale, and registration is the only place that converts it.
 * **I1.** At most one live incarnation per agent. A second Harness that registers supersedes the first; the first gets `409 stale_incarnation` on its next write and must kill its tools and exit; independently, the runner supersedes its controller on the higher `hello` (§1.4).
-* While an item is `recovering`, the write guard accepts only **repair writes**: the closing `interrupted` tool-result entries and the recovery marker (§3.4), and the transitions out of `recovering`. The item then moves to `running` (a resume claim, §4.1) or to `blocked`/`failed` (§5.2, §5.3).
+* While an item is `recovering`, the write guard accepts only **repair writes**: the closing `interrupted` tool-result entries, the recovery marker, the stash registration of a parked or blocked Run ([§6.8](#68-the-workspace-of-a-parked-run); without it the item keeps its slot) and the transitions out of `recovering` (§3.4). The first repair write sets `recovery_active`. The item then moves to `running` (a resume claim, §4.1) or to `blocked`/`failed` (§5.2, §5.3).
 * A long event-loop stall changes nothing: no timer in the Data layer is running against a live Harness, so the process cannot lose its own Runs. Whether the loop ever wakes is a process-liveness question, answered in §3.4.
 
 ### 3.4 Fencing
 
-**Run-scoped writes.** These are: Session entry appends, journal `start` and `complete`, model-call attempt records and reservation settlements, blob references, Human-request creation (`park`), `release`, `block`, `complete`. Each is one domain operation (TD-5) whose first statement in the same transaction is:
+**Run-scoped writes.** These are: Session entry appends, journal `start` and `complete`, model-call records (each carries the call's charge), blob references, Human-request creation (`park`), stash registration, `release`, `block`, `complete`. Each is one domain operation (TD-5) whose first statement in the same transaction is:
 
 ```sql
 SELECT 1
@@ -468,7 +471,7 @@ SELECT 1
  WHERE w.id = $item AND w.epoch = $epoch AND w.owner_incarnation = $inc
    AND NOT w.erasure_fenced
    AND ( w.state IN ('running','cancelling')
-      OR (w.state = 'recovering' AND $write_kind IN ('interrupted_result','recovery_marker','transition')) )
+      OR (w.state = 'recovering' AND $write_kind IN ('interrupted_result','recovery_marker','stash','transition')) )
    FOR SHARE OF w, l;
 -- zero rows: RFC 9457 409 "stale-epoch" (or "erasure_fenced"); nothing is written
 ```
@@ -483,7 +486,7 @@ For `maintenance` items the guard has no `session_locks` join; it uses `scope_ke
 
 **The Session lock transfers atomically.** `session_locks.epoch` changes in the same statement block as `work_items.epoch` (registration, claim, block). A Session append joins on both (guard above).
 
-**Erasure fence.** The data service records each Run's read set (`run_reads`: Memory item IDs and Session entry IDs served to the Run by retrieval and `search_sessions`, plus the Run's own Session; owned by [memory.md](memory.md)). The erasure transaction marks every non-terminal Run whose read set or Session intersects the erased items `erasure_fenced`, under the item's row lock, and in the same transaction applies the cancel transition: the item ends `cancelled`, its pending Human requests are cancelled (§6.4), and an item that was owned by an incarnation first loses ownership (epoch + 1, slot binding closed, Session lock released). The guard above, the Result write, journal `start` and the broker's permit authorisation (trust-and-egress.md [§3.6](trust-and-egress.md#36-permits)) all read the flag under the same row lock, so each is entirely before the fence or refused. An item with a correlation ID gets a `failed` Result with reason `erased_input` from the terminal transaction (it keeps exactly one Result); other items end with the ordinary cancelled Outcome. The flag stays on the row.
+**Erasure hold and fence.** The data service records each Run's read set (`run_reads`: typed IDs for every governed read, plus the Run's own Session; owned by [memory.md](memory.md)). An erasure runs under a **hold**, whose steps are owned by [memory.md](memory.md) and whose execution side is this: (1) the hold stops new claims for each affected agent (the claim transaction of §4.1 refuses while it is set); (2) in the same transaction every non-terminal Run whose read set or Session intersects the erased items is marked `erasure_fenced`, under the item's row lock, and the cancel transition is applied: the item ends `cancelled`, its pending Human requests are cancelled (§6.4), and an item that was owned by an incarnation first loses ownership (epoch + 1, slot binding closed, Session lock released); (3) the erasure waits for the other in-flight Runs to end (an `admin` may force-cancel them); (4) it then scans a stable inventory, finalizes, and lifts the hold, after which claims resume. The guard above, the Result write, journal `start` and the broker's permit authorisation (trust-and-egress.md [§3.6](trust-and-egress.md#36-permits)) all read the flag under the same row lock, so each is entirely before the fence or refused. An item with a correlation ID gets a `failed` Result with reason `erased_input` from the terminal transaction (it keeps exactly one Result; the reason is in [orchestration-and-operators.md](orchestration-and-operators.md)); other items end with the ordinary cancelled Outcome. The flag stays on the row. **Lock order** (every transaction that takes more than one of these): the `work_items` row first, then `memory_epoch`; erasure and hydration both follow it.
 
 **Why there is no heartbeat, and what bounds a wedged process.** The purpose of a heartbeat is that a replacement never races a zombie owner. With one process per agent the owner is alive or dead:
 
@@ -532,12 +535,13 @@ Intake (dedup, coalescing, rate limits, trust stamping) is specified elsewhere. 
 ### 4.1 Concurrency
 
 * **Top-level Runs:** at most `max_concurrent_runs` (`S`, default 1) items hold a slot at any time: `running`, `cancelling` and `recovering` Runs, `resumable` Runs that kept their slot, and `parked` or `blocked` Runs whose stash failed (§6.8). Enforced twice: by the single admission task in the Harness, and in the claim transaction, which counts items with `slot_id` set and refuses a claim that would exceed `S`. Parked and blocked Runs that stashed hold no slot and are not counted.
-* **Maintenance jobs** run in a separate pool of `max_concurrent_maintenance` (default 1) that uses no slots, except `workspace_sweep`, which holds an idle slot while it runs (§4.7).
+* **Maintenance jobs** run in a separate pool of `max_concurrent_maintenance` (default 1) that uses no slots (§4.7).
 * **Claim transaction** (one per start or resume):
 
 ```sql
 BEGIN;
 SELECT 1 FROM agent_state WHERE current_incarnation_id = $inc FOR SHARE;       -- 0 rows: 409 stale_incarnation
+-- erasure_hold set on that row: abort, no claim (§3.4)
 SELECT … FROM work_items WHERE id = $item AND state IN ('queued','resumable','recovering') FOR UPDATE;
 INSERT INTO session_locks(session_id, work_item_id, epoch) VALUES ($sess, $item, $e)
   ON CONFLICT (session_id) DO UPDATE SET epoch = $e WHERE session_locks.work_item_id = $item;
@@ -556,42 +560,20 @@ The `FOR SHARE` on `agent_state` blocks a concurrent registration until the clai
 * **Session locks.** One Run per **Session**. With the default *fresh Session per Work item* strategy the lock is never contended. With keyed threads, items for one Session run in arrival order.
 * **Concurrency of recovery:** while any suspect is running, total running Runs ≤ 1 ([§5.2](#52-suspects-serial-probation-and-solo-crash-counting)).
 
-### 4.2 Selection: Session heads, then earliest deadline
+### 4.2 Selection: Session heads, then priority, then arrival
 
 1. **Eligibility.** An item is eligible only if it is the head of its Session: no earlier-arrived non-terminal item of that Session exists (`arrival_seq`), and the Session lock is free or already held by this item (a continuation). Priority never overtakes arrival order *within* a Session.
-2. **Order.** Among eligible heads, claim the one with the earliest `deadline_at` (ties by `arrival_seq`).
-3. **Deadline.** `deadline_at = eligible_at + D[priority]`, where `D` is a per-priority class offset (proposal: high 30 s, normal 5 min, low 1 h; resume and recovery 10 s). A fixed offset instead of "aging" means a later arrival can precede a waiting item only if its deadline is earlier, which bounds the number of such arrivals (§4.3).
+2. **Order.** Among eligible heads, claim by class first, then by arrival (`arrival_seq`, FIFO within a class). The classes, first to last: resume and recovery items (`resumable`, `recovering`), then `high`, `normal`, `low`.
+3. **No aging.** Strict priority lets a sustained supply of higher classes keep a `low` item waiting. That is accepted: the wait is bounded only by the queue TTL (§4.4) and by the intake caps, and `ao_work_oldest_ready_age_seconds` alerts on it (§4.6).
 
-### 4.3 Fair sharing across sources, composed with deadlines
+### 4.3 Per-source caps
 
-Fair sharing across *agents* is dropped (each agent claims only its own items; ADR-0015). What remains is fairness across **sources** inside one agent (a source is an authenticated ingress principal plus Trigger source).
-
-* Each source *s* has a weight `w_s` (default 1) and a virtual clock `V_s` kept in the Data layer. At intake, in the same transaction that accepts the item: `eligible_at = max(now, V_s)`; `V_s := eligible_at + q / w_s`, where `q` is the nominal service quantum (proposal 60 s of slot time). Then `deadline_at = eligible_at + D[priority]`.
-* So a source that bursts 1,000 items gets deadlines spaced `q/w_s` apart, while an idle source's item gets `deadline = now + D` and is therefore claimed ahead of the burst's tail. Selection stays plain earliest-deadline-first and is work-conserving: with free slots, the burst's tail still runs.
-
-**Waiting-time bound.** For an accepted item *i* of priority class *D_i*, under the assumptions below, time from acceptance to start is at most
-
-```
-W_i  ≤  (L_i + k) · T_run  +  ⌈ ( Q_cap + P_max + Σ_s' ( 1 + w_s' · (D_i − D_min) / q ) ) / S ⌉ · T_run
-```
-
-where `L_i` is the number of earlier items of *i*'s own Session that must run first (they are serial); `k` is the number of suspects on probation after a crash (§5.2, otherwise 0); `T_run` the hard Run active-time Budget; `Q_cap` the intake queue cap; `P_max` the Parked-run cap (resumptions carry the shortest deadline, so at most that many can precede *i*); `D_min` the smallest class offset. The sum counts, per source, items that can have a deadline ≤ *d_i*: their eligible times are spaced `q/w_s'` apart, so at most one per source plus those inside the window `D_i − D_min` can pass *i*. Derivation: an item runs before *i* only if its deadline ≤ `d_i`, i.e. `eligible_at ≤ d_i − D_min`; items already queued at acceptance number at most `Q_cap`; later arrivals of source *s'* have `eligible_at ≥ enqueue(i)` and spacing `≥ q/w_s'`.
-
-Assumptions, stated explicitly:
-
-* **A1.** Items accepted at intake are at most `Q_cap`; overload is rejected at intake (§4.4), never accepted and shed.
-* **A2.** A Run occupies a slot at most `T_run` of active time in total across all its segments (the wall-clock Budget, enforced by runner deadlines and the Budget backstop); parked time is excluded.
-* **A3.** `S` slots are healthy and the Harness is live. While the runner is unavailable, the Data layer is down, or the process is restarting, the bound does not run; the clock is not extended, and a metric counts the time.
-* **A4.** At most one probation chain (`k` suspects) is in flight.
-* **A5.** The bound **excludes** items queued behind a Session whose head is `parked` or `blocked`: their wait is the park's lifetime ([§6.6](#66-session-reservation-and-successors)).
-* **A6.** No parked or blocked Run holds a slot because its stash failed (§6.8), and `workspace.max_bytes` and the area quotas are not reached.
-
-It is validated by a simulation in M3 (burst from one source, steady second source, parked heads, probation) before the numbers are published.
+Each agent claims only its own items (ADR-0015), so the only contention inside one agent is between **sources** (an authenticated ingress principal plus Trigger source). A per-source cap at intake keeps one source from filling the queue (§4.4: proposal 50% of `Q_cap`): a burst from one source is rejected with `429` once it holds its share, and other sources still find room. Inside the queue the order is the FIFO of §4.2. The time an accepted item waits is its queue position times the mean Run time divided by `S` ([§4.8](#48-capacity-at-the-decided-targets)); it does not count the wait of items queued behind a `parked` or `blocked` Session head, which lasts as long as the park ([§6.6](#66-session-reservation-and-successors)).
 
 ### 4.4 Bounded queue, rejection, TTL, schedule firings
 
 * **Rejected at intake, before acceptance:** the Data layer refuses new ordinary items with `429` (rate or per-source share) or `503` (global `Q_cap` or the byte cap) with `Retry-After`, as RFC 9457 problem details. Nothing is accepted and then dropped, so the durability **Must** for Work items holds. `Q_cap` and the byte cap are per agent; a per-source cap (proposal 50% of `Q_cap`) stops one source filling the queue.
-* **TTL:** a queued item may carry an operator-set TTL (per source or per schedule, default none). On expiry the Data layer moves it to `expired` and records an **Outcome** of kind `failed` with reason `expired` and delivers it like any Outcome. TTL and the wait bound do not apply to items queued behind a `parked` or `blocked` Session head.
+* **TTL:** a queued item may carry an operator-set TTL (per source or per schedule, default none). On expiry the Data layer moves it to `expired` and records an **Outcome** of kind `failed` with reason `expired` and delivers it like any Outcome. TTL does not apply to items queued behind a `parked` or `blocked` Session head.
 * **Schedule firings** are Work items created by the Data layer at fire time (unique `(schedule_id, fire_time)`). If the queue is full the schedule's missed-run policy decides: `skip` records a skipped fire and an Outcome; `run-once` keeps one `deferred` fire per schedule, retried at each admission tick; repeated firings collapse into it.
 * **Exempt from caps, TTL, shedding and rate limits:** internal items: answers, expiries, resumptions, cancellations, recovery. They are bounded by other means (§6.5).
 
@@ -600,19 +582,17 @@ It is validated by a simulation in M3 (burst from one source, steady second sour
 Controls do not use Run slots at all, and resumptions take the next free ordinary slot ahead of everything else.
 
 * **Controls** (cancel, answer or deny a Human request, expire, unblock, steer to a live Run) are not Runs and never enter the claim path. Their durable effect is one Data-layer transaction (the answer-exactly-once step of TD-5; the cancel transition; audit rows). Their in-process effect (stop a Run, kill its tools) is delivered over the Harness's existing `GET /v1/work/stream` and applied on the event loop. They have their own rate limit, are not counted in `Q_cap`, and work while every slot is busy. Every decision is audited with the actor.
-* **Resumptions.** Items in the *resume* and *recovery* classes (`resumable`, `recovering`) have `D = 10 s`, so they go first at the next free slot; a Run that kept its slot resumes in it without waiting. With `S = 1` a resumption therefore waits for a running Run to finish, which is bounded by `T_run`.
+* **Resumptions.** Items in the *resume* and *recovery* classes (`resumable`, `recovering`) are the first class of §4.2, so they go first at the next free slot; a Run that kept its slot resumes in it without waiting. With `S = 1` a resumption therefore waits for a running Run to finish, which is bounded by `T_run`.
 
-### 4.6 Metrics (queue age and fairness)
+### 4.6 Metrics (queue age)
 
-`ao_work_queue_depth{priority,source}`, `ao_work_oldest_ready_age_seconds{priority,source}`, `ao_work_wait_seconds` (histogram, acceptance to claim), `ao_work_deadline_miss_total{priority,source}` (claimed after `deadline_at`), `ao_work_source_slot_seconds_total{source}`, `ao_work_rejected_total{reason}`, `ao_runner_slots{state}`, `ao_slots_held_by_stash_failure`, `ao_suspects`, `ao_probation_seconds_total`. Alert rule examples: oldest ready age > 2·`D` for 5 minutes; deadline misses > 0 with no parked heads; rejection rate sustained; any slot held by a parked or blocked Run.
+`ao_work_queue_depth{priority,source}`, `ao_work_oldest_ready_age_seconds{priority,source}`, `ao_work_wait_seconds` (histogram, acceptance to claim), `ao_work_source_slot_seconds_total{source}`, `ao_work_rejected_total{reason}`, `ao_runner_slots{state}`, `ao_slots_held_by_stash_failure`, `ao_suspects`, `ao_probation_seconds_total`. Alert rule examples: oldest ready age above a per-priority threshold for 5 minutes; rejection rate sustained; any slot held by a parked or blocked Run.
 
 ### 4.7 Maintenance jobs
 
-Maintenance jobs (extraction, consolidation, re-embedding) are `work_items` rows with `kind='maintenance'`: epochs and incarnation ownership like Runs, no Session lock, no slot. **One writer per scope:** a partial unique index `ON work_items(scope_key) WHERE kind='maintenance' AND state='running'`. They run in a pool of `max_concurrent_maintenance` with the lowest class offset, and their recovery follows §5 including crash attribution (a poison maintenance job can crash the process as well as a Run). Budget floors and release times for maintenance are outside this document.
+Maintenance jobs (extraction, consolidation, re-embedding) are `work_items` rows with `kind='maintenance'`: epochs and incarnation ownership like Runs, no Session lock, no slot. **One writer per scope:** a partial unique index `ON work_items(scope_key) WHERE kind='maintenance' AND state='running'`. They run in a pool of `max_concurrent_maintenance` at the lowest priority, and their recovery follows §5 including crash attribution (a poison maintenance job can crash the process as well as a Run). Budget floors and release times for maintenance are outside this document.
 
-**Kinds and executors.** Two maintenance families share the table. *Harness-executed* jobs (extraction, consolidation, re-embedding, and `workspace_sweep`, which needs the runner's `fs.*` operations) are owned by an incarnation and use the Harness's maintenance pool. *Data-service-executed* jobs need no model and no runner: `erasure` ([data-platform.md §6.2](data-platform.md#62-protocol)) is leased by the data service itself under the same epoch and one-writer-per-scope rules (`scope_key` is the erasure scope), is not counted in `max_concurrent_maintenance`, is unaffected by the Harness's incarnation, and runs first when the agent is in recovery mode.
-
-A `workspace_sweep` item names one slot and the area paths to delete in that slot's copies. Because a copy is private to its slot, the item holds that idle slot while it runs (`slot_id` set, counted against `S` like a Run), deletes the reviewed paths with `fs.remove`, and releases the slot; `scope_key` is the slot. It is operator-initiated, the deletions are reviewed by an operator beforehand and recorded per area copy, and one item is needed per slot.
+**Kinds and executors.** Two maintenance families share the table. *Harness-executed* jobs (extraction, consolidation, re-embedding) are owned by an incarnation and use the Harness's maintenance pool. *Data-service-executed* jobs need no model and no runner: `erasure` ([data-platform.md §6.2](data-platform.md#62-protocol)) is leased by the data service itself under the same epoch and one-writer-per-scope rules (`scope_key` is the erasure scope), is not counted in `max_concurrent_maintenance`, is unaffected by the Harness's incarnation, and runs first when the agent is in recovery mode.
 
 ### 4.8 Capacity at the decided targets
 
@@ -645,25 +625,25 @@ Consequences for the design:
 
 1. Start with no claiming, `/ready` false. Obtain a token; `POST /v1/incarnations` (§3.3). The response lists the items now `recovering` and the crash attribution result.
 2. `hello{incarnation_id}` to every slot. Each supersedes its previous controller and sweeps before it replies. Slots that cannot be reached are `Unready` (§1.9).
-3. For each `recovering` item, in deadline order and subject to the probation rule (§5.2), run the per-item recovery (§5.3 to §5.5). It ends in `running` (a resume claim), `blocked` or `failed`.
+3. For each `recovering` item, in claim order (§4.2) and subject to the probation rule (§5.2), run the per-item recovery (§5.3 to §5.5). It ends in `running` (a resume claim), `blocked` or `failed`.
 4. Set `agent_state.mode = 'normal'` and begin admission, under the probation rule (§5.2); `recovering` and `resumable` items come first (§4.5).
 
 ### 5.2 Suspects, serial probation and solo crash counting
 
 Problem: with several Runs in the process, a crash cannot be attributed. Counting it against all of them fails innocent items.
 
-At registration (§3.3), with `n` = number of items (any kind) `running` or `cancelling` under the dead incarnation:
+At registration (§3.3), with `n` = number of items (any kind) under the dead incarnation that were `running`, `cancelling` or in **active recovery** (`recovering` with `recovery_active` set, §3.3):
 
 | Previous incarnation | `n` | Effect |
 |---|---|---|
-| `closed` (clean drain) | any | Released items are plain `resumable`; no count, no suspect flag |
+| `closed` (clean drain) | any | Released items are plain `resumable`, or `recovering` where repair is needed (§3.3); no count, no suspect flag |
 | `draining_since` set, then killed (deploy killed after grace) | any | Plain `recovering`; no count (a deploy is not evidence against an item) |
-| unclean, not draining | 1 | `solo_crashes += 1`; `suspect = true` |
+| unclean, not draining | 1 | `solo_crashes += 1`; `suspect = true`. This includes a crash during the solo recovery of one item |
 | unclean, not draining | ≥ 2 | **No count.** All `n` items get `suspect = true` |
 
 * If `solo_crashes ≥ N` (`crash_limit`, default 3): the item is not resumed, and an operator review is raised as a Human request of kind `approval`, subtype `poison_review` ([orchestration-and-operators.md §9.1](orchestration-and-operators.md#91-two-kinds)). An item with a correlation ID moves to `blocked(poison_review)`, so that it keeps exactly one Result and its Session stays reserved; it gets that Result when the operator abandons it. If it stays blocked past `blocked_result_timeout`, the orchestrator receives a non-terminal `blocked` notification and operators are escalated to; the item does not fail on its own ([orchestration-and-operators.md §3.1, §3.6](orchestration-and-operators.md#31-one-result-per-work-item)). Any other item moves to `failed` with an **Outcome** of kind `failed`. `ao work retry <id>` applies to `blocked` items only: it resets the count and returns the item to `resumable` (operator action, audited). A `failed` item is terminal: the operator resubmits the Trigger, and a correlated item needs a new correlation ID.
-* **Serial probation.** While any item with `suspect = true` is `running`, the claim transaction allows no other item to run (ordinary or maintenance). Suspects are resumed one at a time in deadline order; the others wait in `recovering` or `resumable`. A suspect stays suspect until its resumed segment ends by `parked`, `done`, `failed` or `cancelled`; then the flag clears. A suspect that is released by a clean drain keeps its flag.
-* **Solo by construction.** If the process crashes while a suspect is the only running item, that is a solo crash and increments its count. A poison item cannot hide behind concurrency: it either completes or parks without killing the process (cleared), or crashes alone and reaches `N` after at most `N` solo crashes. The cost to innocent items is bounded: each is delayed by at most `k·T_run` (the `k·T_run` term of the wait bound), and none is charged.
+* **Serial probation.** While any item with `suspect = true` is `running` or in active recovery, the claim transaction allows no other item to run (ordinary or maintenance) and the Harness starts no other item's recovery. Suspects are resumed one at a time in claim order; the others wait in `recovering` or `resumable`. A suspect stays suspect until its resumed segment ends by `parked`, `done`, `failed` or `cancelled`; then the flag clears. A suspect that is released by a clean drain keeps its flag.
+* **Solo by construction.** If the process crashes while a suspect is the only item running or in active recovery, that is a solo crash and increments its count. A poison item cannot hide behind concurrency: it either completes or parks without killing the process (cleared), or crashes alone and reaches `N` after at most `N` solo crashes. The cost to innocent items is bounded: each is delayed by at most `k·T_run`, where `k` is the number of suspects on probation, and none is charged.
 * Unclean exits not caused by an item (host reboot, `docker kill`, out-of-memory by a neighbour) are indistinguishable and can charge a solo item up to `N - 1` times; the operator can reset the count. This is accepted and stated.
 * Items in `parked` are not running and are never suspects.
 * Maintenance jobs follow the same rule.
@@ -688,7 +668,7 @@ A recovery-created operator-review request (kind `approval`, subtypes `effect_re
 
 ### 5.4 Rebuilding the Run
 
-For an item in `recovering` (or a `resumable` item with `unknown` rows or an interrupted segment): rebuild the Context from the Session log; close any `tool_use` without a result by appending the `interrupted` result entries; append the recovery marker (these are the only writes the guard accepts while the item is `recovering`, §3.4); carry forward Budget totals (an in-flight model-call reservation of the dead incarnation is settled at its full reserved amount by the Data layer at registration, per the accounting design, §5.6); record the new `exec_identity`; then claim (§4.1), which moves the item to `running`. The marker also tells the model that persistent areas are those of the slot it now runs in, and, after a park, that git-ignored files of its scratch were not preserved.
+For an item in `recovering` (or a `resumable` item with `unknown` rows or an interrupted segment): rebuild the Context from the Session log; close any `tool_use` without a result by appending the `interrupted` result entries; append the recovery marker (these are the only writes the guard accepts while the item is `recovering`, §3.4); carry forward Budget totals (a model call interrupted by the crash is charged at its worst case at registration, §5.6); record the new `exec_identity`; then claim (§4.1), which moves the item to `running`. The marker also tells the model that persistent areas are those of the slot it now runs in, and, after a park, that git-ignored files of its scratch were not preserved.
 
 **Execution identity is recorded, not required to match** (routine deploys must not strand Runs). `exec_identity` = Harness and runner image digests, Extension versions, config hash, policy hash, price-table version. If it differs from the one in the Run's last claim, the Harness re-checks policy against the *new* configuration (a tool now denied is not run; the pending result says so) and adds a "deployment changed" note to the marker. Matching of the **workspace** is a different matter and is mandatory (§5.5).
 
@@ -706,8 +686,8 @@ At every `bind` (a new Run: areas; a resume or a recovery: scratch and areas), t
 | Same `id`, higher than recorded (Data layer restored to an older point than the volume) | `identity_mismatch` |
 
 * **Scratch mismatch.** The item moves to `blocked(workspace_mismatch)`, the Session stays reserved, a Human request of kind `approval`, subtype `workspace_review`, goes to the operator, and the Run is **not** resumed and not replanned silently. The operator may explicitly authorise replanning with `ao work unblock <id> --workspace-reset`: the slot is wiped and given a new `scratch_id`, a system entry tells the model that the scratch was lost and which files it had created, and the external-effect history (journal) is kept untouched, so unknown external calls still need reconciliation (§5.3). Areas are not affected by a scratch reset.
-* **Area mismatch.** The slot's copy becomes `quarantined`, so no claim selects that slot, and the item bound to it becomes `blocked(area_mismatch)`. The operator, audited, runs `ao area reset <name> --slot <n>`: the copy is emptied under a new id, its `label_trust` returns to the configured label, and the slot is selectable again. The blocked item is then unblocked.
-* **After a restore** ([data-platform.md §5.6](data-platform.md#56-recovery-mode-fail-closed-per-agent)). The restore procedure wipes every scratch, retained-scratch and area volume of every slot and re-creates them empty under a new `incarnation`, recording the new identities in the Data layer, so nothing relies on rollback detection and areas are re-populated by the first Run that needs them (a re-clone through the broker). Items in `blocked(restore_review)` have no workspace to resume: unblocking one starts a fresh scratch as `--workspace-reset` does, and the journal's `unknown` handling (§5.3) reconciles anything after the restore point. A stash blob missing after the restore is a lost scratch in the same way.
+* **Area mismatch.** The slot's copy gets state `mismatch`, so no claim selects that slot, and the item bound to it becomes `blocked(area_mismatch)`. The operator, audited, runs `ao area reset <name> --slot <n>` (`area.reset`, §1.4): the copy is emptied under a new identity and the slot is selectable again. The blocked item is then unblocked.
+* **After a restore** ([data-platform.md §5.6](data-platform.md#56-recovery-mode-fail-closed-per-agent)). The restore procedure issues `area.reset` for every area copy of every slot, and wipes every scratch and retained-scratch volume and re-creates it empty under a new `incarnation`, recording the new identities in the Data layer, so nothing relies on rollback detection and areas are re-populated by the first Run that needs them (a re-clone through the broker). Items in `blocked(restore_review)` have no workspace to resume: unblocking one starts a fresh scratch as `--workspace-reset` does, and the journal's `unknown` handling (§5.3) reconciles anything after the restore point. A stash blob missing after the restore is a lost scratch in the same way.
 
 Detection is guaranteed at bind granularity: any rollback to a state older than the last `bind` is caught. A volume replaced by one restored from after that point is indistinguishable from the live state, and then the journal's `unknown` handling is what reconciles. The supported reset and restore commands **must** replace volumes through a command that assigns a new `incarnation` and records it, so that they always produce a mismatch rather than relying on rollback detection.
 
@@ -715,7 +695,7 @@ A parked Run's stash carries its identity inside the blob record (`{scratch_id, 
 
 ### 5.6 Interfaces to other designs
 
-* **Budget:** at registration the Data layer settles every open reservation of the dead incarnation at its full reserved amount, idempotently, and marks it `estimated` (the accounting design owns the formulae; this document requires the hook and the ordering).
+* **Budget:** each model call is charged when it settles, with its Session entry, and a Run stops when its spend reaches `run.max_cost_usd` ([operations.md](operations.md) owns the accounting). At registration the Data layer charges every model call that the dead incarnation had started and not settled at its worst case, idempotently, and marks it `estimated`: unknown spend stays charged. This document requires the hook and the ordering.
 * **Restore:** after a restore, [data-platform.md §5.6](data-platform.md#56-recovery-mode-fail-closed-per-agent) puts the agent in recovery mode, in which every unfinished item becomes `blocked(restore_review)`, and intake, schedule catch-up, delivery and spending are held. Each such item has one `approval` request of subtype `restore_review`, which `ao recovery review` resolves in bulk. This document supplies the `blocked` state, its reason codes and the unblock path (§5.5); the restore procedure is data-platform.md's.
 * **Telemetry:** a span per `running` segment, linked to the previous segment; recovery attributes (`suspect`, `solo_crashes`, `exec_identity_changed`, `workspace_check`).
 
@@ -725,7 +705,7 @@ A parked Run's stash carries its identity inside the blob record (`{scratch_id, 
 |---|---|
 | Crash with 1 Run | §5.2: counted, probation, `failed` or `blocked` at `N` |
 | Crash with several Runs | §5.2: serial probation, no counts |
-| Crash during recovery step 3 | The next registration takes a new recovery claim; items stay `recovering` |
+| Crash during recovery step 3 | The next registration takes a new recovery claim; items stay `recovering` (a crash during the solo recovery of one item counts toward its `crash_limit`, §5.2) |
 | Runner slot unreachable at recovery | Item stays `recovering`; admission for it waits; `/ready` reflects slot health |
 | Workspace mismatch | §5.5 |
 | Unknown external call, no idempotency | §5.3 `blocked` |
@@ -741,7 +721,7 @@ A parked Run's stash carries its identity inside the blob record (`{scratch_id, 
 
 A **Parked run** is a Run whose Work item is in state `parked`. The Run keeps its `run_id` and its Work-item row across parking. Each stretch of execution is a **segment** (`segment` counter, incremented at each transition into `running` from `parked`). The answer is not a new Run: it is the `parked → resumable` transition of the same Work item, as the glossary's **Parked run** entry says. No new `work_items` row is created, which keeps one Result per Work item.
 
-**Budget across segments:** turns and cost accumulate over the whole Run; wall-clock Budget counts **active time** only (`active_ms`), paused while `parked`. Parking happens at a turn boundary after a model response, so no model-call reservation is open at park time.
+**Budget across segments:** turns and cost accumulate over the whole Run; wall-clock Budget counts **active time** only (`active_ms`), paused while `parked`. Parking happens at a turn boundary after a model response, so no model call is in flight at park time.
 
 ### 6.2 Turns with several tool calls
 
@@ -837,13 +817,14 @@ All of these are operator-surface operations on the data service, audited with t
 
 Metrics and alerts: `ao_parked_runs`, `ao_parked_retained_bytes`, `ao_reserved_sessions`, `ao_parked_oldest_age_seconds`, `ao_park_denied_total{reason}`, `ao_session_backlog_rejected_total`; alert on any park denial within 5 minutes, on usage above 80% of any cap, and on `oldest_parked_age` above 80% of `max_timeout`.
 
-**Authority.** Every operation above is an operator-surface call by an individual operator principal holding the role it needs ([orchestration-and-operators.md §8.2, §8.5](orchestration-and-operators.md#85-the-authorisation-function)); a `service` credential can cancel only its own correlated work. The answer transaction records the principal, and the relay if there is one, and checks its authority for the request kind: approvals by an `approver` or `admin`; questions by the addressee or an operator the authorisation function allows ([orchestration-and-operators.md §9](orchestration-and-operators.md#9-human-requests-approval-and-question)).
+**Authority.** Every operation above is an operator-surface call by an individual operator principal holding the role it needs ([orchestration-and-operators.md §8.2, §8.5](orchestration-and-operators.md#85-the-authorisation-function)); a `service` credential can cancel only its own correlated work. The answer transaction records the principal and checks its authority for the request kind: approvals by an `approver` or `admin`; questions by the addressee or an operator the authorisation function allows ([orchestration-and-operators.md §9](orchestration-and-operators.md#9-human-requests-approval-and-question)).
 
 ### 6.8 The workspace of a parked Run
 
 A parked or blocked Run must not pin a slot for up to days, and its files must survive.
 
 * **Scratch is stashed.** At park (after the `U` calls finish) and when an item with a live scratch moves to `blocked`: `unbind(export{exclude_ignored})` streams the **stash**, the scratch excluding git-ignored paths (dependency directories, build output), as a tar to the Harness, which writes it as a content-addressed blob (pinned until the Run is terminal) and registers `{scratch_id, gen, sha256, bytes}` in `run_bindings`; then the slot is wiped and freed (`slot_id` cleared). The Harness never parses the archive. At resume the claim picks a free slot, `import` extracts under uid `T`, identity is verified against the record, and the Run continues; it may land in a different slot, so the areas it sees are that slot's copies (§2.4), and the recovery marker says that git-ignored files were not preserved. Because the stash is a blob it is covered by the Data layer's retention, backup and erasure machinery, and it works across Kubernetes pods without a shared scratch volume. A `blocked(workspace_mismatch)` item has no valid scratch to stash.
+* **Pending pushes travel with the stash.** For each pending effect that has a `commit` argument (a `git_push`), the Harness first runs in the slot a bounded `git bundle` of that commit relative to the target branch (only the commits the push would add) and writes it to `/scratch/work/.ao-stash/<tool_use_id>.bundle`. The export always includes `.ao-stash/`, whatever the ignore rules say, so the bundle is part of the stash and counts against `max_stash_bytes` and `workspace.max_bytes`; over the cap the Run keeps its slot (next bullet). At resume, after `import` and before the approved call runs, the Harness fetches the bundle into the slot's copy of the repository the call names, so the commit exists where the call expects it. If the bundle cannot be applied (the slot's copy lacks the base commits), the call's result is an error and nothing is pushed.
 * **A stash never denies the Human request or the block.** If the stream exceeds `max_stash_bytes` (proposal 256 MiB), or would push the agent over `workspace.max_bytes`, no stash is taken: the Run stays `parked` or `blocked` and **keeps its slot**, scratch intact (slot `Held`, `slot_id` set). It counts against `max_concurrent_runs` (I5), the metric `ao_slots_held_by_stash_failure` increments, and a warning is raised. When it resumes, it rebinds the same slot with no import.
 * **Cancel, or expiry that ends the Run:** the stash blob is unpinned and collected by blob GC; a Run that kept its slot is retained like any ended Run (§2.5).
 
@@ -857,8 +838,7 @@ All are configuration with the stated defaults as proposals. Capacity targets ar
 |---|---|---|
 | `max_concurrent_runs` (S) | 1 | §4.1 |
 | `max_concurrent_maintenance` | 1 | §4.7 |
-| Class offsets `D` (high / normal / low / resume) | 30 s / 5 min / 1 h / 10 s | §4.2 |
-| Quantum `q`, source weight `w` | 60 s, 1 | §4.3 |
+| Claim order: resume and recovery, `high`, `normal`, `low`; FIFO within a class | fixed | §4.2 |
 | `Q_cap`, per-source share, byte cap | 100, 50%, set by the capacity model | §4.4, §4.8 |
 | `crash_limit` (N) | 3 | §5.2 |
 | `loop_stall_exit` | 10 min | §3.4 |
@@ -903,7 +883,7 @@ The M0.5 sandbox spike must show each of the following on Linux and Docker Deskt
 | S14 | Quota: a scratch over its limit stops the call with `workspace_quota`; an area copy over its limit becomes `over_quota` and its slot is not selected |
 | S15 | Broker route: from a slot only the broker is reachable (a public address, the host gateway, a sibling slot's subnet, the metadata address and an external DNS name all fail); the source network identifies the slot; a closed binding or a stale epoch is refused; with the broker down the tool sees a failure and the Run continues |
 
-Recovery and fencing, tested with the fake runner and real Postgres: a stale write after an ownership change is rejected and not applied; a write and an ownership change racing (many iterations) never leave a write applied after the change; in `recovering` only repair writes are accepted; `kill` at each step of the claim, registration, park, answer, expire and complete transactions; two Harness instances; crash counting under 1, 2 and 4 running items; probation order; the `SIGTERM` drain end state (all running items `resumable`, incarnation `closed`) and drain then `SIGKILL`; scratch and area identity mismatches; each row of §5.3, including the effect-trail row; an erasure fence racing a Result write, a journal `start` and a permit authorisation (many iterations), with a correlated item ending `failed(erased_input)`; `hard_deadline` extended across a recorded pause; park and block with a stash over the cap (the Run keeps its slot, counts against `S`, the Human request is still created); scratch retention and oldest-first eviction; the parked-bounds table under a source that parks continually (the denial path, no accepted-then-dropped item); expiry versus answer race; a Session never receiving a foreign entry while its tool results are pending; the wait-bound simulation of §4.3.
+Recovery and fencing, tested with the fake runner and real Postgres: a stale write after an ownership change is rejected and not applied; a write and an ownership change racing (many iterations) never leave a write applied after the change; in `recovering` only repair writes are accepted; `kill` at each step of the claim, registration, park, answer, expire and complete transactions; two Harness instances; crash counting under 1, 2 and 4 running items; probation order; the `SIGTERM` drain end state (all running items `resumable`, incarnation `closed`) and drain then `SIGKILL`; scratch and area identity mismatches; each row of §5.3, including the effect-trail row; an erasure fence racing a Result write, a journal `start` and a permit authorisation (many iterations), with a correlated item ending `failed(erased_input)`; `hard_deadline` extended across a recorded pause; park and block with a stash over the cap (the Run keeps its slot, counts against `S`, the Human request is still created); scratch retention and oldest-first eviction; the parked-bounds table under a source that parks continually (the denial path, no accepted-then-dropped item); expiry versus answer race; a Session never receiving a foreign entry while its tool results are pending; the claim order of §4.2 (priority, then FIFO, and the per-source caps of §4.4); a crash during a solo recovery counted toward `crash_limit`, a crash during a multi-item recovery counted against no one; registration after a crash in `recovering` and with a `resumable` item needing repair; a stash written in `recovering`; a pending `git_push` commit carried across park by its bundle and fetched into a different slot before the approved call; `area.reset` on restore, erasure and an over-quota copy; a reaper sweep that completes only when `/proc` shows no tool-uid process.
 
 ---
 
@@ -944,10 +924,10 @@ Not verified against a primary source (**[INFERENCE]**): Docker Desktop for macO
 | Egress: the runner's only route is the credential broker with per-agent allowlists; credentials never in the runner or the Harness | §1.1, §1.8, §5.3 |
 | Capacity per agent: 500 Runs a day, about 20 model calls per Run, 10,000 a day, 4 concurrent Runs, bursts of 10 Triggers a second, 20 agents per platform; controls bypass slots and resumptions go first at the next free slot | §4.5, §4.8, §6.5, §7 |
 | Topology: one data service routing by agent credential, one Postgres with a database per agent | §3.3, §3.4, §0 |
-| Trust gated at sinks, exposure derived by the data platform, per-credential ceilings ([trust-and-egress.md](trust-and-egress.md), [ADR-0016](../adr/0016-trust-gates-sinks-provenance-on-every-entry.md), [ADR-0017](../adr/0017-brokered-egress-credential-broker-no-general-internet.md)). Exposure never changes a Run's tools or egress profile; area labels feed exposure at `bind` | §1.1, §1.8, §2.2, §6.4 |
+| Trust gated at sinks, exposure derived by the data platform, per-credential ceilings ([trust-and-egress.md](trust-and-egress.md), [ADR-0016](../adr/0016-trust-gates-sinks-provenance-on-every-entry.md), [ADR-0017](../adr/0017-brokered-egress-credential-broker-no-general-internet.md)). Exposure never changes a Run's tools or egress profile; areas are always `external` | §1.1, §1.8, §2.2, §6.4 |
 | Orchestrator contract and operator principals: correlated Work items end in one Result; blocked items never fail automatically; two Human-request kinds, `approval` and `question`; individual operator principals; service credentials never approve ([orchestration-and-operators.md](orchestration-and-operators.md), [ADR-0019](../adr/0019-orchestrator-contract-and-operator-principals.md)) | §3.2, §5.2, §6.2 to §6.4, §6.7 |
-| Erasure complete inside the platform ([data-platform.md §6](data-platform.md#6-erasure-inside-the-platform)); a Run that read erased content is fenced and cancelled | §3.4, §4.7, §10.3 |
-| Zero-pause backup with a fail-closed recovery mode; after a restore every unfinished item is blocked and every slot's volumes are wiped and re-created ([data-platform.md §5](data-platform.md#5-backup-and-restore)) | §5.5, §5.6 |
+| Erasure complete inside the platform ([data-platform.md §6](data-platform.md#6-erasure-inside-the-platform)); under an erasure hold a Run that read erased content is fenced and cancelled, and every area copy is reset | §3.4, §4.7, §10.3 |
+| Zero-pause backup with a fail-closed recovery mode; after a restore every unfinished item is blocked and every slot's area copies are reset (`area.reset`) and scratch wiped ([data-platform.md §5](data-platform.md#5-backup-and-restore)) | §5.5, §5.6 |
 | Triggers come only from the orchestrator and `ao run`; the Harness has no inbound listener | §1.1 |
 
 ### 10.2 Still open
@@ -965,10 +945,10 @@ Not verified against a primary source (**[INFERENCE]**): Docker Desktop for macO
 
 | Data class | Erasure |
 |---|---|
-| Retained scratch directories (§2.5) | Deleted at expiry; erasure removes those of the affected Runs immediately through the runner's `retained` operation and verifies absence |
+| Retained scratch directories (§2.5) | Deleted at expiry; erasure deletes all of the agent's retained scratch through the runner's `retained` operation and verifies absence |
 | Stash blobs of parked and blocked Runs (§6.8) | Blob cascade and GC; erasure overrides their pin |
-| Area contents | `workspace_sweep` maintenance item (§4.7), one per slot: candidates from the subject index and the complete scan, reviewed by an operator before deletion |
-| Area provenance rows (`area_writes`) | Run and Work-item IDs and trust labels, no content; removed with the Run's records |
+| Area contents | Erasure resets every area copy of each affected agent (`area.reset`, §1.4); nothing is searched or reviewed per path |
+| Area write records (`area_writes`) | Run and Work-item IDs, no content; removed with the Run's records |
 | Effect rows of the broker's `egress_log` | In the cascade; paths can contain personal data ([trust-and-egress.md §5.7](trust-and-egress.md#57-the-request-log)) |
 | `recovered` marker entries | Session entries; follow Session redaction |
 | Runner-buffered output | Never persisted |

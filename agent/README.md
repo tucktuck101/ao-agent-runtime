@@ -5,7 +5,7 @@ Everything that makes **your** agent useful lives here. The Harness (`src/ao_har
 | Path | Contents |
 |---|---|
 | `agent.yaml` | Agent definition: model, instructions, objectives, schedules, budgets, workspace areas, tools, result fields, telemetry. The one schema is in [architecture.md](../docs/architecture.md#agentyaml-starting-shape) |
-| `grants.yaml` | Operator-owned: what the agent may reach in the platform, principals and relays. The agent cannot write it |
+| `grants.yaml` | Operator-owned: what the agent may reach in the platform, its service credentials and callbacks. The agent cannot write it |
 | `egress.yaml` | Operator-owned: hosts, credential records and the agent's destination allowlist ([trust-and-egress.md](../docs/design/trust-and-egress.md)) |
 | `prompts/` | Instructions (system prompt) and prompt files |
 | `skills/` | Skills (`SKILL.md` directories, in the same format as Pi and Agent Skills) |

@@ -227,3 +227,64 @@ Applied by spec owners from a single resolution contract:
   - A durable router inbox (CX3-05).
   - Redirect and `Link` handling in the broker (FB3-14).
   - Every cross-document contradiction (FB3-17..37, CX3-15..17) resolved to a single owning document.
+
+# Round 4
+
+Reviews: [codex-critique-4.md](codex-critique-4.md) (CX4-01..15, CX4-S1..S3) and [fable-critique-4.md](fable-critique-4.md) (FB4-01..17, FB4-S01..S14).
+
+| Reviewer | Critical | Major | Minor | Simplify-High |
+|---|---|---|---|---|
+| Codex | 1 | 12 | 2 | 0 |
+| Fable | 0 | 5 | 12 | 2 |
+
+No finding was rebutted. Most faults sit in mechanisms introduced in round 3 (canonical-operation binding, private areas, timeline generation, erasure fence) or are dependencies left by round-3 removals (the Relay).
+
+## Maintainer decisions (round 4)
+
+All accepted as recommended.
+
+| # | Source | Decision |
+|---|---|---|
+| 1 | FB4-S02 | **No Slack Relay in v1:** approvals through `ao approve`/`ao answer` or the viewer; the orchestrator gets `human_request.opened` and may post a notice. Reverses round-2 decision 7 |
+| 2 | FB4-S03 | **No Results by reference:** orchestrator credentials fixed at `external`; no `attested_result`, `declassify` or cross-database intake read |
+| 3 | FB4-S04 | **No pre-call budget reservation:** charge at settle; overshoot of at most one call |
+| 4 | FB4-S05 | **No processing acknowledgement:** at-least-once delivery plus router inbox and cursor reconciliation |
+| 5 | FB4-S06 | **Hash chain only in the ledger,** not in database audit tables |
+| 6 | FB4-S07 | **Areas are always external;** no area trust labels |
+| 7 | FB4-S09 | **Memory Stages C and D to Later;** M6 delivers A and B |
+| 8 | FB4-S12 | **Approvals invalidated at restore,** not tracked as consumed |
+| 9 | FB4-S14 | **n8n only tested;** Kestra documented |
+
+## Technical resolutions
+
+- **Simplifications:**
+  - The broker builds credentialed effect requests itself from the canonical operation, with a closed header set (CX4-S2; closes CX4-01).
+  - Derivation lives in the shared contracts module, with no broker call (FB4-S10).
+  - Erasure resets area copies instead of scanning them (FB4-S01).
+  - Memory uses the authoritative Exposure record (CX4-S1).
+  - One delivery transport table (CX4-S3).
+  - No in-memory storage fake; recorded fixtures instead (FB4-S08).
+  - Priority plus FIFO admission with per-source caps (FB4-S11).
+  - No broker effect-receipts file (FB4-S13).
+- **Approval binding:** `git_push` takes an explicit repository (FB4-02); the git receive-pack discovery and probe requests are classified (FB4-12).
+- **Parking:** the stash carries a git bundle of the commit that a pending effect references (CX4-04, FB4-01).
+- **Recovery:**
+  - The recovery claim covers `recovering` and `resumable` items (CX4-03, FB4-06).
+  - Reaper completion is checked through `/proc` (CX4-02).
+  - Areas reset when over quota (FB4-07).
+- **Erasure:**
+  - A typed read set (CX4-05).
+  - An erasure hold that pauses new claims (CX4-06).
+  - An `ao.result.erased` event and a new sequence number for the erased Result (CX4-07).
+  - A ledger-sequence boundary for export and import (CX4-09).
+  - A single lock order (FB4-10).
+- **Restore:**
+  - The cursor generation is `(timeline, dataset_epoch)`, with a Postgres major-upgrade procedure (CX4-08, FB4-03).
+  - Results carry their generation (FB4-14).
+  - Blob copy runs outside the heavy-job slot (CX4-10).
+  - Import goes into an empty database (CX4-13).
+- **Other:**
+  - Provider isolation narrowed to what per-workspace keys actually give (CX4-12).
+  - M1's hidden scope listed (FB4-04).
+  - Test milestones made explicit (CX4-14).
+  - Operator role administration given a single owning document (FB4-16).

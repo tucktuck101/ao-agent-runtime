@@ -25,7 +25,7 @@ These belong to other owners. If their final shape differs, only the names here 
 
 | Assumed interface | Used in | Source |
 |---|---|---|
-| A **process incarnation**: a Harness process registers with its data service and receives an `incarnation_id`. Work-item claims, epochs and reservations belong to an incarnation. There is no wall-clock lease expiry and no ownership heartbeat. A new registration fences the previous incarnation (its next write returns 409) and takes over its open claims in the same transaction. A clean shutdown retires its incarnation, so the successor resumes without counting a crash | §1.9, §2.6 | [execution.md §3](execution.md) |
+| A **process incarnation**: a Harness process registers with its data service and receives an `incarnation_id`. Work-item claims, epochs and open model-call attempts belong to an incarnation. There is no wall-clock lease expiry and no ownership heartbeat. A new registration fences the previous incarnation (its next write returns 409) and takes over its open claims in the same transaction. A clean shutdown retires its incarnation, so the successor resumes without counting a crash | §1.9, §2.6 | [execution.md §3](execution.md) |
 | The journal, claim epochs and fencing | §1.9, §2.6 | [execution.md §3](execution.md) |
 | Operator API with operator credentials the agent never holds; the `ao` CLI is its client | §1.8, §3, §5 | [orchestration-and-operators.md](orchestration-and-operators.md) |
 | Tool policy runs in the Harness and reads declarations as read-only input | §5 | [trust-and-egress.md §2](trust-and-egress.md) |
@@ -38,8 +38,8 @@ These belong to other owners. If their final shape differs, only the names here 
 ### 0.3 Decisions
 
 - **Capacity** per agent: up to 500 Runs a day, about 20 model calls per Run, 10,000 model calls a day, 4 concurrent Runs, bursts of 10 Triggers a second; up to 20 agents per platform (ADR-0015).
-- **Budget** in v1 is the per-Run cap, enforced by reservation; unknown spend stays charged (§1). A daily Budget is Later (§1.13).
-- **Provider limits** are per agent: each agent's Harness holds its own provider workspace or project key, with provider-side limits. There is no shared limiter (§1.8).
+- **Budget** in v1 is the per-Run cap, charged when each call settles. A Run stops when its spend reaches the cap and can exceed it by at most one call (§1.5); unknown spend stays charged (§1). Nothing is reserved before a call. A daily Budget, with per-call reservation, is Later (§1.13).
+- **Provider limits** are per agent key: each agent's Harness holds its own provider workspace or project key, which gives attribution and per-workspace or per-project limits. Organization-level limits are shared by every agent on the account. There is no platform limiter (§1.8).
 - **Identity** is a per-agent credential exchanged for short-lived tokens. Operators are individual principals with three fixed roles; service credentials never approve (§3).
 - **TLS** is required on every connection that crosses a host boundary. On a single Compose host there is no internal PKI (§3.2).
 - **Telemetry** has two profiles: `metadata` (default) and `reference`. Content is reached through the run viewer, never exported (§6.5, §6.8).
@@ -47,13 +47,13 @@ These belong to other owners. If their final shape differs, only the names here 
 
 ## 1. Budgets and accounting
 
-**Guarantee, stated exactly.** For every Budget scope, spend charged to it never exceeds its limit *under the configured price table*, provided the input-token bound holds (§1.5, with violations measured). It is a cap under a configured price schedule, not the provider's invoice. Spend whose outcome is unknown is charged at its worst case, marked estimated, and stays charged (§1.6). The reservation is a limit the provider enforces through `max_tokens`, not an estimate that may be exceeded.
+**Guarantee, stated exactly.** A Run is charged call by call as each call settles, and a call can start only while the Run's spend is below its limit. Charged spend therefore never exceeds the limit by more than one call's worst case (§1.5), *under the configured price table*, provided the prompt cap holds (§1.5, with violations measured). It is a cap under a configured price schedule, not the provider's invoice. Spend whose outcome is unknown is charged at its worst case, marked estimated, and stays charged (§1.6). The output of one call is bounded by `max_tokens`, which the provider enforces.
 
 ### 1.1 Scopes
 
 v1 has two scope kinds:
 
-- **`run`**: the Run's `max_cost_usd`. Every Run-side model and embedding call (turns, compaction, `done_when` evaluators, recall embeddings, `reflect`) reserves against it.
+- **`run`**: the Run's `max_cost_usd`. Every Run-side model and embedding call (turns, compaction, `done_when` evaluators, recall embeddings, `reflect`) is charged to it when it settles. Calls within a Run are serial.
 - **`job`**: one Memory upkeep job (extraction, consolidation, embedding of new Facts, embedding backfill), with limit `budgets.memory.job_max_cost_usd`. A job's attempts record `source_run_id` when the job processes the entries of exactly one Run, so Memory spend per Run is a query over `attempts`; Memory cost gates are expressed per Run (dollars per Run or share of Run spend, [memory.md](memory.md)).
 
 `max_turns` and `max_minutes` are not money and are enforced by the loop; the Run's wall-clock Budget is paused while the Run is parked or the Harness is in the outage pause of §2.6.
@@ -87,7 +87,7 @@ models:
     max_output_tokens: 64000        # provider cap
     output_bound_enforced: true     # adapter proof that max_tokens is a hard cap (see below)
     output_covers_reasoning: true   # thinking tokens count toward max_tokens
-    input_bound: { source: provider_count, factor: 1.10, bytes_fallback_tokens_per_byte: 1.0 }
+    prompt_cap: { tokens: 60000, count_source: provider_count, factor: 1.10, bytes_fallback_tokens_per_byte: 1.0 }   # largest prompt the platform sends to this model (§1.5)
     tiers:                          # first tier whose max_prompt_tokens >= prompt tokens applies
       - { max_prompt_tokens: null, input: 3000, output: 15000, cache_write_5m: 3750,
           cache_write_1h: 6000, cache_read: 300 }
@@ -105,11 +105,11 @@ source_urls: [ ... ]
 Rules:
 
 1. **Refusal.** A model or embedding model not in the table is refused at three points: `ao deploy` (configuration validation), Harness start, and call time (the call is not sent; the Run stops with stop reason `error` and detail `unpriced_model`). There is no default price and no "zero because unknown".
-2. **Serving model.** The attempt records the model the response reports. If it is not in `serving_ids`, settlement uses the requested model's row at the highest tier and raises `ao_budget_price_mismatch_total`. If the provider supports a mid-stream server-side fallback to another model (the streaming docs describe one, [streaming](https://platform.claude.com/docs/en/build-with-claude/streaming)), the adapter does not enable it unless the table prices every possible serving model; the reservation then uses the highest price among them.
-3. **Reservation uses the worst-case rate per token** across the categories a request could incur: `max(input, cache_write for the configured cache_ttl)` for every input token, plus the highest applicable tier given the input bound (not the actual), times modifiers that are configured on. The cache TTL is configured per source and defaults to 5 minutes.
+2. **Serving model.** The attempt records the model the response reports. If it is not in `serving_ids`, settlement uses the requested model's row at the highest tier and raises `ao_budget_price_mismatch_total`. If the provider supports a mid-stream server-side fallback to another model (the streaming docs describe one, [streaming](https://platform.claude.com/docs/en/build-with-claude/streaming)), the adapter does not enable it unless the table prices every possible serving model; the worst case of a call then uses the highest price among them.
+3. **Worst case of one call** uses the worst-case rate per token across the categories a request could incur: `max(input, cache_write for the configured cache_ttl)` for every prompt token up to `prompt_cap.tokens`, at the highest tier that cap reaches, plus `max_tokens` at the output rate, times modifiers that are configured on. The cache TTL is configured per source and defaults to 5 minutes. This is the charge for an unknown outcome and the unit of the overshoot bound (§1.5).
 4. **Output bound proof.** A model is usable under a Budget only if its adapter declares `output_bound_enforced: true`. For Anthropic, `max_tokens` is the hard limit and thinking tokens count toward it ([extended thinking](https://platform.claude.com/docs/en/build-with-claude/extended-thinking)). For OpenAI, the reasoning guide's example treats running out of reasoning as hitting `max_output_tokens` ([reasoning](https://platform.openai.com/docs/guides/reasoning.md)). An OpenAI-compatible server that ignores the limit, or whose limit excludes hidden reasoning, does not get the flag and is refused for budgeted work.
 5. **Missing usage is unknown, not zero.** An OpenAI-compatible stream only reports usage when `stream_options.include_usage` is set ([chat completions](https://platform.openai.com/docs/api-reference/chat/create)); the adapter always sets it. A completed response without a usage block is treated as an unknown outcome (§1.4).
-6. **Versions.** Each attempt pins the `price_version` current at reservation time. A new version affects only new attempts. `ao deploy` records the seed's `valid_as_of`; `ao_price_table_age_seconds` drives an alert at 90 days, because vendors change prices and multipliers per model.
+6. **Versions.** Each attempt pins the `price_version` current when it opens. A new version affects only new attempts. `ao deploy` records the seed's `valid_as_of`; `ao_price_table_age_seconds` drives an alert at 90 days, because vendors change prices and multipliers per model.
 7. **Money type.** Integer nano-dollars (1e-9 USD). Cost of a line is `ceil(tokens * nano_usd_per_token * modifier)`, rounding up, so rounding can only overstate.
 8. **Operator ceilings.** `grants.yaml` may carry `budget_ceilings` that clamp the values in `agent.yaml`. The effective limit is the minimum, so an Application cannot raise its own Budget.
 
@@ -125,7 +125,6 @@ budget_scopes(
   scope_id   text,                     -- the run_id or the Memory job id
   limit_nusd bigint,
   spent_nusd bigint default 0,         -- includes estimated charges
-  reserved_nusd bigint default 0,      -- open attempts not yet settled
   estimated_nusd bigint default 0,     -- portion of spent that is estimated
   primary key (scope_kind, scope_id));
 
@@ -139,10 +138,10 @@ attempts(
   incarnation_id uuid, claim_epoch bigint null,
   provider text, model_requested text, model_served text null,
   price_version int references price_versions,
-  input_bound_tokens bigint, max_tokens_granted int, max_tokens_requested int,
-  reserved_nusd bigint,
+  max_tokens int,                      -- sent as the request's max_tokens
+  worst_case_nusd bigint,              -- charged if the outcome is unknown (§1.2 rule 3)
   state text,                          -- see §1.4
-  reserved_at timestamptz, settled_at timestamptz null,
+  opened_at timestamptz, settled_at timestamptz null,
   usage jsonb null,                    -- as reported by the provider
   charged_nusd bigint null, estimated bool default false,
   provider_request_id text null, outcome text null);
@@ -152,78 +151,74 @@ attempts(
 
 ### 1.4 Attempt state machine
 
-Every model call and embedding call is one or more **attempts**. `purpose` names the caller, so every billable call has a record.
+Every model call and embedding call is one or more **attempts**. `purpose` names the caller, so every billable call has a record. An attempt is opened durably before any byte is written, so a crash cannot hide a call that may have been billed. Opening holds no money: the scope row changes only when the attempt settles.
 
 ```mermaid
 stateDiagram-v2
-    [*] --> reserved: reserve (durable, before bytes are written)
-    reserved --> released: Harness proves nothing was sent, or a whitelisted unbilled error
-    reserved --> settled: complete response with usage
-    reserved --> settled_estimated: unknown outcome, owner dead, or timeout
+    [*] --> open: open (durable, before bytes are written)
+    open --> released: Harness proves nothing was sent, or a whitelisted unbilled error
+    open --> settled: complete response with usage
+    open --> settled_estimated: unknown outcome, owner dead, or timeout
     settled_estimated --> settled_actual: late response with usage (once)
     released --> [*]
     settled --> [*]
     settled_actual --> [*]
 ```
 
-There is no separate "sent" state. `reserved` already means "may have been sent": a crash between reserve and send costs one phantom charge. That saves a round trip per call.
+There is no separate "sent" state. `open` already means "may have been sent": a crash between open and send costs one phantom charge at its worst case.
 
 **Transitions are compare-and-set** on `state` inside the transaction, keyed by `attempt_id`, so replays are no-ops:
 
 | From | Event | To | Charge |
 |---|---|---|---|
-| `reserved` | Complete response with usage | `settled` | Actual cost from usage under the pinned price version |
-| `reserved` | Request body not fully written (DNS, connect or TLS failure before the first byte flushed), or an HTTP status in the adapter's `unbilled_statuses` (default 400, 401, 403, 404, 413, 422, 429) with a parsed error body, received before any stream event | `released` | 0 |
-| `reserved` | Anything else: timeout, connection reset after the body was written, 5xx or 529, stream broken mid-way, response without usage, owner incarnation ended | `settled_estimated` | `min(reserved, bound from observed partial usage)`, see below |
+| `open` | Complete response with usage | `settled` | Actual cost from usage under the pinned price version |
+| `open` | Request body not fully written (DNS, connect or TLS failure before the first byte flushed), or an HTTP status in the adapter's `unbilled_statuses` (default 400, 401, 403, 404, 413, 422, 429) with a parsed error body, received before any stream event | `released` | 0 |
+| `open` | Anything else: timeout, connection reset after the body was written, 5xx or 529, stream broken mid-way, response without usage, owner incarnation ended | `settled_estimated` | `min(worst_case_nusd, bound from observed partial usage)`, see below |
 | `settled_estimated` | Late response with usage arrives, or recovery reads the provider result | `settled_actual` | Actual; the delta (possibly negative) is applied to the attempt's scope row |
 
-*Partial observation.* If a stream delivered `message_start` (which carries input usage, per the [streaming docs](https://platform.claude.com/docs/en/build-with-claude/streaming)) but broke before the final `message_delta`, the estimated charge is the actual input cost plus the output cost at `max_tokens_granted`, which is at most the reservation. Without any usage observation it is the full reservation. The statuses treated as unbilled are a policy of the adapter, not a provider guarantee `[UNVERIFIED]`.
+*Partial observation.* If a stream delivered `message_start` (which carries input usage, per the [streaming docs](https://platform.claude.com/docs/en/build-with-claude/streaming)) but broke before the final `message_delta`, the estimated charge is the actual input cost plus the output cost at `max_tokens`, which is at most the worst case. Without any usage observation it is the full worst case. The statuses treated as unbilled are a policy of the adapter, not a provider guarantee `[UNVERIFIED]`.
 
-### 1.5 Reservation: `max_tokens` derived from the remaining Budget
+### 1.5 Charging at settlement, the stop rule and the one-call bound
 
-One data-service operation, `POST /v1/budget/reserve`, in one transaction. Inputs: `attempt_id`, `purpose`, `model`, the owner (`incarnation_id`, `claim_epoch`), the scope, the input bound, the requested output limit.
+**Opening an attempt.** One data-service operation, `POST /v1/budget/attempts`, in one transaction. Inputs: `attempt_id`, `purpose`, `model`, the owner (`incarnation_id`, `claim_epoch`), the scope, the requested output limit.
 
 1. **Fence.** Verify the incarnation and, for Run-scoped calls, the claim epoch (409 on mismatch).
-2. **Idempotency.** If `attempt_id` exists, return its stored reservation unchanged.
+2. **Idempotency.** If `attempt_id` exists, return its stored record unchanged.
 3. **Price.** Select the current `price_version`; refuse an unpriced model (`unpriced_model`) or an adapter without `output_bound_enforced`.
-4. **Lock and check the scope.** `SELECT … FOR UPDATE` on the scope row. Compute
+4. **Stop rule.** Read the scope row. If `spent_nusd >= limit_nusd`, refuse with `budget_exhausted(scope)`; the Run stops with stop reason `budget`.
+5. **Open.** `max_tokens = min(requested, call.max_output_tokens, model.max_output_tokens)`. Compute `worst_case_nusd` (§1.2 rule 3), insert the attempt in `open`, commit. Return `{price_version, max_tokens}`. The Harness sets the request's `max_tokens` (and any thinking budget, which must be below it) to that value, so the provider cannot bill more output than `max_tokens`.
 
-   ```
-   remaining         = limit - spent - reserved
-   input_cost        = input_bound_tokens * worst_case_input_rate + per_request_fixed
-   headroom          = remaining - input_cost
-   granted           = min(requested_max_tokens, model.max_output_tokens,
-                           call.max_output_tokens,
-                           floor(headroom / output_rate))
-   ```
-5. **Refuse or grant.** If `granted < min_output_tokens[purpose]` (defaults: `run_turn` 1,024, `compaction` 2,048, `extraction` 2,048, `evaluator` 512), refuse with `budget_exhausted(scope)`. Otherwise `reserved = input_cost + granted * output_rate`, add it to `reserved_nusd` on the scope row, insert the attempt in `reserved`, commit.
-6. **Return** `{price_version, max_tokens_granted, reserved}`. The Harness sets the request's `max_tokens` (and any thinking budget, which must be below it) to `granted`. The provider therefore cannot bill more output than reserved.
+No row is locked and nothing is held: a scope has one caller at a time (a Run's calls are serial, a Memory job runs one call at a time).
 
-**Worked example** (illustrative prices: input worst case 2,500 nano-USD per token, output 10,000). Run remaining $0.40 = 400,000,000. Input bound 60,000 tokens costs 150,000,000. Headroom 250,000,000, so `granted = min(32,000 requested, 25,000)` = 25,000. Reservation = 150,000,000 + 250,000,000 = 400,000,000. The model returns at most 25,000 output tokens. If it was cut short, the stop reason is `max_tokens` and `granted < requested`: the entry records `truncated_by_budget`, an incomplete `tool_use` block is discarded and never executed, and the Run stops with stop reason `budget`.
+**Charging.** A call is charged when it settles (§1.6), together with its Session entry. The response that crosses the limit is kept; its tool calls run as usual, and the Run stops at its next model call.
 
-**Input bound (all billable input types).** The reservation must bound every billable input: text, tool definitions, system prompt, images, documents, cached prefix. Per adapter:
+**One-call bound.** A call opens only while `spent < limit` and is charged at most its worst case, so spend ends below `limit + worst_case`. An unknown outcome is settled at its worst case before the next attempt opens (in the same process on a timeout, in the takeover transaction after a crash, §1.9), so a retry is one more call, never an unaccounted one.
+
+**Worked example** (illustrative prices: input worst case 2,500 nano-USD per token, output 10,000; the §1.12 numbers). Prompt cap 60,000 tokens costs 150,000,000 at most; `max_tokens` 8,192 costs 81,920,000 at most; one call is at most 231,920,000 nano-USD ($0.232). A Run with `max_cost_usd` $1.00 and $0.95 spent opens one more call; if that call is charged its worst case, spend is $1.182 and the next call is refused. A Run with a $1.00 limit therefore costs less than $1.232.
+
+**Prompt cap.** The worst case assumes the prompt does not exceed `prompt_cap.tokens`; the Context policy fits every prompt to it (compaction runs before the cap is reached). The Harness counts per adapter:
 
 - *Provider count when available.* Anthropic's token-counting endpoint is free but rate-limited (5,000 requests per minute on the Start tier), is specific to the model (tokenizers differ), and is an estimate ([token counting](https://platform.claude.com/docs/en/build-with-claude/token-counting)). Use `count * factor` with `factor >= 1.10` from the price table.
-- *Incremental.* After the first turn of a Run, `bound = previous actual prompt tokens (input + cache reads + cache writes) + delta_bytes * bytes_fallback_tokens_per_byte`, with a full recount at Run start and after each compaction or Context reset. The previous response's usage is exact for the prefix.
-- *Fallback when counting is unavailable.* One token per UTF-8 byte of text (deliberately loose) plus the per-item maximum for images and documents from the price table. A loose bound shrinks `granted`; it never disables the guarantee.
-- *Verification.* At settlement, `actual_prompt_tokens > input_bound_tokens` increments `ao_budget_bound_violation_total`, charges the actual (which may exceed the reservation; the overrun is recorded on the scope), and alerts. The guarantee holds up to such violations, which are therefore measured and alerted rather than assumed away.
+- *Incremental.* After the first turn of a Run, `count = previous actual prompt tokens (input + cache reads + cache writes) + delta_bytes * bytes_fallback_tokens_per_byte`, with a full recount at Run start and after each compaction or Context reset. The previous response's usage is exact for the prefix.
+- *Fallback when counting is unavailable.* One token per UTF-8 byte of text (deliberately loose) plus the per-item maximum for images and documents from the price table. A loose count compacts earlier; it never disables the guarantee.
+- *Verification.* At settlement, `actual_prompt_tokens > prompt_cap.tokens` increments `ao_budget_bound_violation_total`, charges the actual (which may exceed the worst case), and alerts. The one-call bound holds up to such violations, which are therefore measured and alerted rather than assumed away.
 
-**One reservation cap.** `call.max_output_tokens` (default 8,192) caps any one reservation, so a single call cannot hold the Run's whole remaining Budget.
+**Output cap.** `call.max_output_tokens` (default 8,192) is the default `max_tokens`, so one call's output cost is bounded regardless of the Run's remaining Budget.
 
 ### 1.6 Settlement, unknown outcomes and idempotency
 
 Settlement is carried by the data-service operation that already commits the model-call Session entry: `POST /v1/runs/{id}/entries` with a `settle` section (TD-5). The spend row and the Session entry therefore commit together (requirements §6 atomicity). Memory upkeep and embedding calls settle through `POST /v1/budget/attempts/{id}/settle`.
 
-- **Idempotent.** `settle` is a compare-and-set from `reserved` (or from `settled_estimated` for a late response). A replay after a retry, a crash or recovery returns the stored result.
+- **Idempotent.** `settle` is a compare-and-set from `open` (or from `settled_estimated` for a late response). A replay after a retry, a crash or recovery returns the stored result.
 - **Precedence of evidence:** actual usage from a response, then the estimate. A lower-precedence result never overwrites a higher one.
-- **Charge application.** On settlement the scope row moves `reserved_nusd` down by the reservation and `spent_nusd` up by the charge. `estimated_nusd` goes up for estimated charges and down again on correction.
+- **Charge application.** On settlement the scope row's `spent_nusd` goes up by the charge. `estimated_nusd` goes up for estimated charges and down again on correction.
 - **Unknown stays charged.** An unknown outcome never turns into available money on its own. It is released only by actual usage from a late response.
 
 ### 1.7 Retries are Harness-owned
 
 Both official Python SDKs retry by default: `DEFAULT_MAX_RETRIES = 2` in [anthropic-sdk-python](https://github.com/anthropics/anthropic-sdk-python/blob/main/src/anthropic/_constants.py) and in [openai-python](https://github.com/openai/openai-python/blob/main/src/openai/_constants.py). Adapters construct clients with `max_retries=0`, so no network attempt exists that the attempt record did not see.
 
-- Each network try is its own attempt (`attempt_no` increments, a new `attempt_id`, a new reservation). A retry after an unknown attempt reserves again while the first stays charged.
+- Each network try is its own attempt (`attempt_no` increments, a new `attempt_id`, a new `open` record). A retry after an unknown attempt opens again while the first stays charged at its worst case.
 - Retry policy per logical call: at most 3 attempts; exponential backoff with jitter.
 - **429.** A 429 is `released` (unbilled whitelist) and does not count against the unknown breaker. The Harness honours `retry-after` with bounded backoff: it waits `retry-after` when that is at most 60 s. A longer value, or a 429 without `retry-after`, fails the call without retry. The provider's spend-cap 429 never carries `retry-after` and is recognised by `error.details.error_code = enforced_spend_limit_reached` ([rate limits](https://platform.claude.com/docs/en/api/rate-limits)); it is counted as `kind="spend_cap"` and alerts (§6.4). When retries are exhausted the Run stops with stop reason `rate_limited`. Per-agent `max_concurrent_runs` bounds the load one agent can send.
 - **Unknown-outcome circuit breaker.** After 3 `settled_estimated` attempts within 5 minutes for the same provider, the Harness stops issuing calls to that provider for 10 minutes, raises `ao_budget_provider_breaker_open`, and parks work that needs the model rather than burning Budget on phantom charges during an outage.
@@ -231,23 +226,23 @@ Both official Python SDKs retry by default: `DEFAULT_MAX_RETRIES = 2` in [anthro
 
 ### 1.8 Provider keys and limits
 
-Each agent uses its own provider workspace or project key, delivered to its Harness as a secret by `ao deploy` and used over the broker tunnel (end-to-end TLS; the broker never sees prompts or the key). Rate and spend limits are set provider-side per workspace in the provider console. Those limits are the only protection between agents that share a provider account: there is no platform-level limiter, queue or fair-share, and no limiter configuration. `ao deploy` refuses two agents configured with the same provider key. A per-agent key also makes spend attributable in the provider's own usage views, which is how an operator checks a suspected leak (§3.8).
+Each agent uses its own provider workspace or project key, delivered to its Harness as a secret by `ao deploy` and used over the broker tunnel (end-to-end TLS; the broker never sees prompts or the key). A per-agent key gives two things: spend and rate attribution in the provider's own usage views, which is how an operator checks a suspected leak (§3.8), and per-workspace or per-project rate and spend limits set provider-side in the console. It does **not** isolate agents from one another at the organization level: organization-level limits are shared by every key under the account, so one agent's burst can throttle the others. There is no platform-level limiter, queue or fair-share, and no limiter configuration. `ao deploy` refuses two agents configured with the same provider key and, where the provider's API reveals a key's workspace or project, two agents on the same one.
 
-Aggregate demand at the stated workload is 2.3 calls a second on average across 20 agents (§1.12); the operator sizes each workspace's limits against its agent's share.
+Aggregate demand at the stated workload is 2.3 calls a second on average across 20 agents (§1.12). The operator sizes each workspace's limits against its agent's share and keeps the per-workspace limits summing below the organization limit, so that no agent can exhaust the organization's allowance for the others.
 
 ### 1.9 Dead owners, takeover and recovery
 
-With process-incarnation ownership (§0.2) the settlement of dead-owner reservations is part of the takeover transaction:
+With process-incarnation ownership (§0.2) the settlement of dead-owner attempts is part of the takeover transaction:
 
 1. A new incarnation registers.
-2. In the same transaction, every attempt of every earlier incarnation in `reserved` becomes `settled_estimated` at its reservation (or at the partial-observation bound, if the Harness recorded one), and the scope rows are adjusted.
+2. In the same transaction, every attempt of every earlier incarnation in `open` becomes `settled_estimated` at its worst case (or at the partial-observation bound, if the Harness recorded one), and the scope rows are adjusted. A call interrupted by a crash is therefore charged at its worst case during recovery.
 3. A clean shutdown first settles its own attempts, so a clean retire leaves no estimated charges.
 
-No timer and no expiry sweep exist. A stuck-but-alive incarnation keeps its reservations until a successor registers, which is the same event that fences it. Late responses from the old process are impossible after that, because it is fenced and cannot write; a late *provider* response to a lost connection never reaches anyone, so those charges stay estimated.
+No timer and no expiry sweep exist. A stuck-but-alive incarnation keeps its open attempts until a successor registers, which is the same event that fences it. Late responses from the old process are impossible after that, because it is fenced and cannot write; a late *provider* response to a lost connection never reaches anyone, so those charges stay estimated.
 
 ### 1.10 Embedding calls
 
-The embedding model has a `kind: embedding` row with `embedding_input` rates and `max_input_tokens`. An embedding attempt has no output, so `reserved = input_bound * rate`. Text beyond `max_input_tokens` is chunked or truncated deterministically before the bound is computed.
+The embedding model has a `kind: embedding` row with `embedding_input` rates and `max_input_tokens`. An embedding attempt has no output, so its worst case is its input tokens (at most `max_input_tokens`) times the rate. Text beyond `max_input_tokens` is chunked or truncated deterministically before the call.
 
 - Recall queries are charged to the Run (`embed_recall`); new-Fact embedding to the Memory job's scope (`embed_maintenance`).
 - **Backfill** after enabling the semantic channel or switching embedding models is charged to its job scope (`embed_backfill`). The semantic channel stays off until backfill completes; `/status` and `ao_memory_channel_enabled{channel="semantic"}` show it.
@@ -257,9 +252,9 @@ The embedding model has a `kind: embedding` row with `embedding_input` rates and
 
 | Failure | Behaviour |
 |---|---|
-| Data service unreachable at reserve time | No call is sent. The Run pauses within the outage window (§2.6). A call is never sent without a durable reservation |
+| Data service unreachable when opening an attempt | No call is sent. The Run pauses within the outage window (§2.6). A call is never sent without a durable `open` attempt |
 | Data service unreachable at settle time | The Harness holds the settlement in memory and retries with the same idempotency key within the window. If the Harness dies first, recovery settles the attempt as estimated |
-| Reservation succeeded, process killed before sending | Settled as estimated on takeover |
+| Attempt opened, process killed before sending | Settled as estimated at its worst case on takeover |
 | Provider returns usage inconsistent with the bound | `ao_budget_bound_violation_total`, charge actual, alert |
 | Price table replaced mid-Run | New version affects new attempts only; open attempts keep theirs |
 | Clock change | All timestamps come from the database clock (TD-16) |
@@ -285,16 +280,16 @@ Derived values are arithmetic on the stated ones; anything depending on call lat
 | Session bytes per agent per day | 25 to 250 MB | 500 Runs x the 50 to 500 KB per Run in requirements §2 |
 | Session bytes per platform per year | 0.18 to 1.8 TB | 20 agents x the above x 365; viewer payloads (§6.8) come on top |
 
-**Default `run.max_cost_usd` is $1.00.** It must let a normal Run finish and still pass the reservation at its last call. The arithmetic, at the worked example's prices and prompt size (§1.5):
+**Default `run.max_cost_usd` is $1.00.** A Run stops when its spend reaches the limit, so the limit sits above what a normal Run needs, and the most a Run can be charged is the limit plus one call's worst case. The arithmetic, at the worked example's prices and prompt cap (§1.5):
 
 | Term | Value |
 |---|---|
 | Mean Run | $0.21 |
-| 3 x mean Run (headroom for long Runs) | $0.63 |
-| One worst-case reservation: 60,000 input tokens x 2,500 nano-USD | $0.150 |
+| Default limit (about 4.8 x the mean Run, so long Runs finish) | **$1.00** |
+| One call's worst case: 60,000 prompt tokens x 2,500 nano-USD | $0.150 |
 | plus `call.max_output_tokens` 8,192 x 10,000 nano-USD | $0.082 |
-| Worst-case reservation | $0.232 |
-| 3 x mean Run + one worst-case reservation | about $0.86, rounded up to **$1.00** |
+| One call's worst case | $0.232 |
+| Most a Run can be charged: limit plus one call's worst case | **below $1.232** |
 
 Other defaults: `run.max_turns: 40` (twice the mean number of calls); `run.max_minutes: 30`; `call.max_output_tokens: 8192`; `budgets.memory.job_max_cost_usd: 0.25`. They are example defaults the operator tunes.
 
@@ -302,7 +297,7 @@ Other defaults: `run.max_turns: 40` (twice the mean number of calls); `run.max_m
 
 ### 1.13 Later: daily Budget
 
-Not in v1, built when an operator asks for a daily cap: an agent-day scope per local day in the agent's time zone, reserved atomically with the Run scope; day-boundary rules (an attempt keeps the day of its reservation); the Memory-upkeep floor with its release time and temporary boost; reconciliation of estimated charges against the provider's usage report (needs an Admin key and the per-agent keys of §1.8; the report aggregates by bucket, model and key, not per request); the restore rule that zeroes the restored day's remaining Budget; and the daily metrics and alerts. v1 carries no `local_day`, no `timezone` and no daily metric.
+Not in v1, built when an operator asks for a daily cap: an agent-day scope per local day in the agent's time zone, charged atomically with the Run scope; **per-call reservation** (holding a call's worst case against the scope before it starts, with `max_tokens` derived from the remaining Budget), which is what makes a daily cap hard instead of overshooting by a call; day-boundary rules (an attempt keeps the day it opened in); the Memory-upkeep floor with its release time and temporary boost; reconciliation of estimated charges against the provider's usage report (needs an Admin key and the per-agent keys of §1.8; the report aggregates by bucket, model and key, not per request); the restore rule that zeroes the restored day's remaining Budget; and the daily metrics and alerts. v1 carries no `local_day`, no `timezone` and no daily metric.
 
 ## 2. Migrations and upgrades
 
@@ -360,7 +355,7 @@ A data-service restart during an upgrade is seconds long. The Harness treats any
 
 | Phase | Duration | Harness behaviour |
 |---|---|---|
-| `paused` | Up to `outage_window` (default 15 minutes) | No new claims, no new model attempts (none can be reserved), no new tool calls. Tool calls already running finish. Their journal completions and settlements are held in memory and retried with their original idempotency keys. The Run's wall-clock Budget is paused. Readiness reports `degraded` (§6.9) |
+| `paused` | Up to `outage_window` (default 15 minutes) | No new claims, no new model attempts (none can be opened), no new tool calls. Tool calls already running finish. Their journal completions and settlements are held in memory and retried with their original idempotency keys. The Run's wall-clock Budget is paused. Readiness reports `degraded` (§6.9) |
 | `abandoned` | After the window | Runs stop with stop reason `data_unavailable`; remaining tool subprocesses are killed (process group), so their calls become `unknown` at recovery. The Harness stays up and registered and retries registration with backoff; it does not exit |
 | `resumed` | When the service returns | The Harness re-exchanges its credential (tokens do not survive a data-service restart, below), checks that its incarnation is still current, posts held completions, and resumes through the normal recovery path |
 
@@ -452,7 +447,7 @@ agent_credentials(
 
 auth_events(id, at, credential_id null, incarnation_id null, source text, result text,
             -- issued | denied_unknown | denied_revoked | denied_expired | rate_limited
-            token_jti null, token_exp null, prev_hash, hash);       -- chained into the audit log
+            token_jti null, token_exp null);                        -- append-only
 ```
 
 - **Generation.** `ao deploy` creates the secret with 256 random bits and stores only its SHA-256. A secret with this entropy needs no slow hash.
@@ -460,14 +455,14 @@ auth_events(id, at, credential_id null, incarnation_id null, source text, result
 - **Bound to the credential, checked per request.** Every request verifies signature and expiry, then looks up `cid` in the in-memory credential table and requires state `active` or `retiring` and an unchanged `gen` and `rg`. The table is the single process's own cache of `agent_credentials` and is updated synchronously by the same operations that change a credential, so revocation takes effect on the next request, with no cache delay. This holds for the Kubernetes provider later: the token binds to the workload identity's revocation generation.
 - **Revocation.** `ao secret revoke <credential_id> --reason …` (operator API): state becomes `revoked` in the same transaction as the audit row, and **before it returns, the event is written to the security ledger outside the database** ([data-platform.md §5](data-platform.md)), so a restore cannot resurrect the credential. All its tokens fail on their next request with 401 `credential_revoked`. A Harness holding a revoked credential cannot continue; revoke it only after the replacement is distributed, except under compromise.
 - **Rotation with overlap.** `ao secret rotate`: create credential B as `pending`; `ao deploy` delivers it (recreating the Harness container with the new secret file); on B's first successful exchange B becomes `active` and A becomes `retiring` with `not_after = now + overlap` (default 24 hours); A turns `revoked` when `not_after` passes (evaluated at request time, so no timer). Both are accepted during the overlap only.
-- **Audit.** Every exchange, success or failure, is an `auth_events` row chained into the append-only audit log (requirements §4 asks for tamper evidence). Steady state is about 100 exchanges a day per agent.
+- **Audit.** Every exchange, success or failure, is an append-only `auth_events` row; the rows are not hash-chained (only the security ledger outside the databases is, [data-platform.md §5](data-platform.md)). Steady state is about 100 exchanges a day per agent.
 - **Rate limits.** At most 10 failed exchanges per minute per source, and 60 successful exchanges per credential per hour; beyond that, `rate_limited` and `ao_auth_denied_total{reason}` alerts. A normal Harness exchanges about 4 times an hour.
 - **Identity of the process.** The incarnation id is minted by the data service at registration (not self-declared), as §0.2 assumes.
 - **Operator principals and service credentials** are separate kinds with different rules (§3.6a).
 
 ### 3.6a Operator principals and service credentials
 
-The credential kinds (`runtime`, `operator`, `service`, `relay`, `internal`), who holds each and what it may hold are in the one table of [data-platform.md §3.1](data-platform.md#31-credential-kinds-and-listeners). The rules operations enforces on them:
+The credential kinds (`runtime`, `operator`, `service`, `internal`), who holds each and what it may hold are in the one table of [data-platform.md §3.1](data-platform.md#31-credential-kinds-and-listeners). The rules operations enforces on them:
 
 ```sql
 operator_principals(principal_id uuid primary key, display_name text, idp_subject text null,
@@ -478,19 +473,18 @@ principal_grants(principal_id uuid, role text,           -- viewer | approver | 
 service_credentials(credential_id uuid primary key references agent_credentials,
                     name text, rights text[], agent_scope text[], owner_principal_id uuid);
 operator_events(id, at, principal_id null, credential_id null, auth_method text, session_id text null,
-                action text, agent text null, target text null, result text,
-                prev_hash, hash);                        -- chained into the audit log
+                action text, agent text null, target text null, result text);   -- append-only
 ```
 
 The credential registry, the principal tables and `operator_events` are platform-level tables in `ao_control` (data-platform.md §4.2).
 
-1. **Individuals only.** `ao operator add --name … --role …` creates one principal per person. Shared and group principals do not exist. Every approval, denial, redaction, deletion, erasure, tool declaration, secret operation and view records `principal_id`, `auth_method` and the session. Operator tokens are short-lived: a browser session of at most 8 hours, API tokens of 15 minutes, obtained with `ao operator login` and a per-person token. SSO (OIDC login against an identity provider) is Later.
+1. **Individuals only.** `ao operator add --name … --role …` creates one principal per person. Shared and group principals do not exist. Every approval, denial, redaction, deletion, erasure, tool declaration, secret operation and view records `principal_id`, `auth_method` and the session. Operator tokens come from `ao login` and last 8 hours, which is also the viewer's browser-session limit; the 15-minute access tokens of §3.6 are issued within them. Principals and roles are created and changed with `ao operator add|disable|grant`, which need `admin`; a non-admin token cannot change roles ([orchestration-and-operators.md §8.1](orchestration-and-operators.md#81-principals-and-tokens) owns the commands and token handling). SSO (OIDC login against an identity provider) is Later.
 2. **Three fixed roles:** `viewer`, `approver`, `admin` ([orchestration-and-operators.md §8.2](orchestration-and-operators.md#82-rights-and-roles) lists the rights of each). There are no custom roles and no parameterised rights. `viewer` covers the run viewer (§6.8) and status. Erasure requires `admin`, and the platform-level rights listed in data-platform.md belong to `admin`. Each grant carries an `agent_scope`; a principal outside an agent's scope receives 404 for it.
-3. **Service credentials can never approve.** This is enforced in code, not configuration. Human-only capabilities are issued only on `operator` tokens, plus the bounded relayed allow-once `approve` and `answer` of a `relay` that names a mapped person. Creating a service credential with a human-only right is rejected, and a request with a service or runtime token on a human-only route returns 403 `principal_required` and is audited. No administrator setting changes this. Service credentials cannot approve, deny, answer, redact, delete, erase, register a callback, declare tools, administer secrets, or use the viewer.
-4. **Relayed approvals.** A `relay` may carry an end user's identity and relay allow-once decisions and answers within its bound ([orchestration-and-operators.md §8, §9.3](orchestration-and-operators.md#9-human-requests-approval-and-question)); the approver recorded is the mapped person with the relay as `via`. "Always allow" is a direct `admin` call. An orchestrator without a relay credential can only notify and link to the data service, where the person authenticates as themselves and the request is rendered from the stored Session entry.
-5. **Lifecycle.** A principal is `active` or `disabled`. Disabling takes effect on the next request (the data service keeps the same in-memory table as §3.6) and ends its sessions. Offboarding is: disable, then review `operator_events`. Service credentials follow the §3.6 states, are created by an admin, and are rotated at least every 180 days.
-6. **Audit.** Every principal action, denial included, is a chained `operator_events` row. Viewer reads are audited before they are served (§6.8).
-7. **Orchestrator credentials.** One `service` credential per integration with the smallest scope; separate credentials for intake and for result retrieval, so a routing credential cannot do both. Content crossing agents travels as an `attested_result` part that the data service resolves itself from the stored Result ([orchestration-and-operators.md §6](orchestration-and-operators.md#6-trust-across-agents)), so the orchestrator credential cannot alter it.
+3. **Service credentials can never approve.** This is enforced in code, not configuration. Human-only capabilities are issued only on `operator` tokens. Creating a service credential with a human-only right is rejected, and a request with a service or runtime token on a human-only route returns 403 `principal_required` and is audited. No administrator setting changes this. Service credentials cannot approve, deny, answer, redact, delete, erase, register a callback, declare tools, administer secrets, or use the viewer.
+4. **Approvals are by people.** Approve and answer are `operator`-token routes: `ao approve`, `ao answer` or the viewer. There is no relay and no third-party approval path. The orchestrator receives a `human_request.opened` event, delivered like other events, and may post a notice with the viewer link; the person authenticates at the data service as themselves and the request is rendered from the stored Session entry ([orchestration-and-operators.md §9](orchestration-and-operators.md#9-human-requests-approval-and-question)). "Always allow" is a direct `admin` call.
+5. **Lifecycle.** A principal is `active` or `disabled`. Disabling takes effect on the next request (the data service keeps the same in-memory table as §3.6) and ends its sessions. Offboarding is: disable, then review `operator_events`. Service credentials follow the §3.6 states, are created by an admin, and are rotated at least every 90 days.
+6. **Audit.** Every principal action, denial included, is an append-only `operator_events` row (not hash-chained; only the security ledger outside the databases is, [data-platform.md §5](data-platform.md)). Viewer reads are audited before they are served (§6.8).
+7. **Orchestrator credentials.** One `service` credential per integration with the smallest scope; separate credentials for intake and for result retrieval, so a routing credential cannot do both. A `service` credential has a fixed trust ceiling of `external`: one agent's Result reaches the next as ordinary external content ([orchestration-and-operators.md §6](orchestration-and-operators.md)), and nothing an orchestrator carries can raise trust.
 
 ### 3.7 Secret inventory (what `ao deploy` creates and who holds it)
 
@@ -503,8 +497,8 @@ The credential registry, the principal tables and `operator_events` are platform
 | Callback signing secrets | `ao callbacks create` | `broker` (delivery module) | Docker secret | `ao callbacks rotate`, 24 h overlap | Deliveries fail 401 until the receiver is updated |
 | Callback header credentials | Operator | `broker` | Records in `egress.yaml` | Per receiver | Delivery fails |
 | Artefact-link HMAC key | `ao deploy` | Data service (verifies) and `broker` delivery module (signs) | Docker secret | Freely (links live 15 minutes) | Outstanding links stop verifying |
-| Operator principal credentials | Identity provider, or `ao operator add` | Individual operators | Identity provider; in local mode a per-person token the operator keeps | Per identity-provider policy; local tokens 90 days | Principal disabled; sessions end |
-| `service` and `relay` credentials | An administrator | The integration | Operator-held | At most 180 days | The integration loses access; a service credential could not approve in any case, and a relay only within its bound |
+| Operator principal credentials | `ao operator add`; the person signs in with `ao login` | Individual operators | The operator's keychain or a `0600` file ([orchestration-and-operators.md §8.1](orchestration-and-operators.md#81-principals-and-tokens)) | Operator tokens expire after 8 hours | Principal disabled; sessions end |
+| `service` credentials | An administrator | The integration | Operator-held | At most 90 days | The integration loses access; a service credential could not approve in any case |
 | Postgres owner and runtime passwords (per agent) | `ao deploy` | `ao-data migrate`, data service | Docker secrets; `scram-sha-256` | `ALTER ROLE … PASSWORD` plus recreate | Service or migration cannot connect |
 | Ledger key and other platform key material | See [data-platform.md §4.4](data-platform.md) | | | | |
 | TLS certificates and keys (only on hops that cross hosts, §3.2) | Operator | The process that serves them | Docker or Kubernetes secrets | Operator policy (§3.4) | Connection fails |
@@ -609,7 +603,7 @@ tools:
 ```
 
 - **Key.** A declaration matches a tool by `(name, definition_hash)`.
-- **Undeclared.** A tool with no matching declaration is treated as `external` with `egress: true`; §5.5 makes the default stricter.
+- **Undeclared.** A tool with no matching declaration is withheld from the model (§5.5).
 - Outcome reports and Channel deliveries to recipients outside the deployment are egress by definition; they are declared in the delivery policy, and the schema above is what the policy engine consumes for tools.
 
 ### 5.3 Definition hash
@@ -624,11 +618,11 @@ taken from the tool's registration, with absent fields omitted. These are the fi
 
 ### 5.4 Runtime handling
 
-At Harness start the Harness registers its tools and computes hashes. For each tool: a matching declaration is used; none applies §5.5. A tool's definition does not change while the process runs. A parked approval for a call whose tool hash differs from the one approved is invalidated on resume.
+At Harness start the Harness registers its tools and computes hashes. For each tool: a matching declaration is used; a tool with none is withheld (§5.5). A tool's definition does not change while the process runs. A parked approval for a call whose tool hash differs from the one approved is invalidated on resume.
 
 ### 5.5 Undeclared tools
 
-Undeclared tools are **withheld from the model by default**. The setting is `tools.undeclared: withhold | ask`; the default `withhold` is stricter than "external plus egress" since the model never sees the tool, so it can create no Human request. `ask` makes an undeclared tool callable with external-class approval, bound by the call's hash.
+A tool must be declared to be offered to the model. An undeclared tool is always withheld: the model never sees it, so it can create no Human request, and there is no setting that offers it. An effect needs a canonical operation that the broker can derive from the declaration, so an undeclared tool has nothing an approval could bind ([trust-and-egress.md §2](trust-and-egress.md)).
 
 ### 5.6 Changing a declaration
 
@@ -696,7 +690,7 @@ Every metric this specification defines is named `ao_…` in Prometheus form; th
 | `ao_budget_charged_usd_total` | counter | `purpose` | data | Charged spend, estimated charges included |
 | `ao_budget_estimated_usd_total` | counter | `purpose` | data | Portion charged as estimated (unknown outcomes) |
 | `ao_budget_attempts_total` | counter | `purpose`, `state` | data | Attempts by terminal state |
-| `ao_budget_refusals_total` | counter | `reason` exhausted, unpriced_model, bound_unproven, input_bound_unavailable | data | Refused reservations |
+| `ao_budget_refusals_total` | counter | `reason` exhausted, unpriced_model, bound_unproven | data | Refused attempts |
 | `ao_budget_bound_violation_total`, `ao_budget_price_mismatch_total` | counter | | data | §1.5, §1.2 |
 | `ao_budget_provider_breaker_open` | gauge | `provider` | harness | §1.7 |
 | `ao_provider_429_total` | counter | `provider`, `kind` rate, spend_cap | harness | Provider 429 responses (§1.7) |
@@ -723,7 +717,7 @@ Every metric this specification defines is named `ao_…` in Prometheus form; th
 | `ao_volume_free_ratio`, `ao_db_bytes`, `ao_blob_bytes` | gauge | `volume`, `kind` | data | Space (workspace and blobs measured by the data service and the Harness) |
 | `ao_tls_certificate_not_after_timestamp_seconds` | gauge | `role`, `subject` | all | §3.5 |
 | `ao_auth_denied_total` | counter | `reason` | data | §3.6 |
-| `ao_tools{state}`, `ao_tool_declaration_drift_total` | gauge, counter | `tool`, `state` declared, undeclared, withheld, drifted | harness | §5 |
+| `ao_tools{state}`, `ao_tool_declaration_drift_total` | gauge, counter | `tool`, `state` declared, withheld, drifted | harness | §5 |
 | `ao_scrub_hits_total` | counter | `rule`, `point`, `action` redact, flag | harness, data | §4 |
 | `ao_telemetry_profile{profile}` | gauge | `profile` metadata, reference | harness | 1 for the active profile |
 | `ao_telemetry_dropped_total` | counter | `signal`, `reason` | harness | Spans or batches dropped (queue full, oversize) |
@@ -829,7 +823,7 @@ groups:
 
 `AoHumanRequestExpiredDeny` is paired with a **notification, not only a metric**: the data service, in the same transaction that applies the expiry deny, writes an `alert` delivery to the operator recipients in the outbox (the parked Run's tool call is denied and the Run continues on the denial).
 
-**Memory backlog.** The backlog is pending extraction and consolidation jobs. The data service tracks `backlog_over_threshold_since` (set when `pending_jobs > threshold` or the oldest job is older than `max_age`; cleared when both are below), and `ao_memory_backlog_over_threshold_seconds` is exported. The alert fires when it exceeds 24 hours; `/status` shows `memory: degraded`. Nothing spends automatically and jobs are never dropped (nothing is deleted automatically, ADR-0015). Job order is extraction first, then consolidation, then backfill. A job whose reservation is refused by its `job` scope (§1.1) stays pending and counts in the backlog.
+**Memory backlog.** The backlog is pending extraction and consolidation jobs. The data service tracks `backlog_over_threshold_since` (set when `pending_jobs > threshold` or the oldest job is older than `max_age`; cleared when both are below), and `ao_memory_backlog_over_threshold_seconds` is exported. The alert fires when it exceeds 24 hours; `/status` shows `memory: degraded`. Nothing spends automatically and jobs are never dropped (nothing is deleted automatically, ADR-0015). Job order is extraction first, then consolidation, then backfill. A job whose attempt is refused by its `job` scope (§1.1) stays pending and counts in the backlog.
 
 ### 6.5 The two profiles
 
@@ -887,16 +881,16 @@ attempt_payloads(attempt_id uuid primary key references attempts,
   adapter_version text, render_version text);
 ```
 
-- **Request.** The canonical request is the adapter's request object (model, system prompt, tool definitions, messages, `max_tokens` as granted, thinking settings, cache-control markers) serialised with JCS ([RFC 8785](https://www.rfc-editor.org/rfc/rfc8785.html)); `request_sha256` is its hash. The content was already scrubbed at ingestion and on model output (§4.2), so the viewer shows what the model saw, not raw known secrets.
+- **Request.** The canonical request is the adapter's request object (model, system prompt, tool definitions, messages, `max_tokens` as sent, thinking settings, cache-control markers) serialised with JCS ([RFC 8785](https://www.rfc-editor.org/rfc/rfc8785.html)); `request_sha256` is its hash. The content was already scrubbed at ingestion and on model output (§4.2), so the viewer shows what the model saw, not raw known secrets.
 - **Manifest, not copies.** `request_manifest` lists segments by reference to Session entries (entry id plus how the Context policy rendered it: as is, tool result cleared, compaction summary) and to blobs, plus the parameters. Consecutive calls of a Run share a prefix, so a manifest is stored as a delta (`base_attempt_id`, `keep_prefix`, appended segments), with a full manifest at the start of a Run and after each compaction or Context reset, and at least every 20 attempts. The viewer renders from the entries, so an **erased or redacted entry shows as erased** and the page never holds a second copy of content that erasure must chase. After rendering, the viewer re-hashes the reconstructed request: a mismatch explained by redacted or erased entries is displayed as such; any other mismatch increments `ao_viewer_integrity_mismatch_total` and is shown as an integrity warning. A blob that a restore reported missing renders as missing (data-platform.md §5).
 - **Response.** The assembled provider message (content blocks including thinking blocks as returned), stop reason, usage and request id. Raw server-sent events are not kept. A failed or unknown attempt has a request and its state but no response.
 - **Size** `[INFERENCE]`: new bytes per call are the response, the appended segments (the Session's own growth) and a manifest delta of about 0.3 to 1 KB, so manifests cost about 3 to 10 MB a day per agent at 10,000 calls. The load test measures it. Retention follows the Session; deleting a Session deletes its payload rows and releases the blobs for garbage collection. Payload rows and the blobs they reference are covered by the backup of [data-platform.md §5](data-platform.md) and counted in the per-agent byte quotas ([data-platform.md §2.4](data-platform.md)).
 
-**The page.** Run header (agent, Work item, Trigger source, trust level, Outcome, config version, Budget used, segments). Then per segment and turn, per attempt: state (`reserved`, `settled`, `settled_estimated`, `settled_actual`, `released`), model requested and served, price version, `max_tokens` requested and granted, thinking settings, latency, usage by type, charged amount and whether it is estimated, stop reason, provider request id. The request is shown as the messages new since the previous call, with an expander for the full request; the response blocks follow; tool calls link to their journal entries and approval records. Parked periods appear as gaps between segments with the Human request linked.
+**The page.** Run header (agent, Work item, Trigger source, trust level, Outcome, config version, Budget used, segments). Then per segment and turn, per attempt: state (`open`, `settled`, `settled_estimated`, `settled_actual`, `released`), model requested and served, price version, `max_tokens` sent, thinking settings, latency, usage by type, charged amount and whether it is estimated, stop reason, provider request id. The request is shown as the messages new since the previous call, with an expander for the full request; the response blocks follow; tool calls link to their journal entries and approval records. Parked periods appear as gaps between segments with the Human request linked.
 
 **Authentication and authorisation.** A principal token (§3.6a) with role `viewer` or above whose `agent_scope` includes the Run's agent. Agent and service credentials get 403 `principal_required`. A Run outside the principal's scope, or one that does not exist, gets 404, so existence is not disclosed. The browser session cookie is `HttpOnly; Secure; SameSite=Strict`; tokens are never accepted in a query string. The route is served only on the operator API listener ([data-platform.md §3](data-platform.md)), never on one the Harness can reach. The run directory that maps `run_id` to an agent is platform-level state in `ao_control`; `?agent=` is the fallback when it is absent.
 
-**Audit.** Every request is appended to the chained audit log **before** any content is returned; if the append fails, the response is 503 and nothing is shown (`result = audit_failed`). Fields: time, principal, `auth_method`, session id, agent, `run_id`, `attempt_id` when given, the parts viewed (page, request, response, download), bytes returned, source address, a hash of the user agent, and the result (`ok`, `denied`, `not_found`, `rate_limited`). Denied requests are audited too. Per principal: at most 60 page views and 20 full-payload downloads a minute. `ao audit viewer --principal … --since …` lists views; an unusual volume is a review item, not a metric label (principals are not metric labels).
+**Audit.** Every request is appended to `operator_events` **before** any content is returned; if the append fails, the response is 503 and nothing is shown (`result = audit_failed`). Fields: time, principal, `auth_method`, session id, agent, `run_id`, `attempt_id` when given, the parts viewed (page, request, response, download), bytes returned, source address, a hash of the user agent, and the result (`ok`, `denied`, `not_found`, `rate_limited`). Denied requests are audited too. Per principal: at most 60 page views and 20 full-payload downloads a minute. `ao audit viewer --principal … --since …` lists views; an unusual volume is a review item, not a metric label (principals are not metric labels).
 
 **Rendering is hostile-content safe.** Run content is attacker-influenced and operators read it. The page is server-rendered with no scripts and uses `<details>` for expanders. Content is HTML-escaped and shown as text; it is never interpreted as Markdown or HTML, links in it are not made clickable, and nothing in it is fetched. Headers: `Content-Security-Policy: default-src 'none'; style-src 'self'; img-src 'none'; frame-ancestors 'none'`, `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, `Cache-Control: no-store`. Limits: a page is at most 2 MiB, one message is rendered up to 64 KiB with a download link for the rest, and downloads are attachments of type `application/json`.
 
@@ -938,7 +932,7 @@ Owned by [data-platform.md](data-platform.md) (§5 backup and restore, §2 resou
 | `ao tools diff` | Field diff between a declared and a registered tool definition | 5 |
 | `ao scrub test` | Check rules against a sample, per mode | 4 |
 | `ao inspect` | CLI over the viewer's operator API (§6.8); needs a principal login | 6 |
-| `ao operator add`, `ao operator disable`, `ao operator grant` | Operator principals | 3 |
+| `ao operator add`, `ao operator disable`, `ao operator grant` | Operator principals; each needs `admin` ([orchestration-and-operators.md §8.1](orchestration-and-operators.md#81-principals-and-tokens)) | 3 |
 | `ao audit viewer` | List viewer reads by principal and time | 6 |
 | `ao-harness health` | Compose healthcheck: read the local state file, exit 0 or 1 | 6.9 |
 
@@ -957,8 +951,6 @@ budgets:
     retry: { max_attempts: 3 }
     breaker: { unknown_attempts: 3, within: 5m, pause: 10m }
 cache: { ttl: 5m }                            # per source overridable; 1h doubles the write price
-tools:
-  undeclared: withhold                        # or ask
 lifecycle: { outage_window: 15m }             # shutdown timeout: execution.md
 telemetry:
   profile: metadata                           # metadata | reference
@@ -970,7 +962,7 @@ scrub: { entropy: off }                       # off | keyed_only
 
 ### 8.3 Roadmap placement
 
-[docs/roadmap.md](../roadmap.md) places the work. This specification assumes the following exists when the first Compose stack runs (M1): the `ao deploy` core (secrets, database provisioning, `migrate`, price-table loading), attempt records and per-Run reservations, `attempt_payloads` manifests (stored from the start; the viewer page itself can follow), the `metadata` profile, scrubbing P1 to P3, `schema_migrations` headers, and `ao-harness health`. Tool declarations belong with M4. Operations hardening (M7): the run viewer, the `reference` profile, rotation commands, alert rules and the rollout tests of §2.10.
+[docs/roadmap.md](../roadmap.md) places the work. This specification assumes the following exists when the first Compose stack runs (M1): the `ao deploy` core (secrets, database provisioning, `migrate`, price-table loading), attempt records and per-Run charging at settlement with the stop rule, `attempt_payloads` manifests (stored from the start; the viewer page itself can follow), the `metadata` profile, scrubbing P1 to P3, `schema_migrations` headers, and `ao-harness health`. Tool declarations belong with M4. Operations hardening (M7): the run viewer, the `reference` profile, rotation commands, alert rules and the rollout tests of §2.10.
 
 ## 9. Unverified items
 
@@ -982,6 +974,7 @@ For the M0.5 spike or implementation, each with the milestone that resolves it:
 | Whether a replaced bind-mounted secret file is visible to a running container | §3.3 | M7 (rotation tests) |
 | Statements verified against PostgreSQL 18 hold on 19 | §2.9 | M0.5 (major-version choice) |
 | Clickable trace links in the chosen backend | §6.8 | M7 |
+| Which providers' APIs reveal a key's workspace or project, so `ao deploy` can refuse two agents on one | §1.8 | M1 (provider adapter tests) |
 
 ## 10. Open
 

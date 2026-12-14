@@ -36,7 +36,7 @@ Decisions this document relies on that are taken elsewhere are listed in [§0.2]
 | Intake | Triggers come only from the orchestrator (through the data service's intake listener) and from `ao run`; Slack, GitHub and email are the orchestrator's business. Per-credential trust ceilings apply |
 | Delivery | Outbound deliveries run as a separately scheduled module in the broker process |
 | Transport | Identity by token exchange. No internal certificate authority on a single-host Compose deployment; TLS on every connection that crosses a host boundary ([§4.7](#47-transport-security)) |
-| Erasure | Complete inside the platform: every agent's database, blobs and workspace files, found by the subject index and a complete scan across every agent, operator-reviewed |
+| Erasure | Complete inside the platform: every agent's database and blobs, found by the subject index and a complete scan across every agent, operator-reviewed; every area copy of each affected agent is reset and its retained scratch deleted |
 | Document store | Applications get a scoped per-agent document store instead of server-side plugins |
 | Capacity | Per agent: up to 500 Runs a day, 10k model calls a day, 4 concurrent Runs, bursts of 10 Triggers a second; up to 20 agents per platform |
 | Broker | The credential broker and the egress proxy are one component, the **broker** ([trust-and-egress.md §5](trust-and-egress.md#5-the-egress-broker)); this document places it ([§1](#1-topology)) |
@@ -46,7 +46,7 @@ Decisions this document relies on that are taken elsewhere are listed in [§0.2]
 | Decision | Where it lives | Used here |
 |---|---|---|
 | Trust is stamped at intake and capped by a **ceiling** per credential; a Run carries an **Exposure**; gating is at sinks | [trust-and-egress.md §1, §2, §4](trust-and-egress.md#1-provenance-model) | §3.4, §4.3 |
-| Trust across agents: an `attested_result` Trigger part names `{agent, result_id}`; the data service resolves the stored Result's trust and content; the receiver takes the minimum of that trust and the submitting credential's ceiling | [orchestration-and-operators.md §6](orchestration-and-operators.md#6-trust-across-agents), [trust-and-egress.md §4](trust-and-egress.md#4-trust-across-agents) | §3.4 |
+| Trust across agents: orchestrator (`service`) credentials have a fixed ceiling of `external`; one agent's Result reaches the next as ordinary external content; intake reads no other agent's database | [trust-and-egress.md §4](trust-and-egress.md#4-trust-across-agents), [orchestration-and-operators.md §6](orchestration-and-operators.md#6-trust-across-agents) | §3.4 |
 | One broker is the only network route of tool runners, with a tunnel listener for Harnesses | [trust-and-egress.md §5](trust-and-egress.md#5-the-egress-broker) | §1.1, §1.3, §3.1 |
 | The orchestrator contract (correlation IDs, one Result each, Standard Webhooks, lookup, artefact links) and the operator principal model | [orchestration-and-operators.md](orchestration-and-operators.md) | §3, §4 |
 | Build order: the platform subset of M1, delivery in M2, backup, restore and ledger in M7 | [roadmap.md](../roadmap.md), [§1.7](#17-build-order) | §1.7 |
@@ -56,11 +56,11 @@ Decisions this document relies on that are taken elsewhere are listed in [§0.2]
 | Term | Meaning |
 |---|---|
 | **Platform** | The shared Data layer deployment: `data-service`, `broker`, `postgres`, the ledger volume and the backup target. Per-agent Harnesses and tool-runner slots are not part of it. It is owned by a platform operator, not by any agent repository |
-| **Control database** | `ao_control`, a database in the same Postgres. Holds the agent registry, agent networks, credentials, principals, quotas, heavy-job slots and the recorded timeline. Holds no agent content |
+| **Control database** | `ao_control`, a database in the same Postgres. Holds the agent registry (with each agent's `dataset_epoch`), agent networks, credentials, principals, quotas, heavy-job slots and the recorded timeline and Postgres major (`platform_state`). Holds no agent content |
 | **Agent database** | `agent_<id>`: everything one agent persists (Sessions, Work items, journal, Memory, outbox, document store). No `agent_id` column |
 | **Ledger** | The append-only, hash-chained record of erasures and security events, outside the databases, that survives a restore (§5.4) |
 | **Recovery mode** | The fail-closed state an agent is in after a restore or import until an operator opens it (§5.6) |
-| **Generation** | The current Postgres timeline ID, read with `pg_control_checkpoint()`; Result cursors are `(generation, seq)` (§5.3). It is not stored in any database, so a restore cannot roll it back |
+| **Cursor generation** | The pair `(timeline, dataset_epoch)`, written `<timeline>.<epoch>` (a cursor is `<timeline>.<epoch>:<seq>`). `timeline` is the Postgres timeline ID, read after a forced `CHECKPOINT`; it is not stored in any database, so a restore cannot roll it back. `dataset_epoch` is a per-agent counter in `ao_control`, bumped by every per-agent import, every fleet restore and the major-upgrade procedure ([§5.3](#53-restore-procedure-fleet-to-a-point-in-time), [§5.7](#57-restoring-one-agent-logical-export-and-import), [§5.10](#510-postgres-major-upgrade)). Result cursors are `(generation, seq)`; a cursor whose generation is `!=` the current one is stale |
 
 ### 0.4 Capacity this design is sized for
 
@@ -68,7 +68,7 @@ Per agent: 500 Runs a day, 10,000 model calls a day, up to 4 concurrent Runs, bu
 
 | Quantity | Arithmetic | Result |
 |---|---|---|
-| Domain transactions per agent | 10,000 calls × about 4 (reserve, settle, append, journal) + 500 Runs × about 20 (claim, entries, complete, outbox) | about 50,000 a day, 0.6/s average |
+| Domain transactions per agent | 10,000 calls × about 3 (settle, append, journal) + 500 Runs × about 20 (claim, entries, complete, outbox) | about 40,000 a day, 0.5/s average |
 | Peak transactions per agent | 10 Triggers/s intake + 4 Runs × about 5/s | about 30/s |
 | Peak server-connection time, all 20 agents at once | 20 × 30/s × about 5 ms | about 3 connections busy; 120 are allocated for burst and for slow statements (vector search is bounded at 800 ms, MEM-4.4) |
 | Session text | 500 Runs × 50–500 KB (requirements item 2) | 25–250 MB/day/agent |
@@ -131,7 +131,7 @@ Compose now, CloudNativePG later: a Deployment per stateless component, a `Clust
 
 ### 1.2 Who owns the platform
 
-The platform is **its own deployable unit**, kept in this repository under `deploy/platform/` until it is split out. A template-derived agent repository (ADR-0002) contains `agent/`, `agent.yaml`, `grants.yaml` and a compose fragment for its Harness and tool-runner slots; it **starts no Postgres and no data service**. Its compose file attaches to the platform's external networks, and `ao deploy` registers the agent with the platform ([§1.4](#14-provisioning-by-ao-deploy)). One platform operator owns the server's upgrades, extensions, backups, quotas and alerts; the ownership table is [§2.7](#27-alerts-and-who-owns-them). A pgvector or major-version upgrade is one event for the platform, announced by `ao deploy --plan` against every registered agent (operations R-G8).
+The platform is **its own deployable unit**, kept in this repository under `deploy/platform/` until it is split out. A template-derived agent repository (ADR-0002) contains `agent/`, `agent.yaml`, `grants.yaml` and a compose fragment for its Harness and tool-runner slots; it **starts no Postgres and no data service**. Its compose file attaches to the platform's external networks, and `ao deploy` registers the agent with the platform ([§1.4](#14-provisioning-by-ao-deploy)). One platform operator owns the server's upgrades, extensions, backups, quotas and alerts; the ownership table is [§2.7](#27-alerts-and-who-owns-them). A pgvector or major-version upgrade is one event for the platform, announced by `ao deploy --plan` against every registered agent (operations R-G8); the major-version procedure is [§5.10](#510-postgres-major-upgrade).
 
 ### 1.3 Networks and who may reach what
 
@@ -163,7 +163,7 @@ Per agent `A` (idempotent, each step recorded in `ao_control.agents.provision_st
 5. **Platform meta.** A singleton `platform_meta(agent_id, db_uuid)` in the agent database; the same pair in `ao_control.agents`. Used by the routing assertion ([§4.5](#45-routing-never-crosses-databases-how-it-is-enforced)).
 6. **Registry.** A row in `ao_control.agents` (`db_name`, `db_uuid`, `pool_max`, quotas, `grants_version`, `state='active'`).
 7. **Networks.** Creates and attaches the agent's external networks and records them in `ao_control.agent_networks` ([§1.3](#13-networks-and-who-may-reach-what)).
-8. **Credentials and grants.** Issues the runtime credential ([§3.1](#31-credential-kinds-and-listeners)), loads the operator-owned `grants.yaml` into `agent_grants` (versioned) together with the agent's service credentials, callbacks and relays ([orchestration-and-operators.md §8.3](orchestration-and-operators.md#83-grantsyaml)), and loads the egress config for the broker ([trust-and-egress.md §2.3](trust-and-egress.md#23-the-allowlist-format)). The agent's own provider key is delivered to its Harness as a Docker secret ([operations.md §3.7](operations.md)). The runtime cannot write any of them.
+8. **Credentials and grants.** Issues the runtime credential ([§3.1](#31-credential-kinds-and-listeners)), loads the operator-owned `grants.yaml` into `agent_grants` (versioned) together with the agent's service credentials and callbacks ([orchestration-and-operators.md §8.3](orchestration-and-operators.md#83-grantsyaml)), and loads the egress config for the broker ([trust-and-egress.md §2.3](trust-and-egress.md#23-the-allowlist-format)). The agent's own provider key is delivered to its Harness as a Docker secret ([operations.md §3.7](operations.md)). The runtime cannot write any of them.
 9. **Schedules and Objectives.** Registered from `agent.yaml` and Extension exports.
 10. **Routing smoke test.** As `agent_A`, connect to `agent_A` (must succeed) and to every other registered database (must fail); abort provisioning on any other result.
 
@@ -200,7 +200,7 @@ Until the last row is resolved, the supported shape is one replica.
 
 | Milestone | Platform content |
 |---|---|
-| M1 | The platform subset the walking skeleton needs: the control database, one data service on Postgres (agent, intake and operator listeners), `ao deploy` provisioning one agent database and its credentials, the broker's Harness tunnel plus one git-read path, and a Postgres pool bounded by the agent's allocation. The orchestrator submits a Trigger through the intake listener and reads the Result by `GET /v1/results/{correlation_id}`; `ao run` submits as an operator principal. **Not in M1:** outbox, delivery, webhook signing, ledger, backup, gateway, limiter. Every interface carries `incarnation_id` and `epoch` from M1 with trivial values (a single incarnation, epoch 1); later milestones add depth, not fields |
+| M1 | The platform subset the walking skeleton needs: the control database, one data service on Postgres (agent, intake, operator and internal listeners), `ao deploy` provisioning one agent database and its credentials, the broker's Harness tunnel plus one git-read path, and a Postgres pool bounded by the agent's allocation. The orchestrator submits a Trigger through the intake listener and reads the Result by `GET /v1/results/{correlation_id}`; `ao run` submits as an operator principal. **Not in M1:** outbox, delivery, webhook signing, ledger, backup, limiter. Every ownership-scoped interface carries `incarnation_id` and `epoch` from M1 with trivial values (a single incarnation, epoch 1); intake and authentication calls carry neither; later milestones add depth, not fields |
 | M2 | The outbox and the delivery module in the broker process, with Standard Webhooks signing ([§3.5](#35-delivery-in-the-broker-process)) |
 | M7 | The ledger, backup and restore, recovery mode, per-agent export and import, erasure coordination and the load test |
 
@@ -302,7 +302,7 @@ Postgres has no per-database CPU or I/O budget. The platform schedules the heavy
 | `rebuild` | 2 | Embedding backfill, search-corpus rebuild, `memory rebuild` |
 | `purge` | 2 | Deletion purge, blob GC |
 | `export_import` | 1 | Logical export, import, `pg_restore` post-data |
-| `backup` | 1 | Base backup, blob copy ([§5.2](#52-backup-base-backups-wal-archive-and-blob-copy)) |
+| `backup` | 1 | Base backup ([§5.2](#52-backup-base-backups-wal-archive-and-blob-copy)); blob copy runs continuously outside the slots |
 
 - **Windows.** Each kind may have a UTC window (`maintenance_windows`); `index_build` and `export_import` default to the platform's quiet hours.
 - **Memory.** `maintenance_work_mem` is set with `SET LOCAL` inside the build transaction by the leasing job, within a platform budget `maint_mem_budget` shared by the leases ([maintenance_work_mem](https://www.postgresql.org/docs/18/runtime-config-resource.html)).
@@ -355,16 +355,15 @@ The service holding database credentials and the operator API is not a public su
 |---|---|---|---|---|---|---|
 | `runtime` | One Harness | one agent | **agent API** (`harness-net-<agent>`; `ao-data`) | The runtime API: every domain operation of TD-5, the document store, incarnation registration, token exchange | Call the intake or operator listener; read another agent | n/a |
 | `operator` token | One named person | a principal; roles per agent ([§4.2](#42-principals-and-credentials)) | **operator API** (`ao-operator`; `ao-operator`) | The operator API as the principal's roles allow, including `ao run` (role `admin` only) | Act beyond the principal's roles | `operator` |
-| `service` | The orchestrator, a monitoring system or a script | exactly one agent | **intake listener** (`ao-orchestrator`; `ao-intake`) | `trigger.submit`, `blobs.upload`, `work.cancel_own`, `results.read:own` or `results.read:agent`, `results.ack`, `artefacts.read` | Approve, answer, read audit, assert an end user's identity, register a callback, erase, restore, open recovery, change egress config. Enforced at issuance (the registry refuses) and per request | `external` (default) or `user`; never `operator` |
-| `relay` | A chat integration that fronts people | one or more agents | **intake listener** and **operator API** | Assert an end user's identity, read request views, relay approvals and answers within an upper bound, submit chat Triggers, receive notification events ([orchestration-and-operators.md §8.3](orchestration-and-operators.md#83-grantsyaml)) | Act without a mapped identity; exceed its bound; hold operator tokens; choose "always allow" | Up to `operator`, and `operator` only for an identity mapped to a principal |
-| `internal` | The `broker` | the platform | **internal API** (`ao-internal`; `ao-internal`, role `broker`) | The broker's authorise, log and binding calls ([trust-and-egress.md §5.6](trust-and-egress.md#56-request-lifecycle)) and the delivery claim and ack ([§3.5](#35-delivery-in-the-broker-process)) | Be issued to a person, a Harness or an orchestrator | n/a |
+| `service` | The orchestrator, a monitoring system or a script | exactly one agent | **intake listener** (`ao-orchestrator`; `ao-intake`) | `trigger.submit`, `blobs.upload`, `work.cancel_own`, `results.read:own` or `results.read:agent`, `artefacts.read` | Approve, answer, read audit, register a callback, erase, restore, open recovery, change egress config. Enforced at issuance (the registry refuses) and per request | `external`, fixed; never `user` or `operator` |
+| `internal` | The `broker` | the platform | **internal API** (`ao-internal`; `ao-internal`, role `broker`) | The broker's authorise, log and binding calls ([trust-and-egress.md §5.6](trust-and-egress.md#56-request-lifecycle)) and the delivery claim and outcome report ([§3.5](#35-delivery-in-the-broker-process)) | Be issued to a person, a Harness or an orchestrator | n/a |
 
 Route sets:
 
 - **agent API:** `/v1/auth`, `/v1/work`, `/v1/runs`, `/v1/journal`, `/v1/memory`, `/v1/blobs`, `/v1/docs` (runtime grants).
 - **intake listener:** `/v1/triggers`, `/v1/blobs` (attachments only), `/v1/results`, `/v1/work/{cid}/cancel`, `/v1/artefacts`, `/v1/result-schema`.
 - **operator API:** `/v1/operator/**`, including the operator forms of Trigger submit and Result reads (`ao run`, `ao results`): approve, answer, delete, erase, unblock, retry, backup, restore, export, import, recovery open, quotas, credentials, egress config.
-- **internal API:** the broker's authorise, log and binding calls, `POST /v1/deliveries/claim` and `POST /v1/deliveries/{id}/ack`.
+- **internal API:** the broker's authorise, log and binding calls, `POST /v1/deliveries/claim` and `POST /v1/deliveries/{id}/outcome`.
 
 The agent API and operator API run in one process because both need database credentials; they are separated by listener, network, audience and authority checks, and are separable by flag (`--listen`) should a hardware boundary be wanted. [orchestration-and-operators.md §1.3](orchestration-and-operators.md#13-listeners-per-audience) links here.
 
@@ -394,8 +393,7 @@ Trust is stamped by the data service from the authenticated credential, never fr
 
 | Caller | How a Trigger is authenticated | Trust stamped |
 |---|---|---|
-| **Orchestrator** (`service`) | Its credential on the intake listener. The body carries `declared_trust` (can only lower the ceiling) and may carry `attested_result` parts `{agent, result_id}` | `trust_ingress`: the minimum of the credential's ceiling, the declared trust and, for each attested part, the trust stored with that Result. The data service resolves the stored Result's trust and content itself; the orchestrator cannot alter either ([orchestration-and-operators.md §6.2](orchestration-and-operators.md#62-the-rule)). A downstream agent never gets more trust than the ceiling configured for the orchestrator credential, which defaults to `external` |
-| **Relay** (chat app) | Its relay credential plus an asserted end-user identity | The sender cap of orchestration §6.2 |
+| **Orchestrator** (`service`) | Its credential on the intake listener. The body carries `declared_trust`, which can only lower the ceiling | `trust_ingress`: the minimum of the credential's fixed ceiling (`external`) and the declared trust. Another agent's Result that the orchestrator passes on is ordinary external content in the Trigger; intake opens only the target agent's database ([trust-and-egress.md §4.3](trust-and-egress.md#43-intake-stamping-and-the-minimum-rule)) |
 | **Operator** (`ao run`) | An operator token on the operator API | `operator` |
 
 Work submitted from the runtime (follow-ups, schedule firings) is capped at the trust of the Run it originates from; the Harness cannot raise it.
@@ -404,15 +402,15 @@ Work submitted from the runtime (follow-ups, schedule firings) is capped at the 
 
 ### 3.5 Delivery in the broker process
 
-Outbound delivery (Results, relay notifications, alerts, digests, erasure callbacks) is a **delivery module inside the broker process** (M2). It is scheduled separately from proxying: its own task queue with a concurrency cap (*proposal* 8 platform-wide, 2 per receiver) and its own timeouts, so a slow receiver cannot occupy tool traffic.
+Outbound delivery (Results, human notifications, alerts, digests, erasure callbacks) is a **delivery module inside the broker process** (M2). It is scheduled separately from proxying: its own task queue with a concurrency cap (*proposal* 8 platform-wide, 2 per receiver) and its own timeouts, so a slow receiver cannot occupy tool traffic.
 
-- It claims outbox rows through the internal API (`POST /v1/deliveries/claim`, a leased claim with `SKIP LOCKED`), sends, and acknowledges (`POST /v1/deliveries/{id}/ack`). **The data service renders each claim at claim time**: a machine delivery from the stored Result, so redaction and erasure take effect on a replay ([orchestration-and-operators.md §3.5, §3.7](orchestration-and-operators.md#35-data-model-and-the-terminal-transaction)); a human notification from the structured payload the Harness wrote in the Run's terminal transaction and the declared template for its format. The claim response is the final request to send, so the module holds no template engine and no database credentials.
+- It claims rows of the `deliveries` transport table (one table, a `kind` per row; [orchestration-and-operators.md §3.5](orchestration-and-operators.md#35-data-model-and-the-terminal-transaction)) through the internal API (`POST /v1/deliveries/claim`, a leased claim with `SKIP LOCKED`), sends, and reports the outcome (`POST /v1/deliveries/{id}/outcome`: complete on a 2xx, otherwise a failed attempt for the retry schedule). **The data service renders each claim at claim time**: a machine delivery from the stored Result, so redaction and erasure take effect on a replay ([orchestration-and-operators.md §3.5, §3.7](orchestration-and-operators.md#35-data-model-and-the-terminal-transaction)); a human notification from the structured payload the Harness wrote in the Run's terminal transaction and the declared template for its format. Which Outcomes reach people is decided separately; machine Result delivery is never filtered. The claim response is the final request to send, so the module holds no template engine and no database credentials.
 - **Signing.** The module holds callback signing secrets (message-authentication keys, not effect credentials) and signs deliveries as Standard Webhooks ([orchestration-and-operators.md §4.3](orchestration-and-operators.md#43-signing-and-verification)); a header credential a receiver requires is a broker record.
 - **Templates.** A delivery format is data: a named template per channel kind, declared by the operator or shipped by an Extension and loaded by `ao deploy` into the registry after review in `--plan`. It substitutes declared fields into JSON or text with the platform's escaping, contains no code and cannot add recipients, URLs or credentials.
 - **Destinations.** Recipients and callbacks are registered at deploy in `grants.yaml` ([orchestration-and-operators.md §4.1, §8.3](orchestration-and-operators.md#41-callbacks)), each backed by a destination entry in the egress config. Authenticated outbox delivery is not subject to tool sink rules; tool traffic to a callback URL follows the ordinary rules ([trust-and-egress.md §2.7](trust-and-egress.md#27-channel-deliveries-and-outcome-reports)).
-- Delivery is at least once. Every request carries the `delivery_id` and the correlation ID; receivers deduplicate on them (outbox pattern; the receiver must be idempotent). A terminal Result is also retrievable through the intake listener (`GET /v1/results/{correlation_id}`), so a lost callback is recoverable.
+- Delivery is at least once and complete on a 2xx; receivers send no processing acknowledgement. Every request carries the `delivery_id` and the correlation ID; receivers deduplicate on them (outbox pattern; the receiver must be idempotent). A terminal Result is also retrievable through the intake listener (`GET /v1/results/{correlation_id}`) and by cursor ([orchestration-and-operators.md §4.6](orchestration-and-operators.md#46-replay-lookup-and-reconciliation)), so a lost callback is recoverable.
 - A `failed` Result or an expired Human request is delivered even if the Harness is down, because the module reads the outbox, not the Harness.
-- The module has no agent API access and no route to `ao-data`; if the broker restarts, unacknowledged claims lapse and are claimed again.
+- The module has no agent API access and no route to `ao-data`; if the broker restarts, unfinished claims lapse and are claimed again.
 
 ### 3.6 What the listeners give
 
@@ -435,8 +433,8 @@ For every request, the database used is a function of the **verified token** and
 |---|---|
 | Runtime (`agent API`) | `token.agent`, from the verified claims, only. The runtime API has no agent parameter |
 | Operator (`operator API`) | The path `/v1/agents/{agent_id}/…`, checked against the operator's role grants (a principal may be limited to named agents) |
-| Intake listener (`service` or `relay` credential) | The credential's registered agent set; the Trigger names its target `agent_id`, which must be in that set |
-| Broker delivery module | The claim returns rows with their `agent_id`; the module acknowledges by `delivery_id`, and the data service resolves the agent from the row |
+| Intake listener (`service` credential) | The credential's registered agent set; the Trigger names its target `agent_id`, which must be in that set |
+| Broker delivery module | The claim returns rows with their `agent_id`; the module reports by `delivery_id`, and the data service resolves the agent from the row |
 
 ### 4.2 Principals and credentials
 
@@ -447,10 +445,10 @@ principals(principal_id, kind, display_name, state)                     -- opera
 principal_roles(principal_id, role, agent_scope text[] NULL)            -- role in (viewer, approver, admin); NULL = all agents
 agent_credentials(credential_id, principal_id NULL, agent_id NULL, kind, secret_sha256, state,
                   generation, created_at, activate_at, not_after, revoked_at, revoked_by, reason)
-auth_events(id, at, credential_id, incarnation_id, source, result, token_jti, token_exp, prev_hash, hash)
+auth_events(id, at, credential_id, incarnation_id, source, result, token_jti, token_exp)
 ```
 
-A person is recorded by `principal_id` on every approval, answer, erasure, restore and recovery-open (audited, chained). An orchestrator relays a human's answer only through a `relay` credential that asserts that person's identity within bounds ([orchestration-and-operators.md §9](orchestration-and-operators.md#9-human-requests-approval-and-question)) or by presenting *that human's* operator token; a service credential's call is never an approval. Operator authentication is pluggable (an identity-provider JWT or an `ao login` token); the approver recorded is the individual principal.
+A person is recorded by `principal_id` on every approval, answer, erasure, restore and recovery-open (audited). A person approves or answers only with *that person's* operator token (`ao approve`, `ao answer`, the viewer); a service credential's call is never an approval. Operator authentication is pluggable (an identity-provider JWT or an `ao login` token); the approver recorded is the individual principal.
 
 ### 4.3 Tokens, binding and revocation
 
@@ -516,7 +514,7 @@ Backup never pauses anything. Postgres is backed up by base backups and a contin
 | **Fleet restore** | The whole cluster, to a point in time (default: the end of the archive) | PostgreSQL restores "an entire database cluster, not a subset"; CloudNativePG recovery bootstraps a **new** cluster, never in place ([recovery](https://cloudnative-pg.io/docs/1.31/recovery/)) |
 | **Per-agent restore** | One agent | A logical export and import, or extraction from a scratch cluster restored from the fleet backup ([§5.7](#57-restoring-one-agent-logical-export-and-import)) |
 
-Nothing is paused for a backup: no agent, Harness or runner is touched. Workspaces are not backed up: persistent areas and scratch are wiped and re-created after a restore.
+Nothing is paused for a backup: no agent, Harness or runner is touched. Workspaces are not backed up: after a restore every area is reset (`area.reset`) and scratch is discarded.
 
 ### 5.2 Backup: base backups, WAL archive and blob copy
 
@@ -524,7 +522,7 @@ Nothing is paused for a backup: no agent, Harness or runner is touched. Workspac
 |---|---|
 | Base backup | Weekly full and daily incremental (`pg_basebackup --incremental` from PostgreSQL 17, [incremental backups](https://www.postgresql.org/docs/18/continuous-archiving.html)); `pg_combinebackup` at restore. The operator must keep the chain: "PostgreSQL has no built-in mechanism to figure out which backups are still needed" |
 | WAL archive | `archive_command` to the backup target, `archive_timeout = 60s`; a verifying wrapper that refuses to overwrite and returns success only for an identical pre-existing file (documented requirement) |
-| Blob copy | A job under the `backup` heavy slot copies each new blob object to the backup target every `blob_copy_interval` (60 s, *proposal*), in creation order. Blobs are immutable and content-addressed, so a copy is final. A per-agent high-water mark and `ao_blob_copy_lag` show progress. Objects removed from the live store by GC or erasure stay on the backup target until retention ends (erasure replay re-deletes them after a restore, [§5.9](#59-erasure-and-security-replay)). **Blobs written in the last copy interval before a disaster may be missing; a restore reports them** |
+| Blob copy | A continuous job in the data service, **outside** the `backup` heavy slot so a long base backup never delays it: it copies each new blob object to the backup target in creation order, polling every `blob_copy_interval` (60 s, *proposal*). Blobs are immutable and content-addressed, so a copy is final. A per-agent high-water mark and `ao_blob_copy_lag` show progress. **A base backup is eligible for restore only once blob copy has caught up to that base backup's start time**: the backup job marks it `restorable` at that moment, and `ao restore` offers only restorable base backups. Objects removed from the live store by GC or erasure stay on the backup target until retention ends (erasure replay re-deletes them after a restore, [§5.9](#59-erasure-and-security-replay)). **Blobs written in the last copy interval before a disaster may be missing; a restore reports them** |
 | Workspaces | Not backed up |
 | Tool | **Open** ([§11](#11-open)): raw `pg_basebackup` plus a script, or pgBackRest, WAL-G, or Barman Cloud under CloudNativePG (the plugin interface, [backup](https://cloudnative-pg.io/docs/1.31/backup/)). Requirements are fixed here: continuous archive, base backups, restore to a time, verification, retention |
 | Retention | 30 days by default (M-5): base backups, WAL, copied blobs. Erased data stays in them until they expire ([§6.5](#65-the-guarantee-and-its-boundary)) |
@@ -535,14 +533,14 @@ Nothing is paused for a backup: no agent, Harness or runner is touched. Workspac
 
 `ao restore --to <time>` (role `admin`) runs these steps; no listener serves an agent until step 7 is done for it.
 
-1. **Restore Postgres into a new cluster:** the base backup, `pg_combinebackup` of the incrementals, WAL replay to `recovery_target_time` (default: the end of the archive). Promotion creates a new timeline ([timelines](https://www.postgresql.org/docs/18/continuous-archiving.html)) with an ID higher than any in the WAL archive. That ID is the new **generation**: Result cursors are `(generation, seq)`, and a client presenting a cursor of an older generation gets `409 cursor_generation_stale`, re-reads from the start of the new generation and deduplicates by `result_id` ([orchestration-and-operators.md §4.6](orchestration-and-operators.md#46-replay-lookup-and-reconciliation)). The generation is monotonic across restores, including a restore from an older backup, because it is a property of the WAL archive and not a counter inside the restored database. This holds only if every restore goes through WAL archive recovery; a volume rollback without WAL replay creates no timeline and is unsupported ([§5.6](#56-recovery-mode-fail-closed-per-agent)).
+1. **Restore Postgres into a new cluster:** a `restorable` base backup ([§5.2](#52-backup-base-backups-wal-archive-and-blob-copy)), `pg_combinebackup` of the incrementals, WAL replay to `recovery_target_time` (default: the end of the archive). Promotion creates a new timeline ([timelines](https://www.postgresql.org/docs/18/continuous-archiving.html)) with an ID higher than any in the WAL archive. The restore job then forces a `CHECKPOINT` and reads `timeline_id` from `pg_control_checkpoint()`, so the value is the new timeline and not the one of the last pre-promotion checkpoint. With the bumped `dataset_epoch` of step 3 it forms the new cursor generation `(timeline, dataset_epoch)`: a client presenting a cursor of another generation gets `409 cursor_generation_stale`, re-reads from the start of the new generation and deduplicates by `result_id` ([orchestration-and-operators.md §4.6](orchestration-and-operators.md#46-replay-lookup-and-reconciliation)). The timeline is monotonic across restores, including a restore from an older backup, because it is a property of the WAL archive and not a counter inside the restored database; the epoch covers what the timeline cannot (a per-agent import, a major upgrade). This holds only if every restore goes through WAL archive recovery; a volume rollback without WAL replay creates no timeline and is unsupported ([§5.6](#56-recovery-mode-fail-closed-per-agent)).
 2. **Start `data-service` in restore mode** with every listener closed.
-3. **Enter recovery mode** for every agent (`agents.state = 'recovery'`, `agent_state.mode = 'recovery'`, execution §3.1; detection in [§5.6](#56-recovery-mode-fail-closed-per-agent)).
+3. **Enter recovery mode** for every agent (`agents.state = 'recovery'`, `agent_state.mode = 'recovery'`, execution §3.1; detection in [§5.6](#56-recovery-mode-fail-closed-per-agent)) and bump every agent's `dataset_epoch` in the restored `ao_control`.
 4. **Invalidate tokens:** bump every credential's `rg`; Harnesses re-exchange. Credentials issued after the restore point are unknown to the restored registry: that agent cannot authenticate until an operator issues a new one (fails closed).
 5. **Restore blobs** from the blob copy and compare each agent's blob rows with the store; blobs referenced but absent (written in the last copy interval, or lost) go into the recovery report.
 6. **Replay the ledger's E and S records** ([§5.9](#59-erasure-and-security-replay)).
-7. **Block every unfinished item:** each Work item `queued`, `running`, `resumable`, `parked` or `blocked` at the restore point becomes `blocked(restore_review)` (execution §5.6); parked Runs' Human requests are held, not expired. **Wipe and re-create** every slot's persistent areas (re-clone at next use) and discard scratch, since the restored database no longer describes them.
-8. **Write the recovery report** (`ao restore report`): the restore point, the new generation, missing blobs, blocked items, replayed records and any `no_target`.
+7. **Block every unfinished item and invalidate approvals:** each Work item `queued`, `running`, `resumable`, `parked` or `blocked` at the restore point becomes `blocked(restore_review)` (execution §5.6); parked Runs' Human requests are held, not expired. Every open or answered approval is invalidated ([trust-and-egress.md §3.6](trust-and-egress.md#36-permits)); no record of consumed approvals is kept, and operators re-approve what they release. **Reset** every area of every slot with `area.reset` (re-clone at next use) and discard scratch, since the restored database no longer describes them.
+8. **Write the recovery report** (`ao restore report`): the restore point, the new cursor generation, missing blobs, blocked items with their last journal entry, replayed records and any `no_target`. Effects that Runs finished after the restore point had already made are not listed: nothing outside the database records them.
 9. **Operator review and open** ([§5.6](#56-recovery-mode-fail-closed-per-agent)).
 
 ### 5.4 The ledger
@@ -553,12 +551,14 @@ The ledger (M7) holds what a restored database cannot know: **erasures and secur
 |---|---|
 | Format | JSON Lines segments, `{seq, class, at, agent, key_hmac, body, prev_hash, hash}`; `hash = H(prev_hash ‖ canonical record)` |
 | Keys | Every identifying value (subject tokens) is an HMAC-SHA-256 under `ao_ledger_key`, a secret held outside every database. The ledger therefore never holds an erased subject |
-| Classes | **E** erasure and redaction (hashed subject keys, scope, `erasure_id`); **S** security (credentials revoked or rotated, Memory `held` and `rejected` review decisions, consumed approvals, retirements) |
+| Classes | **E** erasure and redaction (hashed subject keys, scope, `erasure_id`); **S** security (credentials revoked or rotated, Memory `held` and `rejected` review decisions, retirements) |
 | Write order | **Ledger first, then the database commit that makes the change visible.** A crash between the two leaves a record for a change the database never saw, which replay applies idempotently |
-| Failure | If the ledger cannot be written, the operation fails closed (erasure not started, approval not consumed). Exception: a **restrictive** security action (revoke, erase) may be applied locally first with the operator flag `--force-local`, recorded as `ledger_pending`, and ledgered as soon as the ledger is back, alerted until then |
+| Failure | If the ledger cannot be written, the operation fails closed (erasure not started). Exception: a **restrictive** security action (revoke, erase) may be applied locally first with the operator flag `--force-local`, recorded as `ledger_pending`, and ledgered as soon as the ledger is back, alerted until then |
 | Durability and independence | A volume separate from every database volume, `fsync` per record. **Shipped** to the backup target with the WAL on the same cadence (segments of 1 MiB or 60 s, `ao_ledger_ship_lag`), with object lock where the target supports it: the loss of the Postgres volume does not take the ledger with it, and the loss of the host does not either once shipped |
 | Retention | Indefinitely (tiny, hashed) |
 | Verification | The chain is verified at service start and before every replay; a gap or a broken hash stops the start and pages |
+
+**The ledger is the only hash chain.** The tables inside the databases (`audit_events`, `auth_events`, `operator_events`, `egress_log`, `memory_decisions`) are ordinary append-only tables: rows are inserted, and no code path updates or deletes one except retention and erasure. They carry no hash chain, so a role that owns a database can rewrite them undetected; tamper evidence is claimed for the ledger alone, which holds the erasure and security records.
 
 ### 5.5 What a restore can repeat
 
@@ -568,15 +568,15 @@ Nothing in the platform records accepted Triggers, schedule fires, deliveries or
 |---|---|---|
 | A Trigger accepted in the lost window | Unknown to the restored database; if the orchestrator submits it again it runs a second time, including any external effects the first run made | Orchestrator correlation IDs dedupe where present |
 | A schedule fire in the window | The fire time is eligible again | Recovery mode disables fires; after open the missed-run policy applies, so a fire can repeat |
-| An outbox delivery acknowledged in the window | The row is `pending` again and is re-sent | Receivers already deduplicate on `delivery_id` ([§3.5](#35-delivery-in-the-broker-process)) |
+| An outbox delivery completed in the window | The row is `pending` again and is re-sent | Receivers already deduplicate on `delivery_id` ([§3.5](#35-delivery-in-the-broker-process)) |
 | Spend in the window | Unknown to the platform | The per-agent provider workspace limits bound it ([operations.md](operations.md)); the operator can compare with the provider's usage report |
-| External effects of lost Runs | There is no effect ledger; they cannot be reconciled automatically | The recovery report states the restore point; every unfinished item stays blocked until an operator decides |
+| External effects after the restore point | Not recorded outside the database: the broker keeps no receipts file, so effects made by Runs that finished after the restore point are not listed and cannot be reconciled automatically | The recovery report lists blocked items; every unfinished item stays blocked until an operator decides |
 
 ### 5.6 Recovery mode: fail-closed, per agent
 
 Entered automatically; left only by an operator act.
 
-**Detection (so that a missed manual step cannot leave an agent open).** At every start the data service compares `SELECT timeline_id FROM pg_control_checkpoint()` with the timeline recorded in `ao_control.platform_state`, then records the current value. A completed archive recovery creates a new timeline, and the restored `ao_control` still holds the old value, so a difference means a restore happened. `ao restore` and logical import ([§5.7](#57-restoring-one-agent-logical-export-and-import)) also set recovery mode themselves. On detection every agent (fleet restore) or the imported agent gets `agents.state = 'recovery'` **before** any listener serves it. A rollback of the data volume that does not replay WAL is unsupported: restore only with `ao restore`.
+**Detection (so that a missed manual step cannot leave an agent open).** At every start the data service forces a `CHECKPOINT` (its control role is a member of `pg_checkpoint`, [predefined roles](https://www.postgresql.org/docs/18/predefined-roles.html)), reads `SELECT timeline_id FROM pg_control_checkpoint()` and compares it with the timeline recorded in `ao_control.platform_state`, then records the current value. A completed archive recovery creates a new timeline, and the restored `ao_control` still holds the old value, so a difference means a restore happened. `ao restore` and logical import ([§5.7](#57-restoring-one-agent-logical-export-and-import)) also set recovery mode themselves. On detection every agent (fleet restore) or the imported agent gets `agents.state = 'recovery'` and a bumped `dataset_epoch` **before** any listener serves it. A rollback of the data volume that does not replay WAL is unsupported: restore only with `ao restore`. The same start check refuses to serve when the server's major version differs from the one recorded in `platform_state`, until the finish step of [§5.10](#510-postgres-major-upgrade) has run.
 
 **What recovery mode does:**
 
@@ -588,12 +588,13 @@ Entered automatically; left only by an operator act.
 | Outbox delivery | The broker's delivery module receives no claims for this agent |
 | Maintenance, Memory | Disabled until the restore checks of MEM-11.1 pass (HNSW validity and rebuild) and the ledger replay is done |
 | Tokens | Invalidated ([§5.3](#53-restore-procedure-fleet-to-a-point-in-time) step 4) |
+| Approvals | Every open or answered approval invalidated ([§5.3](#53-restore-procedure-fleet-to-a-point-in-time) step 7) |
 | Work items | Every unfinished item `blocked(restore_review)` |
 | Read APIs, operator API | Available (operators must inspect) |
 
 **Item review** (`ao recovery review --agent A`): the list of blocked items with their last journal entry and the restore point. Bulk actions: `release` (back to `resumable` or `queued`), `fail`, `leave`. Nothing is re-executed without an operator decision.
 
-**Open.** `ao recovery open --agent A` (role `admin`; individual principal, audited, S-record) is accepted only when the ledger replay and the persistent-area re-creation are done and every blocked item has a disposition or is explicitly left blocked. There is no automatic exit. Opening is per agent, so a fleet restore opens agents in priority order.
+**Open.** `ao recovery open --agent A` (role `admin`; individual principal, audited, S-record) is accepted only when the ledger replay and the area reset are done and every blocked item has a disposition or is explicitly left blocked. There is no automatic exit. Opening is per agent, so a fleet restore opens agents in priority order.
 
 ### 5.7 Restoring one agent: logical export and import
 
@@ -601,19 +602,21 @@ Two routes, both documented and tested:
 
 **A. From the live platform (planned moves, periodic per-agent safety copies).** `ao export --agent A` pauses nothing:
 
-1. In one held-open `REPEATABLE READ` session, call `pg_export_snapshot()` and read the blob manifest ([snapshot synchronisation](https://www.postgresql.org/docs/18/functions-admin.html): the snapshot is available "only until the end of the transaction that exported it").
+1. Read the ledger's head sequence as `ledger_seq` (first, so an erasure whose ledger record precedes the snapshot but whose commit follows it is replayed rather than missed). Then, in one held-open `REPEATABLE READ` session, call `pg_export_snapshot()` and read the blob manifest ([snapshot synchronisation](https://www.postgresql.org/docs/18/functions-admin.html): the snapshot is available "only until the end of the transaction that exported it").
 2. Run `pg_dump -Fd -j 4 --snapshot=<id>` over a direct connection under the `export_import` heavy slot. `pg_dump` makes consistent exports while the database is in use and does not block readers or writers ([pg_dump](https://www.postgresql.org/docs/18/app-pgdump.html)); `-j` opens `njobs + 1` connections (counted in §2.1). The exporting session is held for at most `export_max` (4 h); it holds back vacuum in that database only.
-3. Bundle: dump directory, blob manifest and blobs, the agent's registry row (no credentials), the platform's E and S ledger records up to now, the schema version and extension versions, the source cluster id, the timestamp, a manifest of hashes. Retention follows the 30-day backup rule and is listed in the erasure inventory. The bundle carries no workspace data.
+3. Bundle: dump directory, blob manifest and blobs, the agent's registry row (no credentials), `ledger_seq`, the schema version and extension versions, the source cluster id, the timestamp, a manifest of hashes. Retention follows the 30-day backup rule and is listed in the erasure inventory. The bundle carries no workspace data.
 
-**B. From the fleet backup (agent A is damaged; the others are fine).** `ao restore --agent A --to <time> --scratch`: start a scratch Postgres of the same major version and extensions, restore the base backup, replay to `recovery_target_time` with archiving disabled, `pg_dump` database `agent_A`, destroy the scratch cluster. **Scratch capacity is the size of the whole cluster** (physical recovery cannot take a subset) plus WAL replay space; time is a full restore. This is the supported way to extract one agent from a backup, and the only per-agent point in time; it exists so a single agent never forces a fleet rewind.
+**B. From the fleet backup (agent A is damaged; the others are fine).** `ao restore --agent A --to <time> --scratch`: start a scratch Postgres of the same major version and extensions, restore the base backup, replay to `recovery_target_time` with archiving disabled, `pg_dump` database `agent_A`, destroy the scratch cluster. The bundle records `ledger_seq` 0, so its import replays the whole ledger (idempotent). **Scratch capacity is the size of the whole cluster** (physical recovery cannot take a subset) plus WAL replay space; time is a full restore. This is the supported way to extract one agent from a backup, and the only per-agent point in time; it exists so a single agent never forces a fleet rewind.
 
 **Import** (`ao import --bundle B [--as agent_A2]`, role `admin`):
 
-1. Provision a **new** database and roles exactly as §1.4 (new `db_uuid`; under a new name, or the same name after the old database was retired).
-2. `pg_restore --section=pre-data --section=data`, then run `ao-data migrate` if the bundle's schema is older, then `pg_restore --section=post-data` under the `index_build` slot: indexes, including HNSW, are **rebuilt** from definitions (logical restore does not carry index pages). Memory's channels stay off until MEM-11.1's checks pass. Run `ANALYZE`.
-3. Restore the blob set; create fresh persistent areas.
-4. Replay the platform's E and S records dated after the bundle's timestamp (erasures and revocations), then enter **recovery mode** (§5.6): a per-agent import is a rewind of that agent against the rest of the platform, so the same blocking and review apply.
-5. Issue new credentials (the bundle carries none).
+1. **Empty database.** Create the database and roles only, as §1.4 steps 1 to 3 (a new name, or the same name after the old database was retired). No migrations run, and no `platform_meta` or registry row exists yet.
+2. `pg_restore --exit-on-error --section=pre-data --section=data` into it, using a `-L` list that omits the data of `platform_meta` (its `db_uuid` belongs to the source database).
+3. Write a fresh `platform_meta(agent_id, db_uuid)` with a new `db_uuid`.
+4. Run `ao-data migrate` forward to the current schema, then `pg_restore --exit-on-error --section=post-data` under the `index_build` slot: indexes, including HNSW, are **rebuilt** from definitions (logical restore does not carry index pages). Memory's channels stay off until MEM-11.1's checks pass. Run `ANALYZE`.
+5. Restore the blob set. No area data is carried: areas start empty.
+6. **Register** as §1.4 steps 6 to 8 with `state='recovery'`: the registry row with the new `db_uuid`, networks, new credentials (the bundle carries none) and grants; bump the agent's `dataset_epoch`.
+7. Replay every ledger E and S record after the bundle's `ledger_seq`, idempotently; invalidate every open or answered approval; then the agent stays in **recovery mode** (§5.6): a per-agent import is a rewind of that agent against the rest of the platform, so the same blocking and review apply.
 
 ### 5.8 RPO and RTO (targets until measured)
 
@@ -630,7 +633,20 @@ The numbers are targets, to be replaced by the monthly drill (P9). Disk sizes: 3
 
 ### 5.9 Erasure and security replay
 
-Restore and import replay **all** security state: revoked credentials and secrets, Memory `held` and `rejected` review decisions, consumed approvals (so a consumed approval cannot be consumed twice), retirements, and erasures. Replay is **durable** (the ledger is not changed by it), **idempotent** (keyed by `(class, key_hmac)`) and happens **before** any listener, job or delivery for that agent is enabled. Where a replayed record refers to an ID the restored database no longer has or has reused, the record is applied by content key (subject token, source entry key) rather than row id and logged `no_target` if nothing matches.
+Restore and import replay **all** security state: revoked credentials and secrets, Memory `held` and `rejected` review decisions, retirements, and erasures. Replay is **durable** (the ledger is not changed by it), **idempotent** (keyed by `(class, key_hmac)`) and happens **before** any listener, job or delivery for that agent is enabled. Where a replayed record refers to an ID the restored database no longer has or has reused, the record is applied by content key (subject token, source entry key) rather than row id and logged `no_target` if nothing matches. Approvals are not replayed: every approval is invalidated at restore or import instead.
+
+### 5.10 Postgres major upgrade
+
+An upgrade to a new Postgres major (`pg_upgrade`, or a dump and restore into a new cluster) is **not a restore**: no agent's data moves back in time. But the new cluster's timeline need not be higher than, or even different from, the recorded one, and the old major's base backups and WAL archive cannot restore onto it. So the cursor generation must be moved on explicitly, and the start check of [§5.6](#56-recovery-mode-fail-closed-per-agent) must not mistake the upgrade for a restore. One operator runs this once for the platform:
+
+1. **Plan.** `ao deploy --plan` checks every registered agent's extensions against the target major (operations R-G8). Take a final base backup and the per-agent export bundles the operator wants as a separate way back ([§5.7](#57-restoring-one-agent-logical-export-and-import)).
+2. **Stop** `data-service`. Nothing then reads or writes any database; Harnesses and runners are untouched and see the data layer as down.
+3. **Upgrade** Postgres. Point WAL archiving at a new archive location: an archive belongs to one major.
+4. **Finish** with `ao upgrade finish` (role `admin`, run through `ao-provision` with `ao_admin`; audited). It forces a `CHECKPOINT`, then in one transaction on `ao_control` writes the new `timeline_id` and the new major as the baseline in `platform_state` and bumps every agent's `dataset_epoch`. Because the baseline equals the live timeline, the next start does not enter recovery mode; because every epoch moved, every cursor of every agent is stale.
+5. **Migrate and repair.** `ao-data migrate` for each agent, `ALTER EXTENSION … UPDATE`, and the MEM-11.1 checks with any HNSW rebuild under the `index_build` slot.
+6. **Start** `data-service`, then take a full base backup of the new cluster. It is the first `restorable` backup of the new major; until then there is no restore point on it.
+
+Orchestrators see one `409 cursor_generation_stale` per credential and re-read the new generation, deduplicating by `result_id`. The old archive and backups are kept for their retention as the way back to the old major; a restore from them is a fleet restore with the old major's binaries ([§5.3](#53-restore-procedure-fleet-to-a-point-in-time)). Skipping step 4 fails closed: a different major or timeline stops the start.
 
 ---
 
@@ -646,8 +662,7 @@ The guarantee is complete **inside the platform**; the boundary is documented in
 |---|---|
 | Agent databases (Sessions, Work-item payloads, Facts, Observations, embeddings, decision logs, idempotency results, delivery records, config and prompt snapshots, **documents**) | One erasure job per agent database, run by the data service under its own `AgentTx`, using that agent's subject index and a complete streaming scan of its retained content (MEM-9) |
 | Blobs | Deleted per agent; erasure overrides expiry and pins **except** the backup copy ([§6.5](#65-the-guarantee-and-its-boundary)); GC removes the bytes |
-| Workspace files | A `workspace_sweep` maintenance Work item per agent, executed by the Harness through the runner's `fs.*` operations: candidates from the subject index (paths recorded in provenance) and a keyword sweep, **operator-reviewed** before deletion. The result (files matched, removed, left) is recorded per agent |
-| Persistent areas and retained scratch of each slot | Listed in the inventory (execution §11.3) and treated as workspace files |
+| Persistent areas and retained scratch of each slot | Erasure resets every area copy of each affected agent (the runner operation `area.reset`, [execution.md §2](execution.md#2-workspace-persistent-areas-and-scratch)) and deletes all of its retained scratch. Area files are neither scanned nor reviewed one by one; areas are rebuilt from their sources at next use |
 | The **control database** | Holds no content; it holds IDs, hashed keys and counters |
 | The ledger | Hashed keys only ([§5.4](#54-the-ledger)). It records that an erasure happened, not whom |
 
@@ -655,20 +670,20 @@ The guarantee is complete **inside the platform**; the boundary is documented in
 
 1. **Request.** The operator API computes the subject's token set (normalised alias tokens and bigrams, HMAC'd as in MEM-9.4) and writes an **E-record** to the ledger first (`erasure_id`, `subject_hmacs`, scope, requester principal), then an `erasure_jobs` row in `ao_control`.
 2. **Fan-out.** One child job per registered agent, as a leased maintenance Work item of kind `erasure` in that agent's database (so it follows execution §4.7: epochs, one writer per scope) executed by the data service. Agents in recovery mode run these jobs first. Each job lists its candidates: subject-index hits and scan hits.
-3. **Review.** The operator reviews the candidates per agent and confirms; the confirmed items are erased through the Memory mechanisms (MEM-9).
+3. **Review.** The operator reviews the candidates per agent and confirms; the confirmed items are erased through the Memory mechanisms (MEM-9). When an agent's job completes, its areas are reset and its retained scratch is deleted.
 4. **Callbacks** ([§6.3](#63-callbacks-and-governed-references)): `erasure.requested` is sent at step 1, `erasure.completed` at the end.
 5. **Completion** is reported per agent (`done`, `done_with_exclusions: [...]`) and for the erasure as a whole. An agent that cannot be reached (recovery mode, retired) or whose scan has not finished is `pending` and the erasure is not `complete`.
 6. **Re-run after restore.** The E-record is replayed by key ([§5.9](#59-erasure-and-security-replay)).
 
 ### 6.3 Callbacks and governed references
 
-**Callbacks.** An operator registers an erasure callback in `grants.yaml` as a callback of kind `erasure` with `events: [erasure.requested, erasure.completed]` ([orchestration-and-operators.md §4.1](orchestration-and-operators.md#41-callbacks)); a `service` credential can never register one. The broker's delivery module delivers `{event, erasure_id, at, agents_reached[], status}`: **no subject, no content**, signed, retried, idempotent on `event_id`. Receivers (n8n and others) use it to erase their own copies. Callbacks follow the same outbox rules as deliveries.
+**Callbacks.** An operator registers an erasure callback in `grants.yaml` as a callback of kind `erasure` with `events: [erasure.requested, erasure.completed]` ([orchestration-and-operators.md §4.1](orchestration-and-operators.md#41-callbacks)); a `service` credential can never register one. The broker's delivery module delivers `{event, erasure_id, at, agents_reached[], status}`: **no subject, no content**, signed, retried, idempotent on `event_id`. Receivers (n8n and others) use it to erase their own copies. Callbacks use the same delivery transport as Results.
 
 **Governed references.** Recommended over copies. An artefact is a blob with an `artefact_id`; the intake listener serves it at `GET /v1/artefacts/{artefact_id}` with the **signed, time-limited link** of [orchestration-and-operators.md §5](orchestration-and-operators.md#5-artefact-export) (an HMAC bound to the requesting credential, readable only under its grant). Whoever outside the platform only needs to look is given the link, not the bytes, so the content stays inside the platform's deletion, grants and backup boundary; erasing the artefact turns the link into `410 Gone` everywhere at once. Content that must reach another agent moves as a `blob` part of a Trigger; no agent reads another agent's storage. Copies of text in Results remain possible; the receiving agent's scan finds them.
 
 ### 6.4 Within a restore or import
 
-Erasures requested after the restore point or a bundle are replayed by the E-records ([§5.9](#59-erasure-and-security-replay)); erasure callbacks whose delivery is not recorded as acknowledged in the restored outbox are **re-sent** after recovery opens. Per-agent bundles and fleet backups contain erased data until they expire (30 days by default, M-5); the documentation says so.
+Erasures requested after the restore point or a bundle are replayed by the E-records ([§5.9](#59-erasure-and-security-replay)); erasure callbacks whose delivery is not recorded as complete in the restored `deliveries` table are **re-sent** after recovery opens. Per-agent bundles and fleet backups contain erased data until they expire (30 days by default, M-5); the documentation says so.
 
 ### 6.5 The guarantee and its boundary
 
@@ -712,20 +727,22 @@ Each is a named test; failures change the design, not the test. "Real Postgres" 
 | P5 | Nightly canary: a marker row per agent through the API; direct connection proves no marker elsewhere |
 | P6 | Connection budget: `ao deploy --plan` refuses a 21st agent; an agent that opens 100 parallel requests is capped at its pool and gets `429`/`503 db_busy`, and the other 19 keep their latency |
 | P7 | Abusive-agent load test (R-G6): one agent at 10× its limits (writes, intake, vector queries, index build) while 19 run at target; none of the 19 exceeds its stated degradation limit; the abuser hits quota or `429` |
-| P8 | Blob copy: kill the copier mid-interval and restore; blobs written in the last interval are reported missing, all others verify by checksum; GC and erasure leave the backup copy until retention |
-| P9 | Restore drill (monthly): `ao restore --to <time>` into a new cluster; per-agent route B; per-agent import with the HNSW rebuild; measure RTO; confirm recovery mode, the new generation, blocked items and re-created persistent areas |
-| P10 | Restore state: after a restore no intake, claim, schedule fire or delivery happens before open; a Result cursor of the old generation gets `409 cursor_generation_stale` and the new generation re-read dedupes by `result_id`; a second restore, from a backup older than the first, still yields a higher generation than the first; a Trigger accepted in the lost window can be accepted again |
+| P8 | Blob copy: kill the copier mid-interval and restore; blobs written in the last interval are reported missing, all others verify by checksum; a long base backup does not delay the copy; a base backup whose start time is ahead of the blob high-water mark is not offered by `ao restore`; GC and erasure leave the backup copy until retention |
+| P9 | Restore drill (monthly): `ao restore --to <time>` into a new cluster; per-agent route B; per-agent import with the HNSW rebuild; measure RTO; confirm recovery mode, the new cursor generation, blocked items, invalidated approvals and reset areas |
+| P10 | Restore state: after a restore no intake, claim, schedule fire or delivery happens before open; a Result cursor of the old generation gets `409 cursor_generation_stale` and the new generation re-read dedupes by `result_id`; a second restore, from a backup older than the first, still yields a higher timeline and a different generation than the first; a per-agent import bumps that agent's `dataset_epoch` and stales its cursors; every approval open or answered at the restore point is invalid afterwards and the item must be re-approved; a Trigger accepted in the lost window can be accepted again |
 | P11 | Tablespace full: fill one agent's tablespace volume; only that agent's writes fail with `53100`; others continue; no PANIC **[INFERENCE]** |
 | P12 | `pg_wal` pressure: fail the archive; stage cutoffs 1 to 3 fire at their thresholds; runway alert fires first |
 | P13 | Ledger: kill the data service between ledger append and database commit of an erasure and of a revocation; chain verification; a corrupted record stops start; shipping lag alert |
 | P14 | Detection: a PITR restore changes the timeline; the data service enters recovery mode for every agent before any listener serves; an import enters it too |
-| P15 | Erasure: a subject present in A and B with no platform link between them; both found by subject index and scan, shown for review, then erased; blobs; a workspace file via sweep; callback payload contains no subject; a restore replays it |
+| P15 | Erasure: a subject present in A and B with no platform link between them; both found by subject index and scan, shown for review, then erased; blobs; every area of A and B reset and their scratch deleted; callback payload contains no subject; a restore replays it |
 | P16 | Intake: a flood on the intake listener does not slow the agent listener; a `service` token is refused on every approve, erase, restore and recovery route; a runtime token is refused on intake and operator; each audience refuses the others' tokens; the trust stamp is the credential's ceiling and nothing the sender claims |
 | P17 | Delivery module: a `failed` Result is delivered with the Harness stopped; duplicate delivery is harmless to a deduplicating receiver; a broker restart re-claims lapsed deliveries; a slow receiver does not delay tool proxying |
 | P18 | Document store: ETag conflicts, quota counting, grants, erasure and export |
 | P22 | The Harness opens no inbound port (a port scan of every Harness container finds none), and an Extension that tries to bind a listener or register an inbound path is refused at `ao deploy` |
 | P23 | Delivery rendering: a redaction applied after a Result was delivered takes effect on a replay; the broker's container holds no database credential and no template engine; a delivery template that tries to add a recipient, URL or credential is rejected at `ao deploy` |
 | P24 | Runtime network attach: `ao deploy` of a new agent connects `data-service` and `broker` with `docker network connect` and neither restarts; existing Harness streams and tokens survive; the agent listener binds only on registered `harness-net-*` subnets; a recreate followed by `ao deploy` restores every attachment **[INFERENCE: Compose behaviour]** |
+| P25 | Postgres major upgrade: after the procedure of §5.10 the start does not enter recovery mode, every agent's `dataset_epoch` has moved and every cursor gets `409 cursor_generation_stale` once; starting without `ao upgrade finish` stops the start; the first base backup of the new major becomes `restorable` |
+| P26 | Logical import: an import into an empty database with `--exit-on-error` leaves the bundle's `db_uuid` out and the fresh one in; a bundle whose schema is older is migrated forward before post-data; an erasure recorded in the ledger after the bundle's `ledger_seq` is replayed idempotently, and one before it is not re-applied; every import ends in recovery mode |
 
 ---
 
@@ -746,6 +763,7 @@ Each is a named test; failures change the design, not the test. "Real Postgres" 
 | `ALTER ROLE … SET` applies a configuration default to a role | [ALTER ROLE](https://www.postgresql.org/docs/18/sql-alterrole.html) |
 | A running container can be connected to a further network | [docker network connect](https://docs.docker.com/reference/cli/docker/network/connect/) |
 | CloudNativePG recovery bootstraps a **new** cluster, not in place; physical backups only, `pg_dump` is not managed; tablespace add or remove needs a new base backup; a separate `walStorage` volume; a single cluster per database is the vendor recommendation | [recovery](https://cloudnative-pg.io/docs/1.31/recovery/), [backup](https://cloudnative-pg.io/docs/1.31/backup/), [tablespaces](https://cloudnative-pg.io/docs/1.31/tablespaces/), [storage](https://cloudnative-pg.io/docs/1.31/storage/), [FAQ](https://cloudnative-pg.io/docs/1.31/faq/) |
+| `pg_checkpoint` is a predefined role that may run `CHECKPOINT`; `pg_restore` has `--exit-on-error` and `-L` list files that select which archive entries are restored | [predefined roles](https://www.postgresql.org/docs/18/predefined-roles.html), [pg_restore](https://www.postgresql.org/docs/18/app-pgrestore.html) |
 
 Not verified against a primary source (**[INFERENCE]**), each a test in §8: that a full tablespace volume produces a per-agent `ERROR` and never a server stop (P11); the full-page-write multiplier of the WAL volume; the shared notification queue's cross-database coupling (the no-`LISTEN` rule is conservative either way); that Compose keeps runtime network attachments across a restart and does not recreate an unchanged container (P24); HNSW build time at 1M vectors; Docker Desktop on macOS network behaviour for runtime attachment.
 
@@ -755,12 +773,12 @@ Not verified against a primary source (**[INFERENCE]**), each a test in §8: tha
 
 | From | Needed | Used in |
 |---|---|---|
-| Execution (§5.6, §3.1) | The `restore_review` block reason and `agent_state.mode = 'recovery'`; the runner wipes and re-creates every slot's persistent areas and scratch on a restore | §5.3, §5.6 |
-| Execution (§4.7) | Maintenance Work-item kinds `erasure` and `workspace_sweep` | §6.2 |
+| Execution (§5.6, §3.1, §2) | The `restore_review` block reason and `agent_state.mode = 'recovery'`; the runner operation `area.reset` that restore, import and erasure use to wipe every slot's areas, and scratch deletion | §5.3, §5.6, §6.1 |
+| Execution (§4.7) | The maintenance Work-item kind `erasure` | §6.2 |
 | Memory (MEM-9, MEM-11.1) | The erasure job entry points (subject index, complete scan), the restore checks | §5.6, §6 |
-| Orchestration | Result cursors `(generation, seq)` and `409 cursor_generation_stale` on the Results API | §5.3 |
+| Orchestration | Result cursors `(generation, seq)` with generation `(timeline, dataset_epoch)`, compared with `!=`, and `409 cursor_generation_stale` on the Results API; the `deliveries` transport table | §3.5, §5.3, §5.10 |
 | Operations (§6) | The alert rules of §2.7 rendered by `ao deploy` | §2.7 |
-| Trust and egress (§5, §2.7) | The broker, its listeners and the per-slot and per-agent networks of §1.3, the broker's authorise, log and binding calls on the internal API (approval consumption is checked by the data service when the broker presents a call), and the rule that authenticated outbox delivery is not subject to tool sink rules | §1.3, §3.1, §3.5 |
+| Trust and egress (§5, §2.7, §3.6) | The broker, its listeners and the per-slot and per-agent networks of §1.3, the broker's authorise, log and binding calls on the internal API (approval consumption is checked by the data service when the broker presents a call), the rule that authenticated outbox delivery is not subject to tool sink rules, and the invalidation of every open or answered approval at restore and import | §1.3, §3.1, §3.5, §5.3 |
 
 ---
 
@@ -768,10 +786,9 @@ Not verified against a primary source (**[INFERENCE]**), each a test in §8: tha
 
 | Item | Milestone | What is left |
 |---|---|---|
-| Raising an orchestrator ceiling above `external` | M1 | The operator's choice per flow (trust-and-egress.md §4.2, §4.6); §3.4 fixes where a ceiling is applied and that it only lowers |
 | Runtime network attach under Compose | M1 | P24 verifies `docker network connect` behaviour and the reconnect after a recreate |
 | Public listeners and an ingress gateway | Later | Built only when a source must reach the platform directly; the data service's intake listener is the only inbound path until then |
-| Operator SSO and two-person rules for `recovery open` and `erase` | Later | Individual principals with `ao operator login` tokens are decided; an external IdP and quorum approvals are built when asked for |
+| Operator SSO and two-person rules for `recovery open` and `erase` | Later | Individual principals with `ao login` tokens (8 hours) are decided; an external IdP and quorum approvals are built when asked for |
 | Ledger with more than one data-service replica | M7 | One writer per segment with merged sequence, or one owning replica; the service runs with one replica until decided |
 | Backup tool | M7 | Raw `pg_basebackup` and scripts, pgBackRest, WAL-G or Barman Cloud; the requirements are fixed (§5.2) |
 | HNSW rebuild time at 1M vectors and the per-agent import RTO | M7 | A target, not a number (§5.8) |

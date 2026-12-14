@@ -13,7 +13,7 @@ Two compose files: one **platform** per factory (`deploy/platform/` once split o
 | `postgres` | One server: `ao_control` and a database per agent; pgvector, `pg_textsearch` and `pg_trgm`; `pg_wal` on its own volume; WAL archiving. No pooler: the data service holds bounded pools per agent | n/a |
 | ledger volume (M7), backup target | An append-only record of erasures and security events outside every database; base backups, the WAL archive and copied blobs on a separate disk | n/a |
 
-There is no ingress gateway and no connector container. The orchestrator reaches the data service's intake listener on its own network.
+There is no connector container and no public ingress. The orchestrator reaches the data service's intake listener on its own network.
 
 ## Agent services
 

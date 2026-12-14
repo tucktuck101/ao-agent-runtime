@@ -67,7 +67,7 @@ A standing goal the agent pursues across many **Runs**. It has a status, a progr
 _Avoid_: Goal, task, mission, target
 
 **Budget**:
-A limit on what the agent may spend in one **Run**: turns, cost or time. Reaching a **Budget** stops the **Run**. A per-day cap is a later feature.
+A limit on what the agent may spend in one **Run**: turns, cost or time. Each model call is charged when it settles, and reaching the **Budget** stops the **Run**, which can overshoot by at most one call. A per-day cap is a later feature.
 _Avoid_: Quota, limit, cap (as nouns for the concept)
 
 **Outcome**:
@@ -108,7 +108,7 @@ _Avoid_: Sandbox, subprocess
 One **Tool runner** with its own **Scratch area**, its own **Private areas** and its own link to the **Broker**. A **Run** is bound to one **Slot** while it executes tools.
 
 **Private area**:
-A persistent, named directory declared in `agent.yaml` (for example a repository clone) and instantiated once per **Slot**. It persists across that **Slot**'s **Runs** and is never shared with another **Slot**.
+A persistent, named directory declared in `agent.yaml` (for example a repository clone) and instantiated once per **Slot**. It persists across that **Slot**'s **Runs** and is never shared with another **Slot**. Its content is always `external`: an area carries no trust label.
 _Avoid_: Workspace area, shared area, volume
 
 **Scratch area**:
@@ -136,7 +136,7 @@ The **Platform** component that is the only network route of a **Tool runner**, 
 _Avoid_: Proxy (on its own), gateway
 
 **Broker adapter**:
-The **Broker** component that understands one kind of destination (git, a JSON API, a package registry), translates a tool call into the outbound request and derives its **Canonical operation**.
+The **Broker** component that understands one kind of destination (git, a JSON API, a package registry), builds the outbound request itself from the **Canonical operation** (method, URL, body and a closed set of headers; the caller's headers are never forwarded on effect requests) and recomputes the operation's digest at send.
 _Avoid_: Connector, integration
 
 **Destination allowlist**:
@@ -144,13 +144,13 @@ The operator-owned, per-agent list of hosts and destinations (a git organisation
 _Avoid_: Whitelist, egress policy
 
 **Canonical operation**:
-The method, URL and canonical body (or git ref and commit) of one outbound request, derived by a **Broker adapter** from the stored tool arguments. Its digest is what an approval binds.
+The method, URL and canonical body (or repository, git ref and commit) of one outbound effect request, derived by pure templating over the stored tool arguments and the tool's declaration in the shared contracts module. The data service derives it when it creates the **Human request** and the **Broker** recomputes it at send. Its digest is what an approval binds.
 
 **Permit**:
 A short-lived server-side record that lets the **Broker** perform one approved effect. It carries the digest of the **Canonical operation**, and the **Broker** refuses a request whose recomputed digest differs.
 
 **Ceiling**:
-The highest **Trust level** a credential may stamp on a **Trigger**. A **Trigger** part that names a stored **Result** by reference is stamped with the lower of that **Result**'s stored trust and the **Ceiling**.
+The highest **Trust level** a credential may stamp on a **Trigger**. The orchestrator's **Service credential** has a fixed **Ceiling** of `external`, so one agent's **Result** reaches the next as ordinary external content.
 
 ### Memory
 
@@ -166,7 +166,7 @@ _Avoid_: Summary, recap, handoff (a handoff note is a **Context policy** artefac
 A small, append-only piece of **Memory**: one statement with its source, **Trust level**, scope, when it was true and when it was learned.
 _Avoid_: Memory item, note, record
 
-**Observation**:
+**Observation** (Later):
 A consolidated belief about one topic, built from **Facts** and citing them. When new **Facts** contradict it, it is superseded by a revised version rather than overwritten.
 _Avoid_: Summary, insight, belief, mental model
 
@@ -175,10 +175,13 @@ A person, organisation, system or thing that **Facts** are about, recognised as 
 _Avoid_: Node, subject (except as a **Memory** scope), object
 
 **Read set**:
-The Memory item IDs and **Session** entry IDs the data service served to one **Run** through retrieval and `search_sessions`, plus the **Run**'s own **Session**. An erasure uses it to find the **Runs** that saw the erased content.
+The typed IDs of everything the data service served to one **Run** through a governed read (**Memory** items, **Session** entries, document versions, **Objective** checklist entries and blobs), written in the same transaction that serves the read, plus the **Run**'s own **Session**. An erasure uses it to find the **Runs** that saw the erased content.
+
+**Erasure hold**:
+The state an erasure puts each affected agent in: new claims stop, in-flight **Runs** whose **Read set** intersects the erased items are fenced and cancelled, the other in-flight **Runs** are awaited (an admin may force-cancel), then a stable inventory is scanned and the erasure finalised, and claims resume.
 
 **Erasure fence**:
-The flag an erasure sets on every non-terminal **Run** whose **Read set** or **Session** includes erased items. A fenced **Run** can no longer write a **Result**, start a journal record or obtain a **Permit**, and is cancelled.
+The flag an **Erasure hold** sets on every non-terminal **Run** whose **Read set** or **Session** includes erased items. A fenced **Run** can no longer write a **Result**, start a journal record or obtain a **Permit**, and is cancelled; a correlated **Work item** ends `failed` with reason `erased_input`.
 
 ### Data platform and operations
 
@@ -195,28 +198,25 @@ An explicit permission for one credential to read or write something in the **Da
 _Avoid_: Permission, role, ACL, access
 
 **Delivery module**:
-The part of the **Broker** process that sends **Results** to **Callbacks** and **Channel** deliveries, retrying until acknowledged or the 72-hour delivery window ends.
+The part of the **Broker** process that sends **Results** to **Callbacks** and **Channel** deliveries, delivering at least once: a delivery is complete on a `2xx` answer or when the 72-hour delivery window ends.
 
 **Callback**:
 An operator-registered HTTPS destination to which the **Delivery module** posts **Results**, signed as Standard Webhooks.
 _Avoid_: Webhook (on its own)
 
 **Result cursor generation**:
-The `generation` half of a **Result** cursor `(generation, seq)`. It is the Postgres timeline ID, which every restore to a point in time increases; a client presenting an older generation gets `409 cursor_generation_stale`, re-reads from the start and dedupes by `result_id`.
+The `generation` half of a **Result** cursor `(generation, seq)`. It is the pair `(timeline, dataset_epoch)`, written `<timeline>.<epoch>`: the Postgres timeline ID (read after a forced checkpoint), and a per-agent counter bumped by per-agent import, every fleet restore and the Postgres major-upgrade procedure. A client presenting a cursor whose generation differs from the current one gets `409 cursor_generation_stale`, re-reads from the start and dedupes by `result_id`.
 
 **Operator principal**:
-A named person known to the **Platform**, with one of three fixed roles per agent: `viewer`, `approver` or `admin`. Approvals, erasures (which need `admin`) and config changes are recorded against an **Operator principal**.
+A named person known to the **Platform**, with one of three fixed roles per agent: `viewer`, `approver` or `admin`. Approvals, erasures and role changes (both need `admin`) and config changes are recorded against an **Operator principal**.
 _Avoid_: Admin, operator account
 
 **Service credential**:
 A credential held by a system (the orchestrator or a script) with scoped rights. It can never approve a **Human request**.
 _Avoid_: API key, bot account
 
-**Relay**:
-A credentialed integration that fronts people, such as a chat app, and may assert an end user's identity within bounds the operator fixed.
-
 **Recovery mode**:
-The fail-closed state an agent is in after a restore or import until an operator opens it. Every unfinished **Work item** is blocked and **Private areas** are wiped and re-created.
+The fail-closed state an agent is in after a restore or import until an operator opens it. Every unfinished **Work item** is blocked, every open or answered approval is invalidated and **Private areas** are reset.
 
 **Ledger**:
-The append-only, hash-chained record of erasures and security events, kept outside the databases so that erasures are re-applied after a restore.
+The append-only, hash-chained record of erasures and security events, kept outside the databases so that erasures are re-applied after a restore. It is the only hash-chained record.

@@ -14,7 +14,7 @@ Pending, active, parked, done and failed **Work items**. Each records its priori
 |---|---|
 | Durability | **Must** survive any crash. A lost Work item is lost work, and nobody notices. |
 | Atomicity | **Must** be atomic: (a) taking the next item under an epoch, marking it active and linking its Run; (b) accepting a Trigger, checking its dedup key and correlation ID; (c) the terminal transition together with its Result and outbox rows. |
-| Access | Take the next item (Session heads, earliest deadline, fair sharing across sources); look up by ID or correlation ID; list by status. |
+| Access | Take the next item (Session heads, priority class and arrival order, per-source caps); look up by ID or correlation ID; list by status. |
 | Volume | Small: up to about 500 per agent per day (bursts of 10 Triggers a second), each about 1–5 KB; at most 4 active per agent. |
 | Retention | Active, parked and blocked items are kept until resolved; done and failed items are kept for 90 days, then pruned. A correlation ID stays bound after its data is purged. |
 | Concurrency | One Harness process per agent with up to 4 concurrent Runs; ownership is an Incarnation and every run-scoped write carries its epoch (fencing). |
@@ -56,7 +56,7 @@ A "started" record and a "completed" record for every tool call with side effect
 
 ### 4. Human requests, Parked runs and approval audit
 
-**Human requests** (kind `approval` or `question` plus subtype, the parked Run, the effect identity and the operation digest covered, expiry, default, state), their answers (the individual principal or the addressed user, relay, decision, text, time), Permits, and an audit log of every decision.
+**Human requests** (kind `approval` or `question` plus subtype, the parked Run, the effect identity and the operation digest covered, expiry, default, state), their answers (the individual principal or the addressed user, decision, text, time), Permits, and an audit log of every decision.
 
 | Property | Requirement |
 |---|---|
@@ -68,7 +68,7 @@ A "started" record and a "completed" record for every tool call with side effect
 | Concurrency | One writer, but answers from Channels race against expiry, so exactly-once consumption is essential. |
 | Latency | Not critical. |
 | Query | Who approved what and when; time to answer; requests that expired. |
-| Security | The audit log **must** be tamper-evident (hash-chained); approver identities are personal data. Service credentials never produce an approval; consumed approvals are also recorded in the ledger (M7) outside the database so a restore cannot replay them. |
+| Security | The audit log is append-only; tamper-evidence is provided by the ledger (M7) outside the database, the only hash-chained record, not by chains inside the database. Approver identities are personal data. Service credentials never produce an approval. After a restore every open or answered approval is invalidated. |
 
 ### 5. Objectives
 
@@ -87,12 +87,12 @@ Statement, status, `done_when` check, JSON progress checklist, review schedule a
 
 ### 6. Schedule bookkeeping and Budget spend ledger
 
-For each schedule: when it last fired, when it fires next, its failure streak, and whether it is paused (definitions live in agent.yaml and Extensions). The spend ledger has one row per model or embedding attempt (a reservation settled or released): tokens in, out and cached, cost in USD, model, price version, and links to Run, Objective and schedule. A payload manifest per attempt lets the Run viewer show what was sent and received.
+For each schedule: when it last fired, when it fires next, its failure streak, and whether it is paused (definitions live in agent.yaml and Extensions). The spend ledger has one row per model or embedding attempt, charged when it settles: tokens in, out and cached, cost in USD, model, price version, and links to Run, Objective and schedule. A payload manifest per attempt lets the Run viewer show what was sent and received.
 
 | Property | Requirement |
 |---|---|
 | Durability | **Must** be durable; losing "last fired" causes missed or duplicate runs, and losing spend lets a Run overspend after a restart. |
-| Atomicity | **Must** record a firing and create its Work item in one step; a reservation is made before each call and settled in the same step as the model-call Session entry. |
+| Atomicity | **Must** record a firing and create its Work item in one step; each model call is charged in the same step as its model-call Session entry. |
 | Access | Find due schedules; the Run's total spend before every call, so the total must be cheap (a running total or an indexed sum). A daily cap is Later. |
 | Volume | Spend ledger: about 10,000 attempts a day per agent plus retries, about 200 bytes each. |
 | Retention | Spend rows kept 1 year, rolled up into daily totals after 90 days; schedule state lasts as long as its schedule. |
@@ -101,7 +101,7 @@ For each schedule: when it last fired, when it fires next, its failure streak, a
 
 ### 7. Intake and delivery bookkeeping
 
-Dedup and coalescing keys with rate-limit counters; one **Result** per Work item (the **Outcome**, typed fields, artefact references) plus a delivery outbox (one record per callback or relay delivery, with retries and digest accumulation, claimed by the broker's delivery module); correlation bindings; config versions (a hash mapped to a snapshot of agent.yaml, prompts and tool definitions).
+Dedup and coalescing keys with rate-limit counters; one **Result** per Work item (the **Outcome**, typed fields, artefact references) plus a delivery outbox (one record per callback delivery, with retries and digest accumulation, claimed by the broker's delivery module); correlation bindings; config versions (a hash mapped to a snapshot of agent.yaml, prompts and tool definitions).
 
 | Property | Requirement |
 |---|---|
@@ -122,7 +122,7 @@ The workspace has persistent **areas** (declared per agent and instantiated as o
 | Volume | Workspace: quotas per area, per scratch and per agent (80 GiB by default). Blobs: likely larger than the Session logs; a quota per agent. |
 | Retention | Areas: managed by the Application and the agent, never pruned by the Harness; provenance recorded per area. Blobs: expire after 90 days unless cited by Memory; garbage-collected once nothing refers to them. |
 | Backup | Blobs are copied continuously; workspaces are not backed up. After a restore, persistent areas are wiped and re-created (re-clone). Blobs written in the last copy interval may be missing; the restore reports them. |
-| Security | **Must** keep the state store, blobs and credentials outside the workspace, where tools cannot reach them. Workspace files are erasable through the subject index and the complete scan. |
+| Security | **Must** keep the state store, blobs and credentials outside the workspace, where tools cannot reach them. Erasure resets every area copy of the affected agents and deletes their retained scratch, so no scan of workspace files is needed. |
 
 ### 9. Memory
 
@@ -154,7 +154,7 @@ JSON documents in collections per agent, with versioned updates, replacing serve
 
 ### 11. Platform control state and the ledger
 
-The agent registry, credentials and their generations, operator principals, quotas, heavy-job slots and the erasure job table live in the control database. The result-cursor generation is the Postgres timeline ID, not a stored value. The ledger (M7), outside every database, holds only erasure and security records (revocations, consumed approvals, retirements), kept there so that erasures are re-applied after a restore.
+The agent registry, credentials and their generations, operator principals, quotas, heavy-job slots, the erasure job table and each agent's dataset epoch live in the control database. The result-cursor generation is the Postgres timeline together with that dataset epoch. The ledger (M7), outside every database, holds only erasure and security records (revocations, retirements), kept there so that erasures are re-applied after a restore.
 
 | Property | Requirement |
 |---|---|
@@ -174,7 +174,7 @@ These apply to the store as a whole. The R-numbers refer to [data-store-prior-ar
 |---|---|---|
 | R13 | Several writers (concurrent Runs of one agent, and many agents on one server) coordinate safely: Work items are claimed under epochs and fencing by an owning Incarnation, and shared objects use versioned updates. Replaces the single-writer requirement ([ADR-0015](../adr/0015-load-target-team-tier-external-orchestration.md)) | Must |
 | R16 | The schema is versioned and migrated forward, expand-only with an additive API until the first contract migration, with N and N-1 versions of the service and Harness both supported and the previous version recoverable | Must |
-| R20 | All durable state can be backed up without pausing any agent (base backups, a continuous WAL archive and continuous blob copy), and restored to a point in time, with a tested restore and a ledger (M7) that re-applies erasures and security records. After a restore every unfinished item is blocked for operator review. Restoring one agent is a logical export and import. Deleted data stays in backups until they expire (30 days by default) | Must |
+| R20 | All durable state can be backed up without pausing any agent (base backups, a continuous WAL archive and continuous blob copy), and restored to a point in time, with a tested restore and a ledger (M7) that re-applies erasures and security records. After a restore every unfinished item is blocked for operator review and every open or answered approval is invalidated. Restoring one agent is a logical export and import. Deleted data stays in backups until they expire (30 days by default) | Must |
 | R3 | Each entry has a fixed type and timestamp plus a flexible JSON body; entries of unknown types are kept, not rejected | Should |
 | R21 | Growth is measured per kind of data and per agent against a byte quota, and old Sessions are compressed (separate from Context compaction); archival is Later | Should |
 | R22 | High-volume diagnostic writes do not share the write path with Session, journal and queue writes | Should |

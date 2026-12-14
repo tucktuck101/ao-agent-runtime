@@ -25,12 +25,20 @@ The agent processing one **Work item**, from handing it over until the agent has
 _Avoid_: Turn, execution, invocation
 
 **Session**:
-The conversation history a **Run** takes place in. Several **Runs** can share one **Session**.
-_Avoid_: Conversation, thread, context, chat
+The complete, append-only history a **Run** takes place in. Several **Runs** can share one **Session**. Nothing is removed from it.
+_Avoid_: Conversation, thread, chat, transcript
 
 **Session strategy**:
 The rule that decides which **Session** a **Work item** joins: a fresh one, or an existing one continued by a shared key.
-_Avoid_: Memory strategy, context policy
+_Avoid_: Memory strategy
+
+**Context**:
+What the model is actually shown on one call, built from a **Session** by the **Context policy**. It is usually smaller than the **Session**.
+_Avoid_: Prompt, history, memory, window
+
+**Context policy**:
+The rule that builds the **Context** from a **Session**: clearing old tool results, compacting older turns, or resetting from a handoff note.
+_Avoid_: Compaction (as the general term), memory management
 
 **Extension**:
 A unit of **Application** code that registers tools, hooks, **Triggers** and schedules with the **Harness**.
@@ -49,5 +57,25 @@ A **Run** suspended while it waits on a **Human request**. The answer arrives as
 _Avoid_: Paused, blocked, waiting run
 
 **Objective**:
-A standing goal the agent pursues across many **Runs**. It has a status and accumulates progress notes, and may be reviewed on a schedule.
+A standing goal the agent pursues across many **Runs**. It has a status, a progress checklist and an optional review schedule. The agent can only propose that it is done; an independent check confirms it.
 _Avoid_: Goal, task, mission, target
+
+**Budget**:
+A limit on what the agent may spend: turns, cost or time for one **Run**, or cost per day for the agent, an **Objective** or a schedule. Reaching it stops or defers work.
+_Avoid_: Quota, limit, cap (as nouns for the concept)
+
+**Trust level**:
+How far a **Work item**'s origin is trusted: operator, user or external. It decides which tools its **Run** may use.
+_Avoid_: Trust label, privilege, clearance
+
+**Effect class**:
+What a tool call can change: nothing (read), only the workspace, the outside world (external), or something irreversible (destructive). Approval rules are written against effect classes.
+_Avoid_: Risk level, permission level, tool category
+
+**Outcome**:
+How a **Run** ended, from a person's point of view: nothing to report, a report, an alert, or failed. **Channels** decide what to deliver based on it.
+_Avoid_: Result, status, response
+
+**Sub-run**:
+A child **Run** started by a parent **Run** to do part of its work, in its own **Session**. It never has more trust, tools or **Budget** than its parent, and returns only a summary.
+_Avoid_: Subagent, child agent, worker

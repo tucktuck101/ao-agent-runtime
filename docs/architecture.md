@@ -49,20 +49,23 @@ flowchart LR
 
 | Area | Decision | Module |
 |---|---|---|
-| Concurrency | One **Run** at a time per agent; concurrency comes from the queue: steer, follow up, priorities | `work`, `loop` |
+| Concurrency | One top-level **Run** at a time per agent; concurrency comes from the queue (steer, follow up, priorities). Later, **Sub-runs** can run in parallel inside the active Run | `work`, `loop` |
 | Async model | Plain `asyncio` | all |
 | Providers | Own message/event model; adapters over official SDKs, Anthropic and OpenAI-compatible first; a scripted faux provider for tests ([ADR-0004](adr/0004-own-provider-interface-over-official-sdks.md)) | `providers` |
-| Sessions | **Session strategy**, pluggable: a fresh **Session** per **Work item** by default, or keyed threads | `sessions` |
-| State | One SQLite file for all durable state (Sessions, queue, schedules, Objectives, Human requests), behind a storage interface | `storage` |
+| Sessions and Context | **Session strategy**, pluggable: a fresh **Session** per **Work item** by default, or keyed threads. The Session is the full append-only log; a pluggable **Context policy** builds the **Context** from it (clear old tool results, compact, reset with handoff). Context order: stable system prompt and tools first, the Session, then a changing "situation" block (Objectives, time, Trust level, Budget left) in the latest message; cache-hit rate recorded | `sessions` |
+| State | One SQLite file for all durable state (Sessions, queue, schedules, Objectives, Human requests, tool-call journal), behind a storage interface. Durable work stores the config version it was created under; on a mismatch, policy is re-checked and the work continues under the new config with a note | `storage` |
+| Recovery | Interrupted Runs resume from the Session log, delivered at least once with dedup, and fail after N crashes. Tools with side effects are journalled; interrupted calls are marked unknown and never re-run automatically ([ADR-0007](adr/0007-at-least-once-runs-with-side-effect-journal.md)) | `lifecycle`, `work`, `tools` |
+| Intake | Rules per Trigger source: dedup keys, coalescing within a debounce window, rate limits, and a bounded queue that sheds low-priority items. HTTP returns 202 when accepted, 200 for a duplicate, 429 when rate-limited | `triggers`, `work` |
+| Budgets | **Budget** per Run (turns, cost, wall-clock time), per day (agent, Objective, schedule), and a no-progress guard; repeated failures pause the schedule and raise a Human request | `work`, `loop` |
 | Extensibility | Pi-style `setup(agent)` **Extensions** in `agent/extensions/`, with installed packages via entry points later; Python tools are native, MCP servers are supported | `extensions`, `tools` |
 | Configuration | `agent.yaml` validated with Pydantic v2; secrets come only from environment variables | `config` |
-| Communication | A built-in HTTP **Channel** (FastAPI + uvicorn): Triggers in, status, Human requests, streamed output; the `ao` CLI client | `channels`, `cli` |
-| Security | Layered tool isolation: confined subprocesses, scrubbed environment, a policy check on every call, approval when required, the container as the outer wall ([ADR-0005](adr/0005-layered-tool-isolation.md)) | `security`, `tools` |
-| Human-in-the-loop | A **Human request** parks the Run; the answer arrives as a Work item that resumes it; expired requests use the configured default | `human` |
-| Objectives | Standing goals with a status, agent-written progress notes and optional scheduled reviews; active ones go into every Run's system prompt | `objectives` |
+| Communication | A built-in HTTP **Channel** (FastAPI + uvicorn): Triggers in, status, Human requests, streamed output; the `ao` CLI client. Each Run ends with an **Outcome** (nothing to report, report, alert, failed); each Channel has a delivery policy per Outcome, digests included | `channels`, `cli` |
+| Security | Layered tool isolation ([ADR-0005](adr/0005-layered-tool-isolation.md)). Every Work item carries a **Trust level** (operator, user, external) that gates tool policy, and untrusted content goes in delimited data blocks ([ADR-0006](adr/0006-trust-level-gates-tool-policy.md)). Approval rules target **Effect classes** (read, workspace, external, destructive) and fail closed. No internet access: tool subprocesses have no network, and web tool interfaces return "under development" ([ADR-0008](adr/0008-no-internet-until-web-capability.md)) | `security`, `tools` |
+| Human-in-the-loop | A **Human request** parks the Run; the answer arrives as a Work item that resumes it; expired requests use the configured default. Approvers are authenticated with roles; each answer is bound to the request ID, the approver and the hash of the exact tool-call arguments, consumed once atomically, and audited | `human`, `channels` |
+| Objectives | Standing goals with a status, a JSON progress checklist and optional scheduled reviews, shown in the situation block. The agent only proposes completion; a `done_when` check confirms it (command, evaluator model, or human by default) | `objectives` |
 | Scheduling | Own asyncio scheduler, `croniter` for parsing, last-fired times in SQLite, a missed-run policy per schedule | `scheduling` |
-| Observability | JSON logs carrying Work item, Run and Session IDs; `/health`, `/ready`, `/status`; usage per Run; OpenTelemetry traces and metrics from the start (OTLP via `OTEL_*` environment variables) | `observability` |
-| Testing | pytest + pytest-asyncio, test-first, end to end through the faux provider | `tests/` |
+| Observability | JSON logs carrying Work item, Run and Session IDs; `/health`, `/ready`, `/status`; OpenTelemetry from the start, following the GenAI semantic conventions as fully as possible. Spans: Work item → Run → model calls, tool calls, Human requests, compactions; attributes include Trigger source, Trust level, config version, Budget used, cache hits, Outcome, stop reason and approver. Content capture and secret scrubbing are separate settings (defaults: both on) | `observability` |
+| Testing | Harness tests only: pytest + pytest-asyncio, test-first, end to end through the faux provider, never calling a real model. Scenario evals against real models are deferred | `tests/` |
 
 ## agent.yaml (starting shape)
 
@@ -79,17 +82,28 @@ objectives:
   - id: track-topic
     statement: Track new papers on agent memory and summarise weekly
     review: "0 9 * * MON"
+    done_when: { human: true }  # or command: "...", or evaluator: "criteria"
+budgets:
+  run: { max_turns: 40, max_cost_usd: 2.00, max_minutes: 30 }
+  daily: { agent_usd: 20.00 }
+  no_progress: { turns_without_tools: 5, failed_runs_pause_after: 3 }
 schedules:
   - id: morning-scan
     cron: "0 7 * * *"
     work: Scan sources for new items on active objectives
     missed: run-once           # or skip
+    budget: { daily_usd: 5.00 }
 sessions:
   strategy: per-work-item      # or thread (keyed)
+  context_policy: { clear_tool_results: true, compact_at: 0.7 }
 tools:
-  builtin: [read, write, edit, bash, web_fetch]
+  builtin: [read, write, edit, bash]
   deny: []
-  require_approval: [bash]
+  approval:                    # by effect class; overridable per tool and Trust level
+    read: never
+    workspace: never
+    external: ask
+    destructive: always
   mcp_servers: {}
 skills: skills/
 extensions: [extensions/]
@@ -98,6 +112,9 @@ channels:
 human_requests:
   default_timeout: 24h
   on_timeout: deny
+telemetry:
+  capture_content: true
+  scrub_secrets: true
 ```
 
 ## Repository-local agent resources

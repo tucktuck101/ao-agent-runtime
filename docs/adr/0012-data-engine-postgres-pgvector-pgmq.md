@@ -6,7 +6,7 @@ The engine exposes typed ports (`SessionStore`, `WorkQueue`, `EventBus`, `Journa
 
 ## Considered Options
 
-- **One SQLite file (the earlier Q7 decision).** Rejected because it allows one writer on one host and cannot serve the concurrent Runs and shared fleet store required by ADR-0009.
+- **One SQLite file (the earlier Q7 decision).** Rejected because it allows one writer on one host and cannot serve the concurrent Runs and shared fleet store required by ADR-0015 (replacing ADR-0009).
 - **SQLite for dev, Postgres later, both behind the interface.** Rejected as two implementations of every port to keep in sync.
 - **Postgres plus a dedicated broker, vector store or graph database.** Rejected to keep the stack minimal; each can be added later as an adapter.
 - **Our own `SKIP LOCKED` queue tables, or NATS JetStream.** pgmq gives SQS-style semantics, FIFO groups and topics while staying transactional; NATS cannot share a transaction with Postgres.

@@ -22,6 +22,6 @@ Memory is meant to be the Harness's defining strength. It is built in two layers
 
 ## Consequences
 
-- The store needs keyword search, a vector index, graph traversal and time-range queries over memory, as well as transactions linking Memory to its Sessions. This feeds into re-evaluating the store choice (Q7, ADR-0009).
+- The store needs keyword search, a vector index, graph traversal and time-range queries over memory, as well as transactions linking Memory to its Sessions. This feeds into re-evaluating the store choice (Q7, ADR-0015 (replacing ADR-0009)).
 - An embedding provider call is now part of normal operation.
 - Copying Hindsight prompts or code requires its MIT notice (copyright Vectorize AI, with the source commit) in `THIRD_PARTY_NOTICES.md`. Our subsystem must not be named "Hindsight" (trademark).

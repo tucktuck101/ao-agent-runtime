@@ -84,3 +84,20 @@ The adversarial reviews are in [codex-critique.md](codex-critique.md) (CX-) and 
 | **Total** | **19** | **27** |
 
 No finding was dismissed outright. Every fault has an agreed direction; none is closed until the design documents are rewritten to include the critic's conditions.
+
+## Scope change after the review (ADR-0015)
+
+Revisiting the load target replaced ADR-0009 with [ADR-0015](../adr/0015-load-target-team-tier-external-orchestration.md): team-tier agents with no replicas, a few concurrent Runs inside one process, a database and data service per agent on a shared Postgres server, and an external orchestrator between agents. Effect on the findings:
+
+| Finding | Effect |
+|---|---|
+| CX-05, FB-07 | Closed by scope: no takeover between replicas or agents. Restart recovery on the same workspace still has to verify the workspace's identity and incarnation |
+| CX-09, FB-05 | Closed by scope: pgmq dropped; delivery uses an outbox table; Work items and maintenance jobs live in our own leased tables |
+| FB-20, CX-18 | Closed by scope: the pgmq-driven Postgres pin is gone; choose the major version on its own merits |
+| CX-08, FB-14 (RLS parts) | Mostly closed: a database per agent removes row-level security between agents; scopes inside one agent still need it, and identity binding to the right agent database still applies |
+| CX-13, FB-21, CX-14, FB-22 (fleet parts) | Fleet fairness and isolation between agents are gone; scope filtering, scan bounds, deadline selection and fair sharing across sources inside one agent remain |
+| CX-15, FB-13 | Reduced: each agent's database migrates with its own data service; compatibility in both directions and online DDL still apply within one agent |
+| FB-08 | Closed: the target is now evidenced by a stated use case, recorded with who set it and why; the capacity model and load test remain |
+| CX-01, FB-03 | Remain: concurrent Runs and restart recovery still need claim epochs and fencing, but only within one process |
+
+All other findings are independent of scale and remain as recorded.

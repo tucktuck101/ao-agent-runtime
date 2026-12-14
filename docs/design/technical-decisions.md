@@ -63,7 +63,7 @@ Rotating a static secret means adding the new one, letting it overlap with the o
 **TD-13: Queues are a fixed set of pgmq queues:** `triggers`, `work_high`, `work_normal`, `work_low`, `deliveries`, `maintenance`, plus an `events` topic for later messages between agents.
 
 - **Priority:** strict, with aging. A low-priority message older than a configurable age (default 10 minutes) is claimed as if it were one level higher, so it cannot starve.
-- **Leases:** the lease is pgmq's visibility timeout (default 5 minutes). A running Run heartbeats with `set_vt` every minute, and a lost heartbeat means another worker can take the Work item over (ADR-0009).
+- **Leases:** the lease is pgmq's visibility timeout (default 5 minutes). A running Run heartbeats with `set_vt` every minute, and a lost heartbeat means another worker can take the Work item over (ADR-0015 (replacing ADR-0009)).
 - **One Run per Session:** enforced by a `session_locks` row taken in the claim transaction. pgmq FIFO groups are not used for this, because they apply within one queue and our Work items span three priority queues.
 - **Dedup keys:** in `trigger_keys`, with an expiry. A periodic job archives processed messages.
 

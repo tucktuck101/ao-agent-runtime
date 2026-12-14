@@ -135,7 +135,7 @@ The workspace is the confined directory where tools read and write the agent's w
 | Access | Keyword search; vector similarity search (with the embedding model recorded per vector); graph traversal over Entities and Facts; time-range queries on both time axes; filters by scope, kind and Trust level; reciprocal rank fusion across channels; following links from Memory back to its sources. |
 | Volume | Facts grow with Runs (illustrative: 1–20 per Run); embeddings dominate size (about 6 KB per vector at 1,536 floats). |
 | Retention | Kept indefinitely; removed only by a deletion cascade. Superseded Observations are kept for audit unless purged by deletion. |
-| Concurrency | Maintenance jobs are leased and run alongside Runs, possibly on several agents (ADR-0009); Observation updates are versioned. |
+| Concurrency | Maintenance jobs are leased and run alongside Runs, possibly on several agents (ADR-0015 (replacing ADR-0009)); Observation updates are versioned. |
 | Latency | Building the briefing must take under about 200 ms before a Run starts; recall within a Run is under 1 s. |
 | Security | Quarantined Memories **must** never be returned to a Run until promoted; scope filters **must** be enforced by the store query, not after it. |
 
@@ -147,7 +147,7 @@ These apply to the store as a whole. The R-numbers refer to [data-store-prior-ar
 
 | # | Requirement | Level |
 |---|---|---|
-| R13 | Several writers (concurrent Runs and agents in a fleet) coordinate safely: Work items are claimed under leases with owner tokens, and shared objects use versioned updates. Replaces the single-writer requirement ([ADR-0009](../adr/0009-concurrent-runs-and-shared-store.md)) | Must |
+| R13 | Several writers (concurrent Runs and agents in a fleet) coordinate safely: Work items are claimed under leases with owner tokens, and shared objects use versioned updates. Replaces the single-writer requirement ([ADR-0015](../adr/0015-load-target-team-tier-external-orchestration.md)) | Must |
 | R16 | The schema is versioned and migrated forward on open, atomically, with the previous version recoverable | Must |
 | R20 | All durable state can be backed up as one consistent unit while the agent runs, with a tested restore. Deleted data stays in backups until they expire (30 days by default) | Must |
 | R3 | Each entry has a fixed type and timestamp plus a flexible JSON body; entries of unknown types are kept, not rejected | Should |
@@ -159,7 +159,7 @@ These apply to the store as a whole. The R-numbers refer to [data-store-prior-ar
 
 ## Scale and topology
 
-- **Design target: heavy automation.** 10k+ Runs and 200k+ model calls a day, peaks of about 500 incoming Triggers a second, and raw history in the terabytes per year if nothing is pruned. The load can come from one agent running concurrent Runs or from a fleet sharing a store ([ADR-0009](../adr/0009-concurrent-runs-and-shared-store.md)).
+- **Design target: heavy automation.** 10k+ Runs and 200k+ model calls a day, peaks of about 500 incoming Triggers a second, and raw history in the terabytes per year if nothing is pruned. The load can come from one agent running concurrent Runs or from a fleet sharing a store ([ADR-0015](../adr/0015-load-target-team-tier-external-orchestration.md)).
 - **Topology.** One data layer shared by every agent in a deployment is a **must**; dev and testing use the same data layer with one agent. No storage is re-implemented per agent.
 - **Deployment.** Docker now; Kubernetes with CloudNativePG later; runtime environments may become Kata microVMs. The data layer **must** run unchanged across all of these.
 - **Growth.** At this scale, storage compression and archiving (R21) are effectively required, since Session text is kept indefinitely.

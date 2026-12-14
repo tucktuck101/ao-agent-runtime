@@ -240,7 +240,7 @@ Recurring clusters, from issue titles and the ones I could read in the source:
 
 ## What to borrow
 
-Analysis, labelled **[Inference]** where it goes beyond what the sources state. Verdicts are for an always-on **Harness** with **Sessions**, **Objectives**, **Runs**, **Trust levels**, a no-internet core and a store that must serve a fleet ([ADR-0009](../adr/0009-concurrent-runs-and-shared-store.md)).
+Analysis, labelled **[Inference]** where it goes beyond what the sources state. Verdicts are for an always-on **Harness** with **Sessions**, **Objectives**, **Runs**, **Trust levels**, a no-internet core and a store that must serve a fleet (ADR-0009 (since replaced by [ADR-0015](../adr/0015-load-target-team-tier-external-orchestration.md))).
 
 | Idea | Hindsight mechanism | Verdict | Reason |
 |---|---|---|---|

@@ -59,7 +59,7 @@ flowchart LR
 
 | Area | Decision | Module |
 |---|---|---|
-| Concurrency | Up to `max_concurrent_runs` top-level **Runs** per agent (default 1); one Run per **Session** at a time; a workspace area per Run; Budgets reserved before each call; steering targets a Run or Session. Fleets can share a store, with Work items claimed under leases ([ADR-0009](adr/0009-concurrent-runs-and-shared-store.md)). **Sub-runs** later run in parallel inside a Run | `work`, `loop` |
+| Concurrency | Up to `max_concurrent_runs` top-level **Runs** per agent (default 1); one Run per **Session** at a time; a workspace area per Run; Budgets reserved before each call; steering targets a Run or Session. Fleets can share a store, with Work items claimed under leases ([ADR-0015](adr/0015-load-target-team-tier-external-orchestration.md)). **Sub-runs** later run in parallel inside a Run | `work`, `loop` |
 | Async model | Plain `asyncio` | all |
 | Providers | Own message/event model; adapters over official SDKs, Anthropic and OpenAI-compatible first; a scripted faux provider for tests ([ADR-0004](adr/0004-own-provider-interface-over-official-sdks.md)) | `providers` |
 | Sessions and Context | **Session strategy**, pluggable: a fresh **Session** per **Work item** by default, or keyed threads. The Session is the full append-only log; a pluggable **Context policy** builds the **Context** from it (clear old tool results, compact, reset with handoff). Context order: stable system prompt and tools first, the Session, then a changing "situation" block (Objectives, time, Trust level, Budget left) in the latest message; cache-hit rate recorded | `sessions` |

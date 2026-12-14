@@ -26,3 +26,17 @@ A reusable template for always-on AI agents. A Python runtime (`src/ao_runtime/`
 - Depend on the documented Pi RPC protocol only, not on Pi internals.
 - Deterministic operational logic stays in Python; reasoning stays in Pi.
 - Record hard-to-reverse, non-obvious trade-offs as ADRs in `docs/adr/` (format: `.agents/skills/domain-modeling/ADR-FORMAT.md`).
+
+## Agent skills
+
+### Issue tracker
+
+GitHub Issues on tucktuck101/ao-agent-runtime, via the `gh` CLI. See `docs/agents/issue-tracker.md`.
+
+### Triage labels
+
+Default vocabulary: `needs-triage`, `needs-info`, `ready-for-agent`, `ready-for-human`, `wontfix`. See `docs/agents/triage-labels.md`.
+
+### Domain docs
+
+Single-context: root `GLOSSARY.md` (created lazily) and `docs/adr/`. See `docs/agents/domain.md`.

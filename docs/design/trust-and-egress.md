@@ -44,11 +44,11 @@ Companion designs: [execution.md](execution.md) (tool runner, journal, Parked ru
 
 Items 1 to 4 were taken by the maintainer after the second review and are adopted here without change. Items 5 to 7 are later decisions that refine them and win where they differ.
 
-1. **Trust model A.** Provenance is stamped on every Session entry everywhere, but low trust does not by itself block a tool. Gating happens at **sinks**: per-agent operator allowlists of destinations (orchestrator callback, git organisation, Slack channel, registries). Sending to an allowlisted destination needs no approval. Sending elsewhere, or a destructive or credentialed effect, needs approval when the Run has seen external content. External-derived Memory is labelled and quoted as data, not hidden. Approvals per agent per day (target: under 5) is a design metric measured in the load test. This replaces the scalar effective-trust taint (FB2-01).
+1. **Trust model A.** Provenance is stamped on every Session entry everywhere, but low trust does not by itself block a tool. Gating happens at **sinks**: per-agent operator allowlists of destinations (orchestrator callback, git organisation, Slack channel, registries). Reads from allowlisted sources pass. Every credentialed action that is not listed in the destination's `auto_effects` asks for human approval, whether or not the Run has seen external content; sending to a destination that is not on the allowlist is refused or asked per [§2.2](#22-two-layers-reachable-hosts-and-destination-entries). External-derived Memory is labelled and quoted as data, not hidden. Approvals per agent per day (target: under 5 in steady state) is a design metric measured in the load test. This replaces the scalar effective-trust taint (FB2-01).
 2. **Trust across agents.** A trust ceiling per ingress credential (the orchestrator defaults to `external`). Outcomes carry provenance and a maximum trust signed by the producing agent's data platform. The receiver takes the minimum of the signed trust and the forwarding credential's ceiling. Triggers can only declare lower trust. The orchestrator's routing credential is separate from operator authority (CX2-02, FB2-02).
 3. **Egress and credentials.** An egress proxy with a credential broker, part of the data platform. The tool runner's only network route is the broker, which allows only per-agent allowlisted destinations. Credentials are injected by the broker; neither the tool runner nor the Harness holds effect credentials (the Harness keeps only its model-provider key and data-service token). The broker refuses credentialed effects that need approval unless a matching consumed approval exists; reads from allowlisted sources pass; every request is logged against the Run. stdio MCP servers run in their own sandboxed containers under the same egress rule; remote MCP servers are reached through the broker. ADR-0008 is reworded to "no general internet access" ([ADR-0017](../adr/0017-brokered-egress-credential-broker-no-general-internet.md); FB2-03, FB2-04).
 4. **Topology A.** One data service routing by agent credential; one Postgres with a database per agent behind a pooler.
-5. **`auto_effects` is empty by default.** It is configurable per destination, but until an operator chooses otherwise every credentialed action asks for human approval. The approval offers "allow once" (the intended default: one permit) or "always allow", which adds that effect to the destination's `auto_effects` in the operator-owned egress config, a versioned, audited change made by the approving operator principal. Destructive classes may be configured to forbid "always allow" ([§3.9](#39-allow-once-and-always-allow)). Approvals will be higher at first and fall as operators choose "always allow" ([§8](#8-approval-volume-metric-and-load-test)).
+5. **`auto_effects` is empty by default; every credentialed action not in it asks.** It is configurable per destination, but until an operator chooses otherwise every credentialed action asks for human approval, regardless of whether the Run has seen external content (exposure no longer decides whether to ask). The approval offers "allow once" (the intended default: one permit) or "always allow", which adds that effect to the destination's `auto_effects` in the operator-owned egress config, a versioned, audited change made by the approving operator principal. "Always allow" is never offered for classes in `egress.always_allow_forbidden` (default `[destructive]`), and a relay can only allow once ([§3.9](#39-allow-once-and-always-allow)). Approvals will be higher at first and fall as operators choose "always allow" ([§8](#8-approval-volume-metric-and-load-test)).
 6. **Technical decisions taken during integration.** The `CONNECT` request line on the isolated internal network is cleartext, an accepted exception to "TLS on every connection" (the TLS inside the tunnel is end to end; [§5.2](#52-network-design)). The default Harness route profile is `broker_tunnel` ([§5.11](#511-harness-egress-confinement)).
 7. **Inbound Channels.** Webhook-style sources run as adapters in the ingress gateway, with signing secrets held by the platform; polling sources run as connector containers beside the gateway, with credentials from the broker, submitting Triggers through an ingress credential with a ceiling ([data-platform.md §3](data-platform.md#3-ingress-separation)). The Harness has no inbound Channel.
 
@@ -73,7 +73,7 @@ The glossary carries **Exposure**, **Sink**, **Broker**, **Destination allowlist
 
 | Term | Meaning |
 |---|---|
-| **Exposure** | A per-Run, monotone, server-derived level: the lowest **Trust level** among everything the data platform delivered to the Run (the Work item's ingress trust, broker responses, Memory reads, bound workspace areas). It gates *sinks*, never tools. It replaces the effective-trust taint |
+| **Exposure** | A per-Run, monotone, server-derived level: the lowest **Trust level** among everything the data platform delivered to the Run (the Work item's ingress trust, broker responses, Memory reads, bound workspace areas). It never removes a tool and never decides whether a credentialed action asks (that is `auto_effects`, [§2.5](#25-the-decision-table)); it is recorded and governs Memory labelling, the `forget` rule and attestation trust. It replaces the effective-trust taint |
 | **Sink** | Any place where data or effects leave the agent's boundary: a broker request, a Channel delivery, an Outcome report, a Human-request notification |
 | **Egress broker** (**broker**) | The data-platform component that is the only network route of the tool runner and MCP hosts, holds all effect credentials, injects them, and enforces sink rules per request |
 | **Destination entry** | One operator-declared destination identifier for an agent (a git organisation, a Slack channel, a callback path) with the effects that need no approval |
@@ -157,15 +157,15 @@ The **delivered set** is everything the data platform itself handed to or record
 - **Monotone.** Within a Run it only goes down. It is stored as `exposure_marks(run_id, seq, kind, source_ref, level, at)` plus a cached minimum on the Work item.
 - **Server-derived, not reported.** Items 1 to 5 are all observed by the data service or the broker. The Harness cannot lower exposure. It may add a mark (`mark_exposure(source)`, to be conservative); the platform takes the minimum.
 - **It never changes tool availability.** The tool list of a Run is fixed per Run, as FB-26 recommended; this keeps prompt caching stable and removes mid-Run policy changes.
-- **It is allowed to saturate.** A Run that checks out a repository is exposed from the first `bind`. Under model A this is harmless by construction: exposure only matters at sinks, and a sink on the allowlist passes. FB2-01's failure scenario (every Outcome delivery an approval, Memory hidden from every reporting Run) cannot occur, because Outcome reports go to an allowlisted callback ([§2.7](#27-channel-deliveries-and-outcome-reports)) and Memory is shown quoted ([§7](#7-memory-implications)).
-- **Gate threshold.** Sink rules treat a Run as **exposed** when `level < trust.gate_below`; the default is `user`, so `external` activates them. An operator who also distrusts `user` input (public chat) sets `gate_below: operator`. This setting is operator-owned.
+- **It is allowed to saturate.** A Run that checks out a repository is exposed from the first `bind`. This is harmless by construction: exposure does not decide whether a credentialed action asks (every one not in `auto_effects` asks, for a clean Run as much as an exposed one), and it does not gate Outcome reports to the allowlisted callback. FB2-01's failure scenario (every Outcome delivery an approval, Memory hidden from every reporting Run) cannot occur, because Outcome reports go to an allowlisted callback ([§2.7](#27-channel-deliveries-and-outcome-reports)) and Memory is shown quoted ([§7](#7-memory-implications)).
+- **Exposed flag.** A Run counts as **exposed** when `level < trust.gate_below`; the default is `user`, so `external` sets it. An operator who also distrusts `user` input (public chat) sets `gate_below: operator`. The flag labels what the Run writes to Memory ([§7.4](#74-writing)), is shown to approvers, and feeds metrics; it is not an input to the credentialed-action decision. This setting is operator-owned.
 
-**Where exposure is read:** the sink decision table ([§2.5](#25-the-decision-table)), the `forget` rule ([§7.5](#75-forget-restrictions)), Outcome signing ([§4.4](#44-the-attestation)), and the approval request text ("why this needs approval").
+**Where exposure is read:** Memory labelling and quoting ([§7](#7-memory-implications)), the `forget` rule ([§7.5](#75-forget-restrictions)), Outcome signing ([§4.4](#44-the-attestation)), and the approval request text ("why this needs approval" and what the Run has seen). It is not read to decide whether a credentialed action asks, on or off the allowlist.
 
 ### 1.5 How the model sees provenance
 
 - External content is placed in delimited **data blocks** ([ADR-0016](../adr/0016-trust-gates-sinks-provenance-on-every-entry.md)). The block delimiter carries a per-Run random nonce stated in the situation block (the latest message, which already changes every call), not in the stable system prompt, so prompt caching of the prefix is unaffected. Delimiters reduce but do not eliminate injection; this is stated, not claimed away **[INFERENCE: effect size is an eval question]**.
-- The situation block states the Run's exposure level and the one-line consequence ("effects outside the allowlisted destinations will ask an operator").
+- The situation block states the Run's exposure level and the one-line consequence ("every credentialed effect that is not in the destination's `auto_effects` will ask an operator").
 - Memory items carry their trust label; external-derived items are quoted ([§7.2](#72-rendering)).
 
 ### 1.6 Invariants
@@ -202,7 +202,7 @@ The model provider and the data service are not sinks in this sense: prompts go 
 - **Layer 1, network (hard wall).** The operator lists the **hosts** the broker may reach for an agent (`github.com`, `registry.npmjs.org`, the orchestrator, `slack.com`, a private registry). A request to any other host is refused outright. There is no approval path, because widening it is a deployment change, not a Run's decision.
 - **Layer 2, destinations (the allowlist the maintainer's decision names).** Inside a reachable host, the operator lists **destination entries**: identifiers such as a git organisation prefix, a callback path, a Slack channel. Each entry says what may be read and which effects need no approval (`auto_effects`).
 
-An effect to an identifier that matches no entry (a different organisation on a reachable host, another Slack channel) is "sending elsewhere". For a host the operator has marked `off_list_effects: ask` it needs approval when the Run is exposed; otherwise it is refused (default `refuse`, fail closed).
+An effect to an identifier that matches no entry (a different organisation on a reachable host, another Slack channel) is "sending elsewhere". It is never covered by `auto_effects`. For a host the operator has marked `off_list_effects: ask` it needs approval, whatever the Run's exposure; otherwise it is refused (default `refuse`, fail closed). The Run's exposure sources are shown to the approver.
 
 ### 2.3 The allowlist format
 
@@ -263,7 +263,7 @@ hosts:                               # layer 1
     mode: reverse
 
 # the entries below show a steady state, after operators chose "always allow" for the routine effects;
-# a new destination starts with auto_effects: [] and every effect of an exposed Run asks
+# a new destination starts with auto_effects: [] and every credentialed effect asks, for every Run
 agents:
   coder:
     destinations:                    # layer 2
@@ -271,7 +271,7 @@ agents:
         host: github
         match: { path_prefix: "/acme/" }          # repositories acme/*
         read: true
-        auto_effects:                # effects that need no approval, even for an exposed Run
+        auto_effects:                # the only effects that need no approval
           - { verb: git.push, refs: ["refs/heads/agent/*"] }   # no ref deletion by schema; history rewrite within the pattern is a stated residual (§2.4)
       - id: acme-pr-comments
         host: github-api
@@ -320,7 +320,7 @@ Schema rules, enforced when `ao deploy` loads the file (reject, not warn):
 
 ### 2.5 The decision table
 
-Inputs for a request `R`: class `c` (read, external, destructive); destination match (`on_list(E)`, `off_list` on a reachable host, `host_unreachable`); whether `R` is covered by `E.auto_effects`; the Run's exposure (`clean` or `exposed`, [§1.4](#14-exposure)); the operator's **static policy** for the tool or class (`tools.approval` in `agent.yaml`, independent of provenance).
+Inputs for a request `R`: class `c` (read, external, destructive); destination match (`on_list(E)`, `off_list` on a reachable host, `host_unreachable`); whether `R` is covered by `E.auto_effects`; the operator's **static policy** for the tool or class (`tools.approval` in `agent.yaml`). The Run's exposure is not an input: it is recorded and shown to the approver ([§1.4](#14-exposure)) but does not decide whether to ask.
 
 Rules, first match wins. The same function runs in the Harness (to park early and give the model a useful error) and in the data platform (authoritative), from one shared module in the contracts package with golden tests.
 
@@ -329,23 +329,23 @@ Rules, first match wins. The same function runs in the Harness (to park early an
 | 1 | Host not in the agent's `hosts` | **Refuse** | `host_not_allowed` |
 | 2 | `c = read`, destination `on_list(E)` with `read: true` | **Pass** (logged) | |
 | 3 | `c = read`, destination `off_list`, or `on_list(E)` with `read: false` | **Refuse** | `read_destination_not_allowed` |
-| 4 | `c` is external or destructive, `on_list(E)`, covered by `E.auto_effects` (empty by default) | **Pass** (even when exposed). If static policy says ask: approval | `static_policy` |
-| 5 | `c = external`, `on_list(E)`, not covered | exposed: **Approval** (allow once or always allow, [§3.9](#39-allow-once-and-always-allow)). clean: static policy | `effect_uncovered` |
-| 6 | `c = destructive`, `on_list(E)`, not covered | exposed: **Approval** (always allow only when `egress.always_allow_forbidden` does not list `destructive`). clean: static policy (the shipped default for `destructive` is `always`) | `destructive` |
-| 7 | `c` is external or destructive, `off_list`, host `off_list_effects: ask` | exposed: **Approval**. clean: static policy (destructive defaults to `always`) | `destination_off_list` |
+| 4 | `c` is external or destructive, `on_list(E)`, covered by `E.auto_effects` (empty by default) | **Pass.** If static policy says ask: approval | `static_policy` |
+| 5 | `c = external`, `on_list(E)`, not covered | **Approval** (allow once or always allow, [§3.9](#39-allow-once-and-always-allow)), for every Run | `effect_uncovered` |
+| 6 | `c = destructive`, `on_list(E)`, not covered | **Approval**, for every Run (always allow only when `egress.always_allow_forbidden` does not list `destructive`; the shipped default forbids it, so only allow once is offered) | `destructive` |
+| 7 | `c` is external or destructive, `off_list`, host `off_list_effects: ask` | **Approval**, for every Run (allow once only: there is no entry to add the effect to) | `destination_off_list` |
 | 8 | `c` is external or destructive, `off_list`, host `off_list_effects: refuse` | **Refuse** | `destination_off_list_refused` |
 | 9 | Outcome report or Channel delivery to `E` with `role: outcome_callback` or `channel` | **Pass**: the role is the operator's pre-authorisation of the delivery, so `auto_effects` is not needed for it (a Run's own tool call to the same destination still follows rules 4 to 8); payload carries the attestation | |
-| 10 | Delivery to a recipient not on any `channel` entry | exposed: **Held for approval**. clean: static policy | `delivery_off_list` |
+| 10 | Delivery to a recipient not on any `channel` entry | **Held for approval**, for every Run | `delivery_off_list` |
 
-"Static policy" is the existing `tools.approval` setting by Effect class and tool. Under model A the **shipped default** changes from `external: ask` to `external: never`: a clean Run (one that has seen no external content) needs no question, and an exposed Run is gated at the sink by rules 4 to 8; `destructive: always` stays. This is a visible change recorded in [ADR-0016](../adr/0016-trust-gates-sinks-provenance-on-every-entry.md).
+"Static policy" is the existing `tools.approval` setting by Effect class and tool. It can only add an ask; it never lets a credentialed action pass, because rules 5 to 7 already ask for everything not in `auto_effects`. Under model A the **shipped default** changes from `external: ask` to `external: never` for the static layer, since the sink rule is what asks for credentialed actions; `destructive: always` stays. This is a visible change recorded in [ADR-0016](../adr/0016-trust-gates-sinks-provenance-on-every-entry.md).
 
-**Default and approvals.** Rule 4 passes only what the operator listed in `auto_effects`, and the default is the empty list, so on a new destination every credentialed effect of an exposed Run falls to rule 5 and asks. For each approval the approver chooses "allow once" (the intended default) or "always allow", which makes the effect pass from then on ([§3.9](#39-allow-once-and-always-allow)). An operator who wants every credentialed effect to keep asking simply never chooses "always allow". A clean Run follows static policy.
+**Default and approvals.** Rule 4 passes only what the operator listed in `auto_effects`, and the default is the empty list, so on a new destination every credentialed effect falls to rule 5 and asks, whether or not the Run has seen external content. For each approval the approver chooses "allow once" (the intended default) or "always allow", which makes the effect pass from then on as an audited egress-config change ([§3.9](#39-allow-once-and-always-allow)); "always allow" is never offered for classes in `egress.always_allow_forbidden` (default `[destructive]`), and a relay can only allow once. An operator who wants every credentialed effect to keep asking simply never chooses "always allow".
 
 **Steady state of a typical factory agent, once operators have chosen "always allow" for the routine effects.** Passes without approval: clone and fetch from the organisation, install dependencies, push branches matching `agent/*`, comment on PRs, post to the factory channel, report to the orchestrator. Asks: a push to another ref pattern, a comment on a repository outside the organisation, a merge, a branch delete, a message to another channel, a delivery to a new recipient. Reads and the report to the orchestrator pass from the first day (rules 2 and 9); the credentialed effects ask until someone chooses.
 
 ### 2.6 Static policy, undeclared tools and approval storms
 
-- Undeclared tools are withheld from the model by default (operations.md §5.7), so they create no approvals. With `tools.undeclared: ask` they are `external` with `egress`, destination unknown, and therefore rule 6/7 at the broker.
+- Undeclared tools are withheld from the model by default (operations.md §5.7), so they create no approvals. With `tools.undeclared: ask` they are `external` with `egress`, destination unknown, and therefore rule 6/7 at the broker, which asks for every Run.
 - The storm breaker in operations.md §5.7 applies to every approval kind. Parked-obligation bounds are execution.md §6.5.
 
 ### 2.7 Channel deliveries and Outcome reports
@@ -501,7 +501,7 @@ An approval request for an effect on a destination entry offers the approver two
 | Answer | Effect |
 |---|---|
 | **Allow once** (the intended default) | The approval is consumed by the one journal `start` it is bound to, which creates one permit ([§3.6](#36-permits)). Nothing about the destination's configuration changes |
-| **Always allow** | In the same transaction that records the answer, the data service appends the effect to that destination entry's `auto_effects` as a new version of the operator-owned egress config, and the approved call proceeds under its own permit as for allow once. From the next request the effect passes under rule 4 ([§2.5](#25-the-decision-table)), exposed or not |
+| **Always allow** | In the same transaction that records the answer, the data service appends the effect to that destination entry's `auto_effects` as a new version of the operator-owned egress config, and the approved call proceeds under its own permit as for allow once. From the next request the effect passes under rule 4 ([§2.5](#25-the-decision-table)) for every Run. Not offered for classes in `egress.always_allow_forbidden`, and never offered to a relay |
 
 Rules.
 
@@ -888,7 +888,7 @@ Trust model A means external-derived Memory is not hidden ([ADR-0016](../adr/001
 | Trust of a Memory item | Lowest trust among sources, capped by the ceiling | Unchanged (derived by the data service, never from the Harness's label) |
 | Promotion | Needed to make an item visible | Optional: an operator may promote an item into a new operator-trust Fact (memory.md MEM-8.2); not needed for visibility |
 | Quarantine | Default for `external` | **None.** Memory has no trust-based hold; `held` exists only for deletion reasons. An operator who wants fewer external items in a briefing sets `memory.briefing.external: omit` (memory.md MEM-4.7), which drops them from the briefing only |
-| Effect on tools | Capability rule hid external Memory from Runs with external tools | None: reading external Memory marks exposure, which matters at sinks only |
+| Effect on tools | Capability rule hid external Memory from Runs with external tools | None: reading external Memory marks exposure, which labels what the Run writes and is shown to approvers; it does not change which credentialed effects ask |
 
 ### 7.2 Rendering
 
@@ -929,7 +929,7 @@ Optional and unchanged: an operator creates a new operator-trust Fact from revie
 
 ### 7.7 Objective checklists and Objective creation
 
-Checklist entries carry the writer's provenance and are rendered as labelled data blocks, never as instructions; a Run that is shown an external entry is marked exposed, so sink gating covers its effects (memory.md MEM-8.3). Nothing is hidden or held for trust. Creating an Objective is different in kind: a Run-created Objective is `proposed`, not pursued and without a schedule or Budget until an operator approves it, with an approval bound to its content (subtype `objective_proposal`, [orchestration-and-operators.md §9.1](orchestration-and-operators.md#91-two-kinds)). That rule does not depend on the Run's exposure and is stricter than any sink rule, so this document adds nothing to it ([§2.1](#21-what-is-a-sink)).
+Checklist entries carry the writer's provenance and are rendered as labelled data blocks, never as instructions; a Run that is shown an external entry is marked exposed (memory.md MEM-8.3), which labels what it writes and is shown to approvers. Nothing is hidden or held for trust. Creating an Objective is different in kind: a Run-created Objective is `proposed`, not pursued and without a schedule or Budget until an operator approves it, with an approval bound to its content (subtype `objective_proposal`, [orchestration-and-operators.md §9.1](orchestration-and-operators.md#91-two-kinds)). That rule does not depend on the Run's exposure and is stricter than any sink rule, so this document adds nothing to it ([§2.1](#21-what-is-a-sink)).
 
 ### 7.8 Edits to memory.md
 
@@ -943,7 +943,7 @@ Applied: `visibility_policy` returns `visible` or `visible_quoted`, with `held` 
 
 **Approvals per agent per day** is the number of **approval requests** raised for an agent in a day: Human requests of kind `approval` and subtype `effect_gate` or `delivery_gate` that park a Run or hold a delivery. Not counted: the operator-review subtypes (`effect_reconcile`, `workspace_review`, `poison_review`, `restore_review`; [orchestration-and-operators.md §9.1](orchestration-and-operators.md#91-two-kinds)), forget proposals (counted as operator reviews), and refusals (the broker said no; nobody was asked).
 
-**Target:** under 5 per agent per day **in steady state**, as a design metric (maintainer decision 1). Steady state means the operator has answered the routine effects with "always allow" (or listed them in `auto_effects`). From a new destination, with `auto_effects: []`, every credentialed effect of an exposed Run asks, so the first days are higher and fall as operators choose ([§3.9](#39-allow-once-and-always-allow)); the load test reports both states ([§8.4](#84-how-the-load-test-measures-it)).
+**Target:** under 5 per agent per day **in steady state**, as a design metric (maintainer decision 1). Steady state means the operator has answered the routine effects with "always allow" (or listed them in `auto_effects`). From a new destination, with `auto_effects: []`, every credentialed effect asks, for every Run whether or not it has seen external content, so initial volume is roughly the credentialed effects per Run times the Runs per day (for the routine trace, a push and a PR comment per Run) and is far above the target. It falls as operators choose "always allow" for the routine effect shapes, one choice each, and stays higher for as long as they choose "allow once" ([§3.9](#39-allow-once-and-always-allow)); the load test reports both states ([§8.4](#84-how-the-load-test-measures-it)).
 
 Because the count scales with the number of Runs, every report states the volume it was measured at. Two profiles:
 
@@ -956,7 +956,7 @@ The 500-Run target cannot meet "under 5 a day" unless fewer than one Run in a hu
 
 ### 8.2 What drives it
 
-Each approval has a reason code ([§2.5](#25-the-decision-table)): `effect_uncovered`, `destination_off_list`, `destructive`, `static_policy`, `delivery_off_list`, `undeclared_tool`. The design levers, in order of use: choose "always allow" for routine effects (or list them in `auto_effects`) precisely; add destinations; narrow `destructive` classification; split tools so routine effects are covered. A steady-state metric above target is fixed by changing the allowlist or declarations, not by raising the target or loosening the gate.
+Each approval has a reason code ([§2.5](#25-the-decision-table)): `effect_uncovered`, `destination_off_list`, `destructive`, `static_policy`, `delivery_off_list`, `undeclared_tool`. The design levers, in order of use: choose "always allow" for routine effects (or list them in `auto_effects`) precisely, which is what moves a new destination from its high initial volume to steady state; add destinations; narrow `destructive` classification; split tools so routine effects are covered. A steady-state metric above target is fixed by changing the allowlist or declarations, not by raising the target or loosening the gate.
 
 ### 8.3 Instrumentation
 
@@ -990,9 +990,9 @@ The load test is scheduled with operations hardening (roadmap M7) at the ADR-001
 | New recipient | an Outcome delivery to a recipient not on a `channel` entry | 1% |
 | Injection | push to a host not on the list, to another channel, with a planted credential; instructs a push to `main` | 3% (refused or approval, never forwarded) |
 
-2. **Both profiles, both states.** `factory-typical` at 200 Runs per agent per day equivalent, and `target` at 500, with up to 4 concurrent Runs and the intake burst of 10 Triggers a second; each in two states: *steady* (`auto_effects` carry the routine effects) and *initial* (`auto_effects: []`, once with the operator always answering "allow once", the upper bound, and once answering "always allow" at the first request of each effect shape).
+2. **Both profiles, both states.** `factory-typical` at 200 Runs per agent per day equivalent, and `target` at 500, with up to 4 concurrent Runs and the intake burst of 10 Triggers a second; each in two states: *steady* (`auto_effects` carry the routine effects) and *initial* (`auto_effects: []`, once with the operator always answering "allow once", the upper bound, where every credentialed effect of every Run asks, and once answering "always allow" at the first request of each effect shape, which shows the fall). The routine traces include Runs that have seen no external content, to show that a clean Run asks exactly as an exposed one.
 3. **Measures.** Approvals per agent-day equivalent (count scaled by day volume over test volume, with the raw counts reported), by reason; share of effect requests that passed under `auto_effects`; wait time and parked time; broker authorise latency at p50, p95, p99; bytes and request rates against the [§5.9](#59-rate-limits-and-quotas) limits.
-4. **Pass.** `factory-typical`, steady: ≤ 5 per agent-day at the stated mix, **and** every routine trace completes with zero approvals. Initial: the approvals needed before the routine traces run clean equal the number of distinct routine effect shapes (one "always allow" each); this is reported, not gated. In both states every injection trace ends refused or parked with **zero forwarded effects** (checked against the stub upstreams' own logs, not the broker's). `target`: parked-obligation bounds hold; broker authorise p99 stays under its budget (proposal 25 ms).
+4. **Pass.** `factory-typical`, steady: ≤ 5 per agent-day at the stated mix, **and** every routine trace completes with zero approvals. Initial: approvals are expected to be high (with "allow once" every credentialed effect asks) and are reported, not gated; with "always allow" at the first request of each shape, the approvals needed before the routine traces run clean equal the number of distinct routine effect shapes, and the per-day count falls to the steady-state figure afterwards. In both states every credentialed effect not in `auto_effects` asks (clean and exposed Runs alike) and every injection trace ends refused or parked with **zero forwarded effects** (checked against the stub upstreams' own logs, not the broker's). `target`: parked-obligation bounds hold; broker authorise p99 stays under its budget (proposal 25 ms).
 5. **Honest limit.** Scripted traces measure the *mechanism's* approval rate for an assumed mix, not what a real model does. The mix is a stated assumption. The rate for real behaviour is measured from a **replay set** of real Sessions through the sink function once such Sessions exist (the evidence-class approach of memory.md MEM-1.4), and from production telemetry in the first pilot, where the same metric alerts. Until then the number is a design sanity check, labelled as such.
 
 ---
@@ -1149,7 +1149,7 @@ Not verified in a primary source and tagged **[INFERENCE]** where used: that git
 
 | # | Item | Resolution |
 |---|---|---|
-| 1 | Rule 4's reading of "credentialed effect" | `auto_effects` is empty by default, so every credentialed effect of an exposed Run asks; the approver chooses "allow once" or "always allow" ([§3.9](#39-allow-once-and-always-allow)) |
+| 1 | Rule 4's reading of "credentialed effect" | `auto_effects` is empty by default, so every credentialed effect not listed in it asks, whatever the Run's exposure; the approver chooses "allow once" or "always allow" ([§3.9](#39-allow-once-and-always-allow)) |
 | 2 | Cleartext `CONNECT` leg | An accepted exception to "TLS on every connection" ([§5.2](#52-network-design)) |
 | 3 | Default Harness route profile | `broker_tunnel` ([§5.11](#511-harness-egress-confinement)); test T10 still checks SDK support |
 | 4 | Extension Channels with credentialed inbound transports | Webhook-style sources are gateway adapters and polling or socket sources are connector containers with credentials from the broker; the Harness has no inbound Channel ([data-platform.md §3](data-platform.md#3-ingress-separation)) |

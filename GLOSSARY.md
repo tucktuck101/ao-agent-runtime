@@ -118,11 +118,11 @@ How far a piece of content or its origin is trusted: operator, user or external.
 _Avoid_: Trust label, privilege, clearance
 
 **Exposure**:
-A per-**Run** level, derived by the **Data layer**: the lowest **Trust level** among everything delivered to the **Run**. It gates **Sinks**, never tools, and cannot be lowered by the **Run**.
+A per-**Run** level, derived by the **Data layer**: the lowest **Trust level** among everything delivered to the **Run**. It never changes tools and does not decide whether a credentialed action asks; it labels external-derived **Memory**, sets the trust of signed **Results** and is shown to approvers. It cannot be lowered by the **Run**.
 _Avoid_: Taint
 
 **Effect class**:
-What a tool call can change: nothing (read), only the workspace, the agent's own **Memory** (memory), the outside world (external), or something irreversible (destructive). A tool also declares whether its arguments or data leave the host (the egress flag). Approval rules are written against effect classes, and a destination's `auto_effects` lists the external effects that need no approval; it is empty by default and never includes destructive ones.
+What a tool call can change: nothing (read), only the workspace, the agent's own **Memory** (memory), the outside world (external), or something irreversible (destructive). A tool also declares whether its arguments or data leave the host (the egress flag). Approval rules are written against effect classes. Every credentialed action asks for approval unless a destination's `auto_effects` lists it; `auto_effects` is empty by default and an approver can add an effect with "always allow", never a destructive one while `egress.always_allow_forbidden` lists it (default `[destructive]`).
 _Avoid_: Risk level, permission level, tool category
 
 **Sink**:

@@ -326,7 +326,7 @@ area_writes(id PK)                 area_id, run_id, work_item_id, source_id, mod
 
 * **`wrote`** is true if any journalled call (workspace, external or destructive Effect class, which includes every `bash` call) or any `fs.write` started while the Run was attached read-write, and always true when the attachment ended `crashed` or `unknown`. It is deliberately conservative: it is derived from the Harness's own journal, not from a filesystem scan.
 * **`writer_trust`** is the lowest **exposure** level the Run had during the attachment (non-increasing within a Run), as defined in [trust-and-egress.md §1.4](trust-and-egress.md#14-exposure).
-* **`label_trust`** of an area is the minimum of its configured `label` and the `writer_trust` of every `wrote` row since the last operator relabel (`ao area relabel`). It only decreases except by that audited operator action. At `bind` the data service folds it into the Run's exposure (trust-and-egress.md §1.4, item 5), where it matters only at sinks; it never restricts an attachment.
+* **`label_trust`** of an area is the minimum of its configured `label` and the `writer_trust` of every `wrote` row since the last operator relabel (`ao area relabel`). It only decreases except by that audited operator action. At `bind` the data service folds it into the Run's exposure (trust-and-egress.md §1.4, item 5), where it affects Memory labelling and signed trust but not whether a credentialed action asks; it never restricts an attachment.
 * `ao area show <name>` lists writers, trust, times, `gen` and bytes.
 
 ### 2.3 Mounting and gating areas

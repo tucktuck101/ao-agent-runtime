@@ -121,4 +121,4 @@ These affect what a user, developer or operator sees. Each was proposed and then
   - `reflect` arrives with Memory Stage D as a capped loop, becoming a Sub-run later with the same interface.
   - A Run whose data-service writes keep failing stops and resumes later, instead of continuing with unconfirmed writes.
   - There is no daily Budget unless `agent.yaml` sets one.
-  - A credentialed effect asks for approval unless the operator's destination entry lists it in `auto_effects`; approving offers "allow once" or "always allow".
+  - A credentialed action asks for approval unless the operator's destination entry lists it in `auto_effects`, whether or not the Run has seen external content; approving offers "allow once" (the default) or "always allow" (never for classes in `egress.always_allow_forbidden`, default `[destructive]`; a relay can only allow once).

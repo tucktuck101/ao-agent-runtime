@@ -858,7 +858,7 @@ FB2-24: an upstream MCP change makes every tool undeclared across 20 agents and 
 | FB-15 | An `egress` flag on each tool alongside its Effect class | §5.2 |
 | FB-15 | Classes declared by the operator; MCP annotations never trusted; undeclared means external plus egress | §5.2, §5.4 |
 | FB-15 | Declarations bound to tool name and schema hash; a changed definition counts as undeclared | §5.3 |
-| FB-15 | Egress approval is a decision at the sink on the Run's exposure and the destination allowlist; Channel deliveries and Outcome reports to outside recipients are egress | §5.2 (declaration side; policy in trust-and-egress.md §2) |
+| FB-15 | Egress approval is a decision at the sink on the destination allowlist and `auto_effects`: every credentialed effect not listed in `auto_effects` asks, whatever the Run's exposure; Channel deliveries and Outcome reports to outside recipients are egress | §5.2 (declaration side; policy in trust-and-egress.md §2) |
 | FB2-24 | Pin MCP server versions | §5.5 |
 | FB2-24 | A batch re-declaration command | §5.6 |
 | FB2-24 | Approval-storm prevention | §5.7 |
@@ -886,7 +886,7 @@ tools:
 
 - **MCP annotations are untrusted.** The MCP specification says clients **must** treat tool annotations as untrusted unless they come from trusted servers ([MCP tools](https://modelcontextprotocol.io/specification/2025-11-25/server/tools)). Declarations never read `readOnlyHint` or its siblings. Annotations are included in the hash (so drift is visible) and never grant anything.
 - **Undeclared.** A tool with no declaration matching its `(server, name, definition_hash)` is treated as `external` with `egress: true`. Default handling is stricter than that: see §5.7.
-- Channel deliveries and Outcome reports to recipients outside the deployment are egress by definition; they are declared in the delivery policy (owned by the Channel spec), and the declaration schema above is what the policy engine consumes for tools. Whether egress approval fires depends on the Run's exposure and the destination allowlist ([trust-and-egress.md §2.5](trust-and-egress.md#25-the-decision-table), [ADR-0016](../adr/0016-trust-gates-sinks-provenance-on-every-entry.md)).
+- Channel deliveries and Outcome reports to recipients outside the deployment are egress by definition; they are declared in the delivery policy (owned by the Channel spec), and the declaration schema above is what the policy engine consumes for tools. Whether egress approval fires depends on the destination allowlist and its `auto_effects`, not on the Run's exposure ([trust-and-egress.md §2.5](trust-and-egress.md#25-the-decision-table), [ADR-0016](../adr/0016-trust-gates-sinks-provenance-on-every-entry.md)).
 
 ### 5.3 Definition hash
 

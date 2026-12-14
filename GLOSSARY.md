@@ -6,7 +6,7 @@ The **Harness** keeps an agent running continuously. It turns things that happen
 
 **Harness**:
 The always-on agent engine this project provides. It runs the agent loop and has the always-on capabilities built in.
-_Avoid_: Runtime, wrapper, SDK, Pi
+_Avoid_: Runtime (on its own), wrapper, SDK, Pi
 
 **Application**:
 What one project builds on the **Harness** to give its agent a purpose: configuration, skills, extensions and tools.
@@ -99,3 +99,11 @@ _Avoid_: Summary, insight, belief, mental model
 **Entity**:
 A person, organisation, system or thing that **Facts** are about, recognised as the same one across different names. **Entities** link **Facts** together.
 _Avoid_: Node, subject (except as a **Memory** scope), object
+
+**Runtime environment**:
+The isolated container or microVM an agent's **Harness** runs in. By default it can reach only its own workspace files and the **Data layer**.
+_Avoid_: Runtime (on its own), sandbox, pod, host
+
+**Data layer**:
+The separate boundary that holds all durable state (**Sessions**, **Memory**, queues, audit, blobs) and serves it only through an API, with explicit grants per **Runtime environment**.
+_Avoid_: Database, store, backend, persistence layer

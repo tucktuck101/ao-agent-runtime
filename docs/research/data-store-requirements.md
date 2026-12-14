@@ -2,7 +2,7 @@
 
 What an always-on agent must store, and the properties each piece of state needs. This document deliberately names no technology. Terms are defined in [GLOSSARY.md](../../GLOSSARY.md); prior art is in [data-store-prior-art.md](data-store-prior-art.md).
 
-Status: requirements agreed, one item at a time. Next step: score storage options against them.
+Status: requirements agreed one item at a time; outcome recorded at the end.
 
 ## State inventory
 
@@ -160,6 +160,20 @@ These apply to the store as a whole. The R-numbers refer to [data-store-prior-ar
 ## Scale and topology
 
 - **Design target: heavy automation.** 10k+ Runs and 200k+ model calls a day, peaks of about 500 incoming Triggers a second, and raw history in the terabytes per year if nothing is pruned. The load can come from one agent running concurrent Runs or from a fleet sharing a store ([ADR-0009](../adr/0009-concurrent-runs-and-shared-store.md)).
-- **Topology.** One store per agent is supported; a store shared by a fleet is a **must**.
-- **Filesystems.** Embedded single-file stores **must not** be placed on network filesystems (NFS, EFS); the Harness refuses or warns at startup.
-- **Growth.** At this scale, storage compression and archiving (R21) are effectively required, whatever the memory research decides about retention.
+- **Topology.** One data layer shared by every agent in a deployment is a **must**; dev and testing use the same data layer with one agent. No storage is re-implemented per agent.
+- **Deployment.** Docker now; Kubernetes with CloudNativePG later; runtime environments may become Kata microVMs. The data layer **must** run unchanged across all of these.
+- **Growth.** At this scale, storage compression and archiving (R21) are effectively required, since Session text is kept indefinitely.
+
+## Outcome
+
+Options scored against these requirements, with a minimal stack as a constraint:
+
+| Option | Result |
+|---|---|
+| PostgreSQL + pgvector, pgmq for queues, blobs on disk or S3 | **Chosen** ([ADR-0012](../adr/0012-data-engine-postgres-pgvector-pgmq.md)): one service meets every requirement, including several writers, transactional queues and all four memory search channels |
+| SQLite (+ FTS5, sqlite-vec) | Rejected: one writer on one host; cannot be shared by a fleet |
+| SQLite for dev, Postgres later | Rejected: two implementations of every port |
+| libSQL/Turso | Rejected: a smaller, single-vendor ecosystem with no gain over Postgres |
+| Postgres plus a broker, vector store and graph database | Rejected for now: three or four services; each can be added later as an adapter |
+
+The data layer is its own boundary, reached only through the data service, with zero trust and least privilege by default ([ADR-0013](../adr/0013-data-layer-boundary-zero-trust.md)).

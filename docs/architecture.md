@@ -20,27 +20,37 @@ flowchart LR
         Systems[External systems]
     end
 
-    subgraph Harness[Harness process]
-        Channels -->|Trigger| Triggers
-        Scheduler -->|Trigger| Triggers
-        Triggers -->|Work item| Queue[Work queue]
-        Queue -->|one at a time| Loop[Agent loop: Run]
-        Loop <--> Sessions
-        Loop --> Policy[Tool policy] --> Tools
-        Policy -->|needs approval| Human[Human requests]
-        Human -->|park / resume| Queue
-        Loop --> Providers
-        Objectives --> Loop
-        Extensions -.register.-> Channels & Triggers & Tools & Loop
+    subgraph Runtime[Runtime environment: container / microVM]
+        subgraph Harness[Harness process]
+            Channels -->|Trigger| Triggers
+            Scheduler -->|Trigger| Triggers
+            Triggers -->|Work item| Queue[Work queue client]
+            Queue -->|up to max_concurrent_runs| Loop[Agent loop: Run]
+            Loop <--> Sessions
+            Loop --> Policy[Tool policy] --> Tools
+            Policy -->|needs approval| Human[Human requests]
+            Human -->|park / resume| Queue
+            Loop --> Providers
+            Loop <--> Memory
+            Objectives --> Loop
+            Extensions -.register.-> Channels & Triggers & Tools & Loop
+        end
+        Workspace[(Workspace files)]
     end
 
-    Store[(SQLite)]
+    subgraph Data[Data layer]
+        DataService[data-service: API + blobs]
+        PG[(postgres: pgvector + pgmq)]
+        DataService --> PG
+    end
+
     LLM[LLM providers]
     MCP[MCP servers]
 
     People <--> Channels
     Systems <--> Channels
-    Sessions & Queue & Objectives & Human & Scheduler --> Store
+    Tools --> Workspace
+    Sessions & Queue & Objectives & Human & Scheduler & Memory -->|scoped token, HTTP API| DataService
     Providers --> LLM
     Tools --> MCP
 ```
@@ -53,7 +63,8 @@ flowchart LR
 | Async model | Plain `asyncio` | all |
 | Providers | Own message/event model; adapters over official SDKs, Anthropic and OpenAI-compatible first; a scripted faux provider for tests ([ADR-0004](adr/0004-own-provider-interface-over-official-sdks.md)) | `providers` |
 | Sessions and Context | **Session strategy**, pluggable: a fresh **Session** per **Work item** by default, or keyed threads. The Session is the full append-only log; a pluggable **Context policy** builds the **Context** from it (clear old tool results, compact, reset with handoff). Context order: stable system prompt and tools first, the Session, then a changing "situation" block (Objectives, time, Trust level, Budget left) in the latest message; cache-hit rate recorded | `sessions` |
-| State | One SQLite file for all durable state (Sessions, queue, schedules, Objectives, Human requests, tool-call journal), behind a storage interface. Durable work stores the config version it was created under; on a mismatch, policy is re-checked and the work continues under the new config with a note | `storage` |
+| State | All durable state lives in the data layer ([ADR-0012](adr/0012-data-engine-postgres-pgvector-pgmq.md)): PostgreSQL + pgvector (+ `pg_trgm`) for Sessions, the journal, audit, the ledger, Objectives and Memory; [pgmq](https://github.com/pgmq/pgmq), installed as plain SQL, for queues (the visibility timeout is the lease, FIFO groups give one Run per Session, topics carry later messages between agents); content-addressed blobs on the data service's volume, S3-compatible later. Typed ports with adapters registered through entry points, a shared conformance suite, engine-owned forward-only migrations. Durable work stores the config version it was created under; on a mismatch, policy is re-checked and the work continues under the new config with a note | `storage` |
+| Data layer | A separate boundary ([ADR-0013](adr/0013-data-layer-boundary-zero-trust.md)): `data-service` (versioned HTTP API, blobs) and `postgres` on a private network that only the data service can reach. Runtime environments hold no database credentials and reach only the data service, using short-lived, per-runtime credentials. Zero trust and least privilege by default: a runtime sees only its own workspace files and whatever is explicitly granted to it (Memory scopes, Sessions, blob areas, queues). Maps onto a Deployment, a CloudNativePG Cluster and a NetworkPolicy in Kubernetes | `storage`, `security` |
 | Recovery | Interrupted Runs resume from the Session log, delivered at least once with dedup, and fail after N crashes. Tools with side effects are journalled; interrupted calls are marked unknown and never re-run automatically ([ADR-0007](adr/0007-at-least-once-runs-with-side-effect-journal.md)) | `lifecycle`, `work`, `tools` |
 | Intake | Rules per Trigger source: dedup keys, coalescing within a debounce window, rate limits, and a bounded queue that sheds low-priority items. HTTP returns 202 when accepted, 200 for a duplicate, 429 when rate-limited | `triggers`, `work` |
 | Budgets | **Budget** per Run (turns, cost, wall-clock time), per day (agent, Objective, schedule), and a no-progress guard; repeated failures pause the schedule and raise a Human request | `work`, `loop` |
@@ -64,9 +75,9 @@ flowchart LR
 | Human-in-the-loop | A **Human request** parks the Run; the answer arrives as a Work item that resumes it; expired requests use the configured default. Approvers are authenticated with roles; each answer is bound to the request ID, the approver and the hash of the exact tool-call arguments, consumed once atomically, and audited | `human`, `channels` |
 | Objectives | Standing goals with a status, a JSON progress checklist and optional scheduled reviews, shown in the situation block. The agent only proposes completion; a `done_when` check confirms it (command, evaluator model, or human by default) | `objectives` |
 | Memory | Session text is the evidence, kept indefinitely; **Memory** is a derived layer that can be rebuilt: **Facts**, **Observations** and **Entities**, written from **Run notes** and `remember` calls; four-channel recall (keyword, semantic, graph, time-based) merged with RRF; a scoped briefing plus `recall`/`reflect` tools; external Memory quarantined; deletion cascades along source links ([ADR-0010](adr/0010-memory-inherits-trust-external-quarantined.md), [ADR-0011](adr/0011-memory-architecture.md)) | `memory` |
-| Scheduling | Own asyncio scheduler, `croniter` for parsing, last-fired times in SQLite, a missed-run policy per schedule | `scheduling` |
+| Scheduling | Own asyncio scheduler, `croniter` for parsing, last-fired times in the data layer, a missed-run policy per schedule | `scheduling` |
 | Observability | JSON logs carrying Work item, Run and Session IDs; `/health`, `/ready`, `/status`; OpenTelemetry from the start, following the GenAI semantic conventions as fully as possible. Spans: Work item → Run → model calls, tool calls, Human requests, compactions; attributes include Trigger source, Trust level, config version, Budget used, cache hits, Outcome, stop reason and approver. Content capture and secret scrubbing are separate settings (defaults: both on) | `observability` |
-| Testing | Harness tests only: pytest + pytest-asyncio, test-first, end to end through the faux provider, never calling a real model. Scenario evals against real models are deferred | `tests/` |
+| Testing | pytest + pytest-asyncio, test-first, never calling a real model in automated tests. Harness tests use the faux provider against a real data service; data-engine tests and the adapter conformance suite run against throwaway Postgres containers (testcontainers). Scenario evals against real models are deferred, except `ao memory-bench` | `tests/` |
 
 ## agent.yaml (starting shape)
 

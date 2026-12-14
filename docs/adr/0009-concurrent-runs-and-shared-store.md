@@ -13,4 +13,4 @@ The Harness is designed for heavy automation: 10k+ Runs and 200k+ model calls a 
 ## Consequences
 
 - The default of 1 keeps the simpler single-Run behaviour until an Application opts in.
-- This puts heavy pressure on the store choice from Q7 (one SQLite file). Its fit is re-evaluated against the data store requirements in `docs/research/data-store-requirements.md`.
+- This put heavy pressure on the store choice from Q7 (one SQLite file), which ADR-0012 replaces with PostgreSQL.

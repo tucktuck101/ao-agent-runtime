@@ -11,10 +11,7 @@ dist/
 .coverage
 htmlcov/
 
-# Node (Pi harness)
-node_modules/
-
-# Local runtime data: agent state, Pi sessions, credentials
+# Local agent data: SQLite state, workspace, credentials
 /data/
 .env
 .env.*

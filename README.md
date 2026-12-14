@@ -1,56 +1,50 @@
 # ao-agent-runtime
 
-A foundational template for building **always-on AI agents** on the [Pi coding agent](https://github.com/earendil-works/pi) harness.
+A foundational template for building **always-on AI agents** in Python.
 
 > **The template provides everything that makes an agent always-on. The developer provides everything that makes the agent useful for a particular purpose.**
 
-Pi already handles reasoning, tool execution, context and sessions. Running an agent *continuously* needs more: lifecycle management, events and schedules, persistent state and objectives, human-in-the-loop, observability and security boundaries. This repo provides that runtime layer once, so each new agent project only adds its own purpose.
+Agent harnesses such as [Pi](https://github.com/earendil-works/pi) are built around an interactive conversation. An agent that runs continuously needs more than that: lifecycle and recovery, Triggers and schedules, a Work item queue, persistent state and objectives, human approval that can wait for days, observability and security boundaries. This repo is a Python agent harness with those capabilities built in, not bolted on. It uses Pi as its reference architecture.
 
-**Status:** early. Repository foundations are in place; the runtime is not implemented yet. See the [roadmap](docs/roadmap.md).
+**Status:** design done, implementation not started. See the [roadmap](docs/roadmap.md).
 
 ## Architecture
 
 | Layer | Provided by | Location |
 |---|---|---|
-| Application: objectives, domain logic, skills, integrations | You | `agent/` |
-| Always-on runtime: lifecycle, config, events, scheduling, state, communication, observability | This template (Python) | `src/ao_runtime/` |
-| Agent harness: reasoning, models, context, sessions, tools, extensions | [Pi](https://github.com/earendil-works/pi), pinned | `pi/` |
+| Application: purpose, instructions, objectives, skills, extensions, tools | You | `agent/` |
+| Harness: agent loop, providers, sessions, tools, queue, scheduling, channels, human requests, state, observability | This template | `src/ao_harness/` |
 
-The Python runtime controls Pi as a child process over Pi's JSONL RPC protocol. Details: [architecture](docs/architecture.md) and [ADR-0001](docs/adr/0001-python-runtime-driving-pi-over-rpc.md).
+Details: [architecture](docs/architecture.md), [glossary](GLOSSARY.md) and [decisions](docs/adr/).
 
 ## Repository layout
 
 ```text
 agent/            application layer: agent.yaml, skills, extensions, prompts (yours)
-src/ao_runtime/   always-on runtime package
-pi/               pinned Pi harness (npm)
+src/ao_harness/   the always-on harness
 examples/         reference agents
 deploy/docker/    container deployment
 docs/             vision, architecture, roadmap, ADRs
+GLOSSARY.md       project vocabulary
 .agents/skills/   development skills for coding agents (mattpocock/skills)
 ```
 
 ## Development
 
-Requirements: [uv](https://docs.astral.sh/uv/), Node.js ≥ 22.19, `make`.
+Requirements: [uv](https://docs.astral.sh/uv/), `make`.
 
 ```bash
-make setup   # Python deps (uv) + Pi harness (npm), from lockfiles
-make check   # ruff, mypy, Pi harness smoke check
+make setup   # Python dependencies from uv.lock
+make check   # ruff + mypy
 ```
 
-### Coding-agent skills
-
-The repo includes engineering skills from [mattpocock/skills](https://github.com/mattpocock/skills) for Claude Code, Codex and Pi. Run `/setup-matt-pocock-skills` once after the GitHub remote exists, to configure the issue tracker and domain docs.
-
-## Using it for a new agent
-
-Create a repository from this template, then work in `agent/`. See [ADR-0002](docs/adr/0002-github-template-repository.md).
+The repo includes engineering skills from [mattpocock/skills](https://github.com/mattpocock/skills) for Claude Code, Codex and Pi. Issues are tracked on GitHub; see `docs/agents/`.
 
 ## Documentation
 
-- [Vision](docs/vision.md): goals, principles, success criteria
-- [Architecture](docs/architecture.md): layers, process model, capability ownership, open decisions
+- [Vision](docs/vision.md): the original brief (partly superseded; see the note at its top)
+- [Architecture](docs/architecture.md): layers, flow and decisions
+- [Glossary](GLOSSARY.md)
 - [Roadmap](docs/roadmap.md)
 - [Decisions](docs/adr/)
 

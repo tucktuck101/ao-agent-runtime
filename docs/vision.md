@@ -1,6 +1,6 @@
 # Always-On Agent — Foundational Runtime Template
 
-> Original design brief. Decisions that refine it are recorded in [ADRs](adr/). Most notably, [ADR-0001](adr/0001-python-runtime-driving-pi-over-rpc.md) implements the runtime in Python and uses the Pi harness through its RPC mode instead of the in-process TypeScript SDK.
+> Original design brief, kept verbatim. Later decisions supersede parts of it; see [ADR-0003](adr/0003-own-python-harness-pi-as-reference.md). This project builds its own Python harness with Pi as the reference architecture, not on the Pi SDK. That replaces "Pi native first", the success criterion about adopting upstream Pi improvements, and the three-layer split (now two layers: Application and Harness). The current design is in [architecture.md](architecture.md).
 
 ## Vision
 

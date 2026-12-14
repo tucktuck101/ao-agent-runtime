@@ -1,7 +1,7 @@
 [project]
 name = "ao-agent-runtime"
 version = "0.0.0"
-description = "Foundational runtime template for always-on AI agents built on the Pi coding agent harness."
+description = "Template for always-on AI agents: a Python agent harness with always-on capabilities built in, using Pi as its reference architecture."
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]
@@ -20,7 +20,7 @@ requires = ["uv_build>=0.12.20,<0.13.0"]
 build-backend = "uv_build"
 
 [tool.uv.build-backend]
-module-name = "ao_runtime"
+module-name = "ao_harness"
 
 [tool.ruff]
 line-length = 100

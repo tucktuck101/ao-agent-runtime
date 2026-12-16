@@ -288,3 +288,62 @@ All accepted as recommended.
   - M1's hidden scope listed (FB4-04).
   - Test milestones made explicit (CX4-14).
   - Operator role administration given a single owning document (FB4-16).
+
+# Round 5
+
+Reviews: [codex-critique-5.md](codex-critique-5.md) (CX5-01..13, CX5-S1..S4) and [fable-critique-5.md](fable-critique-5.md) (FB5-01..21, FB5-S01..S14).
+
+| Reviewer | Critical | Major | Minor | Simplify-High |
+|---|---|---|---|---|
+| Codex | 0 | 9 | 4 | 0 |
+| Fable | 0 | 3 | 18 | 1 |
+
+First round with no Critical finding. No finding was rebutted. The Majors sit at the edges of round-4 mechanisms: export and import, slot-side erasure, cursor generations, and the caller-built read path.
+
+## Maintainer decisions (round 5)
+
+All accepted as recommended.
+
+| # | Source | Decision |
+|---|---|---|
+| 1 | FB5-S01 | **No direct human Channel delivery in v1;** the orchestrator notifies people from result and event deliveries |
+| 2 | FB5-S04, CX5-S2 | **Opaque random cursor generation,** minted on restore detection, import and major upgrade |
+| 3 | FB5-S05 | **Viewer read-only;** approvals and answers via `ao approve` and `ao answer` |
+| 4 | FB5-S07 | **Artefacts under bearer auth;** no signed links |
+| 5 | FB5-S08 | **No scratch retention;** scratch deleted at Run end |
+| 6 | FB5-S14 | **No `user` trust level or `trust.gate_below`** in v1 |
+
+## Technical resolutions
+
+- **Simplifications:**
+  - Import replays the whole agent ledger (CX5-S1, FB5-S03).
+  - Reads are recorded in Session entries instead of `run_reads` (FB5-S02).
+  - Monotone Exposure without per-item marks (FB5-S10).
+  - No operator-review Human requests (FB5-S06).
+  - No `area_writes` (CX5-S4).
+  - `attempts` unpartitioned (CX5-S3).
+  - One embedding model per agent (FB5-S12).
+  - Over-quota areas always reset (FB5-S13).
+- **Erasure:**
+  - Scan and review now come before the hold, and the hold cancels every non-terminal Run of the affected agents (CX5-02, FB5-04, FB5-10).
+  - Slot tasks are acknowledged by the Harness (FB5-02).
+  - Control-plane personal data is pseudonymised (CX5-08).
+  - BM25 `REINDEX` runs at completion (FB5-14).
+- **Recovery:**
+  - An approved but unstarted call survives recovery (CX5-03).
+  - The reaper excludes itself from its completion check (CX5-09).
+  - One global lock order (FB5-06).
+  - The resume push is built from a bare repository (FB5-08).
+- **Egress:**
+  - Explicit `read_paths` with a closed header set for reads (CX5-05, FB5-03).
+  - Typed placeholder substitution and static headers per host (FB5-19).
+  - Binding an area makes the Run external (CX5-11).
+- **Import:** `--no-owner --no-acl` with explicit grants (CX5-07, FB5-07).
+- **Receivers:** keep the highest `result_seq` seen per `result_id`, so an erased Result dominates a delayed full one (CX5-04).
+- **Other:**
+  - Approvals target counts only avoidable approvals (CX5-13).
+  - One open attempt per Budget scope (FB5-16).
+  - Workspace default of 120 GiB, validated at deploy (FB5-17).
+  - Secrets loaded from a directory (FB5-05).
+  - Milestone retags (FB5-20).
+  - The residue list (FB5-21).

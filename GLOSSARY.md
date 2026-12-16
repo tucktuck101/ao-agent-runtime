@@ -47,15 +47,11 @@ The rule that builds the **Context** from a **Session**: clearing old tool resul
 _Avoid_: Compaction (as the general term), memory management
 
 **Extension**:
-A unit of **Application** code that registers tools, hooks, schedules and outbound delivery formats with the **Harness**. It holds no secrets.
+A unit of **Application** code that registers tools, hooks and schedules with the **Harness**. It holds no secrets.
 _Avoid_: Plugin, module, add-on
 
-**Channel**:
-An outbound path from the agent to people or systems (chat, email, the orchestrator's **Callback**) that carries **Results** and requests out. **Triggers** never arrive through a **Channel**: they come only from the orchestrator and from `ao run`.
-_Avoid_: Interface, integration, connector
-
 **Human request**:
-A request the agent needs a person to resolve before it can continue: an approval that gates an effect, answerable only by an **Operator principal** whose role is `approver` or `admin`, or a question, answerable by the person asked, whose answer is information and never authority. It falls back to a default when it expires.
+A request the agent needs a person to resolve before it can continue, of exactly two kinds: an `approval` of one tool call (`allow_once`, `always_allow` or `deny`), answerable only by an **Operator principal** whose role is `approver` or `admin` through `ao approve`, or a `question`, answered through `ao answer`, whose answer is information and never authority. It falls back to a default when it expires. A blocked **Work item** is not a **Human request**: an operator resolves it with `ao work` or `ao recovery review`.
 _Avoid_: Prompt, ask, interrupt, HITL request
 
 **Parked run**:
@@ -71,11 +67,11 @@ A limit on what the agent may spend in one **Run**: turns, cost or time. Each mo
 _Avoid_: Quota, limit, cap (as nouns for the concept)
 
 **Outcome**:
-How a **Run** ended, from a person's point of view: nothing to report, a report, an alert, or failed. **Channels** decide what to deliver based on it. It is one field of a **Result**.
+How a **Run** ended, from a person's point of view: nothing to report, a report, an alert, or failed. The orchestrator decides whom to notify from it. It is one field of a **Result**.
 _Avoid_: Status, response
 
 **Result**:
-The machine-readable terminal record of a **Work item**: status, **Outcome**, typed fields, trust and artefact links. Orchestrators branch on it. Erasing a **Result** leaves an erased form that keeps only its identifiers, status and erasure time.
+The machine-readable terminal record of a **Work item**: status, **Outcome**, typed fields, trust and artefact references. Orchestrators branch on it. Erasing a **Result** leaves an erased form that keeps only its identifiers, status and erasure time.
 _Avoid_: Response, output
 
 **Sub-run**:
@@ -112,12 +108,12 @@ A persistent, named directory declared in `agent.yaml` (for example a repository
 _Avoid_: Workspace area, shared area, volume
 
 **Scratch area**:
-The per-**Run** workspace: empty at the start of the **Run**, renamed aside inside the **Slot** volume when it ends and deleted after 24 hours. It is not backed up.
+The per-**Run** workspace: empty at the start of the **Run** and deleted when the **Run** ends. It is not backed up.
 
 ### Trust and egress
 
 **Trust level**:
-How far a piece of content or its origin is trusted: operator, user or external. It does not limit which tools a **Run** may use; it feeds the **Run**'s **Exposure**, **Memory** labelling and the minimum rule across agents.
+How far a piece of content or its origin is trusted: `operator` or `external`. It does not limit which tools a **Run** may use; it feeds the **Run**'s **Exposure**, **Memory** labelling and the minimum rule across agents.
 _Avoid_: Trust label, privilege, clearance
 
 **Exposure**:
@@ -129,7 +125,7 @@ What a tool call can change: nothing (read), only the workspace, the agent's own
 _Avoid_: Risk level, permission level, tool category
 
 **Sink**:
-Any place where data or effects leave the agent's boundary: a **Broker** request, a **Channel** delivery, a **Result** report or a **Human request** notification. Trust is enforced at **Sinks**.
+Any place where data or effects leave the agent's boundary: a **Broker** request, a **Result** or event delivery to a **Callback**, or an **Outcome** report. Trust is enforced at **Sinks**.
 
 **Broker**:
 The **Platform** component that is the only network route of a **Tool runner**, holds every effect credential and injects it, and applies each agent's **Destination allowlist** to every request. It also runs the **Delivery module**. It is also called the egress broker.
@@ -175,13 +171,13 @@ A person, organisation, system or thing that **Facts** are about, recognised as 
 _Avoid_: Node, subject (except as a **Memory** scope), object
 
 **Read set**:
-The typed IDs of everything the data service served to one **Run** through a governed read (**Memory** items, **Session** entries, document versions, **Objective** checklist entries and blobs), written in the same transaction that serves the read, plus the **Run**'s own **Session**. An erasure uses it to find the **Runs** that saw the erased content.
+The typed IDs of everything the data service served to one **Run** through a governed read (**Facts**, **Session** entries, document versions, **Objective** checklist entries and blobs), recorded in the read's `tool_result` **Session** entry (`origin.items`) in the transaction that serves the read. It is a property of **Session** entries, not a separate table. An erasure follows those entries to the **Runs** that saw the erased content.
 
 **Erasure hold**:
-The state an erasure puts each affected agent in: new claims stop, in-flight **Runs** whose **Read set** intersects the erased items are fenced and cancelled, the other in-flight **Runs** are awaited (an admin may force-cancel), then a stable inventory is scanned and the erasure finalised, and claims resume.
+The state a subject erasure puts each affected agent in, after the scan and operator review (which run first, with no hold). New claims stop and every non-terminal **Run** of the agent is cancelled (a correlated **Work item** ends `failed` with reason `erased_input`), which deletes its **Scratch area** and stashes. Content written since the first scan is rescanned, the erasure is finalised, every **Private area** copy is reset and claims resume. The hold has no human step and alerts after 15 minutes. An affected agent is one where the subject index or the scan found the subject.
 
 **Erasure fence**:
-The flag an **Erasure hold** sets on every non-terminal **Run** whose **Read set** or **Session** includes erased items. A fenced **Run** can no longer write a **Result**, start a journal record or obtain a **Permit**, and is cancelled; a correlated **Work item** ends `failed` with reason `erased_input`.
+The flag the erasure transaction sets on every non-terminal **Run** that was served an erased item (any kind cited in `origin.items` of its **Session** entries) or whose own **Session** entries are erased. A fenced **Run** can no longer write a **Result**, start a journal record or obtain a **Permit**, and is cancelled; a correlated **Work item** ends `failed` with reason `erased_input`.
 
 ### Data platform and operations
 
@@ -198,14 +194,14 @@ An explicit permission for one credential to read or write something in the **Da
 _Avoid_: Permission, role, ACL, access
 
 **Delivery module**:
-The part of the **Broker** process that sends **Results** to **Callbacks** and **Channel** deliveries, delivering at least once: a delivery is complete on a `2xx` answer or when the 72-hour delivery window ends.
+The part of the **Broker** process that sends **Results**, events and erasure notices to **Callbacks**, delivering at least once: a delivery is complete on a `2xx` answer or when the 72-hour delivery window ends.
 
 **Callback**:
 An operator-registered HTTPS destination to which the **Delivery module** posts **Results**, signed as Standard Webhooks.
 _Avoid_: Webhook (on its own)
 
 **Result cursor generation**:
-The `generation` half of a **Result** cursor `(generation, seq)`. It is the pair `(timeline, dataset_epoch)`, written `<timeline>.<epoch>`: the Postgres timeline ID (read after a forced checkpoint), and a per-agent counter bumped by per-agent import, every fleet restore and the Postgres major-upgrade procedure. A client presenting a cursor whose generation differs from the current one gets `409 cursor_generation_stale`, re-reads from the start and dedupes by `result_id`.
+The `generation` half of a **Result** cursor `(generation, seq)`. It is an opaque random token per agent, minted when a restore is detected, on every per-agent import and by the Postgres major-upgrade procedure; clients compare it only for equality. A client presenting a cursor whose generation differs from the current one gets `409 cursor_generation_stale`, re-reads from the start and dedupes by `result_id`.
 
 **Operator principal**:
 A named person known to the **Platform**, with one of three fixed roles per agent: `viewer`, `approver` or `admin`. Approvals, erasures and role changes (both need `admin`) and config changes are recorded against an **Operator principal**.
@@ -216,7 +212,7 @@ A credential held by a system (the orchestrator or a script) with scoped rights.
 _Avoid_: API key, bot account
 
 **Recovery mode**:
-The fail-closed state an agent is in after a restore or import until an operator opens it. Every unfinished **Work item** is blocked, every open or answered approval is invalidated and **Private areas** are reset.
+The fail-closed state an agent is in after a restore or import until an operator opens it. Every unfinished **Work item** is blocked, every open or answered approval is invalidated, open questions are held and **Private areas** are reset.
 
 **Ledger**:
 The append-only, hash-chained record of erasures and security events, kept outside the databases so that erasures are re-applied after a restore. It is the only hash-chained record.

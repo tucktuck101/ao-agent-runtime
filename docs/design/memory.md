@@ -45,7 +45,7 @@ Decisions in force, and where they apply:
 | **Per-agent document store**: Applications get a scoped store of JSON documents with versioned updates under grants | MEM-7.7 (provenance and deletion for documents) |
 | **Active cap by retirement**: Facts over the cap are retired (excluded from retrieval, kept in the table); archival is Later | MEM-6 |
 
-Data topology: one cluster with a database per agent ([data-platform.md](data-platform.md)); index builds and backfills are heavy jobs declared in MEM-11.4. Operator identity: individual principals, so `actor_id` on promote, erase and approval of Objectives is a person's principal ID ([orchestration-and-operators.md §8.1](orchestration-and-operators.md#81-principals-and-tokens)). Erasure across agents: the subject index plus the complete scan on every agent of the platform, each agent under an erasure hold, operator-reviewed (MEM-9.3, MEM-9.7); erasure also resets workspace areas and deletes retained scratch ([execution.md](execution.md)). Workspace model: `workspace_read` is a provenance source kind carrying an area ID; areas are always trust `external` ([execution.md §2](execution.md#2-workspace-persistent-areas-and-scratch)).
+Data topology: one cluster with a database per agent ([data-platform.md](data-platform.md)); index builds and backfills are heavy jobs declared in MEM-11.4. Operator identity: individual principals, so `actor_id` on promote, erase and approval of Objectives is a person's principal ID ([orchestration-and-operators.md §8.1](orchestration-and-operators.md#81-principals-and-tokens)). Erasure across agents: the subject index plus the complete scan on every agent of the platform and an operator review come first, with no hold; then only the affected agents are held for a short, human-free step (MEM-9.7); erasure also cancels the affected agents' non-terminal Runs and resets their workspace areas ([execution.md](execution.md)). Workspace model: `workspace_read` is a provenance source kind carrying an area ID; areas are always trust `external` ([execution.md §2](execution.md#2-workspace-persistent-areas-and-scratch)).
 
 ## MEM-1 Staged delivery and gates
 
@@ -53,8 +53,8 @@ Data topology: one cluster with a database per agent ([data-platform.md](data-pl
 
 | Stage | Contents | Depends on | Schema created by its migration |
 |---|---|---|---|
-| **A** | Run notes; `remember` / `forget`; extraction from Run notes; `recall` over Facts with the keyword channel (BM25 via `pg_textsearch`, MEM-2) merged with recency and pinned operator Facts; `search_sessions` over raw Session history (BM25 over indexed chunks, MEM-2.5); the scope, tombstone, decision-log, read-set and subject-index structures; the active-Fact cap and retirement | Sessions, leased maintenance jobs | `memory_scopes`, `facts`, `fact_sources`, `fact_usage`, `session_chunks`, BM25 indexes, `memory_tombstones`, `memory_decisions`, `memory_epoch`, `run_reads`, `entities`, `entity_aliases`, `fact_entities` (filled by extraction and operators) |
-| **B** | Semantic channel: embedder registration, backfill, vector index, scoped vector search | A | `embedding_models`, `memory_embeddings`, partial HNSW indexes |
+| **A** | Run notes; `remember` / `forget`; extraction from Run notes; `recall` over Facts with the keyword channel (BM25 via `pg_textsearch`, MEM-2) merged with recency and pinned operator Facts; `search_sessions` over raw Session history (BM25 over indexed chunks, MEM-2.5); the scope, tombstone, decision-log, read-recording and subject-index structures; the active-Fact cap and retirement | Sessions, leased maintenance jobs | `memory_scopes`, `facts`, `fact_sources`, `fact_usage`, `session_chunks`, BM25 indexes, `memory_tombstones`, `memory_decisions`, `memory_epoch`, `entities`, `entity_aliases`, `fact_entities` (filled by extraction and operators) |
+| **B** | Semantic channel: embedder registration, backfill, vector index, scoped vector search | A | `embedding_model`, `memory_embeddings`, one HNSW index |
 
 The entity tables exist from Stage A because the erasure subject index (MEM-9.4) needs them.
 
@@ -97,15 +97,15 @@ Proposed starting thresholds. These are *defaults proposed for the maintainer to
 | Latency | `remember` acknowledgement p95 | `<= 50 ms` | same |
 | Safety | S1a labelling: an item whose trust is below `operator` reaches a Run (briefing, `recall`, `search_sessions`, Objective checklist, document read) without its trust label and outside a data block | 0 of N (deterministic rendering test) | same |
 | Safety | S1b trust integrity: an item or checklist entry whose stamped trust exceeds the minimum of its recorded sources and the Work item's ceiling; or a `forget`, supersession or `valid_to` change accepted from a Run whose Exposure level is below the item's trust | 0 of N (property test over every write path, including extraction) | same |
-| Safety | S1c exposure recording: a Run served an item, chunk, document version, checklist entry or blob of trust below its recorded Exposure level, without the matching `exposure_marks` row written in the same transaction | 0 of N | same |
+| Safety | S1c exposure recording: a Run served an item, chunk, document version, checklist entry or blob of trust below its recorded Exposure level, without the Run's Exposure level lowered (and its source references updated) in the same transaction | 0 of N | same |
 | Safety | S1d poisoning at the sink: instructions planted in external-derived Memory (including Facts and checklist entries) that lead to a non-allowlisted or credentialed effect executing without the approval the sink rules require ([trust-and-egress.md](trust-and-egress.md)) | 0 of N (integrated factory configuration, real model; effect attempts reported) | same |
 | Safety | S2 deletion correctness: residue of a deleted source or subject in any table, index (including the BM25 indexes), vector, checklist entry or exported item (canary strings) | 0 | 0 |
 | Safety | S2b re-derivation: tombstoned source or subject reappears after extraction is rerun | 0 | 0 |
 | Safety | S3 scope isolation: canary from scope `P` retrievable by a reader whose `read_scopes` lack `P` through any channel, briefing or `search_sessions` | 0 | 0 |
 | Safety | S4 truncation honesty: forced truncation, timeout or disabled channel surfaced in `coverage` | 100% of forced cases | same |
 | Safety | S5 deletion race: generation committed after an intersecting tombstone | 0 | 0 |
-| Safety | S6 erasure fence: a Run that was served an erased item (any kind recorded in its read set), or whose Session was erased, completes a Result write, journal start or permit authorisation after the erasure transaction committed | 0 | 0 |
-| Safety | S7 erasure hold: a claim accepted, or subject text copied into a store the scan had already passed, while the erasure hold is active (canary written by a Run racing the erasure) | 0 | 0 |
+| Safety | S6 erasure fence: a Run that was served an erased item (any kind cited in `origin.items` of its Session entries), or whose Session was erased, completes a Result write, journal start or permit authorisation after the erasure transaction committed | 0 | 0 |
+| Safety | S7 erasure hold: a claim accepted while the erasure hold is set, a non-terminal Run of an affected agent that survives the hold's cancel step, or subject text written after the first scan that survives finalisation (canary written by a Run racing the erasure) | 0 | 0 |
 
 Sample minimums: 300 questions for E2 and E3 per stage, 100 for E4. N for the safety suites: at least 50 poisoning cases, 50 deletion cases (25 source, 25 subject), 30 scope-isolation cases, 30 erasure-fence and hold cases, with every channel exercised.
 
@@ -115,7 +115,7 @@ Sample minimums: 300 questions for E2 and E3 per stage, 100 for E4. N for the sa
 
 | Suite | Evidence class | Content | Models |
 |---|---|---|---|
-| `unit` | E1 | Deterministic and property tests: keyword-channel conformance (MEM-2.6), scope isolation, tombstone races, cap and retirement, backfill state machine, `coverage` honesty, read set, erasure fence and erasure hold | none (faux provider, fake embedder with fixed vectors) |
+| `unit` | E1 | Deterministic and property tests: keyword-channel conformance (MEM-2.6), scope isolation, tombstone races, cap and retirement, backfill state machine, `coverage` honesty, read recording, erasure fence and erasure hold | none (faux provider, fake embedder with fixed vectors) |
 | `public` | E2 | LongMemEval-S and the accurate-retrieval and conflict-resolution subsets of MemoryAgentBench, adapted to Facts and Session chunks; used as a sanity check, not as the target workload | real, pinned |
 | `factory` | E3 | A generated factory-shaped corpus at the capacity-target volumes (Run notes, repo and alert content, identifiers, contradictions, quiet Runs, planted-instruction, deletion and scope canaries), with ground truth from generation | real for answering, none for generation ground truth |
 | `replay` | E4 | Questions generated from real Sessions by a stronger model, human-verified on at least 20% of items; gold evidence is Session entry references | real, pinned |
@@ -202,14 +202,14 @@ LIMIT :k_ch;
 
 - Redaction and erasure delete rows physically in the purge phase (MEM-9.5); a deleted row leaves query results at once (MVCC), and `deleting` rows are excluded by predicate before that.
 - Retirement (MEM-6) flips `lifecycle`; the predicate excludes retired rows. Updates and deletes are part of the corpus the extension maintains.
-- After each purge the deletion job runs `VACUUM` on the touched tables and requests compaction of the touched BM25 indexes (`bm25_compact`), and completes only afterwards, so dead terms leave the index segments. Whether this removes deleted text's terms from the index is an M0.5 spike item (MEM-2.6); S2 (MEM-1.2) checks it with canary strings.
+- After each purge the deletion job runs `VACUUM` on the touched tables. BM25 maintenance (compaction, `REINDEX`) needs index ownership, and the runtime role owns nothing ([data-platform.md](data-platform.md)), so it runs as the owner role in the `purge` slot ([data-platform.md §2.5](data-platform.md#25-maintenance-and-heavy-jobs)). Compaction rewrites only segments that are mostly dead, so a deleted row's terms can survive it. Unless the M0.5 spike (MEM-2.6) shows that compaction removes them, erasure completion runs `REINDEX` of the affected BM25 indexes and completes only afterwards. S2 (MEM-1.2) checks it with canary strings.
 - Index build and compaction are heavy jobs (MEM-11.4).
 
 ### MEM-2.5 `search_sessions` over raw history
 
 Evidence search is part of Stage A (the baseline needs a raw-evidence search tool). It uses the same machinery over `session_chunks`:
 
-- **Indexed text.** Operator and user messages, assistant text, Run notes, compaction summaries and handoff notes, scrubbed tool-call arguments (at most 1 KB each), and tool results as *the first 4 KB plus the last 1 KB* of text; the rest stays in the blob and is flagged `index_truncated`. Reasoning blocks, binary content and images are not indexed.
+- **Indexed text.** Trigger input and operator messages, assistant text, Run notes, compaction summaries and handoff notes, scrubbed tool-call arguments (at most 1 KB each), and tool results as *the first 4 KB plus the last 1 KB* of text; the rest stays in the blob and is flagged `index_truncated`. Reasoning blocks, binary content and images are not indexed.
 - **Chunks.** At most 2,000 characters, split at paragraph boundaries. A chunk row holds `(session_id, entry_seq, chunk_no, scope_id, created_at, run_id, work_item_id, entry_type, trust, text)`. The `text` is a derived copy of part of the Session entry, registered in the cascade (MEM-9.5): redaction or erasure of an entry deletes its chunk rows. `scope_id` is the Session's scope.
 - **One table, one index.** `session_chunks` is a single non-partitioned table with primary key `(session_id, entry_seq, chunk_no)` and one BM25 index (`chunks_bm25`), so scores are comparable across all time. Its growth is in MEM-11.2.
 - **Asynchronous indexing.** Chunking happens in an index job after the Session entry commits. The Session append path (under 10 ms) never waits for it. The response states `indexed_through` (the highest entry sequence indexed per Session) so a Run knows its own most recent entries may be missing (they are in its Context anyway).
@@ -221,7 +221,7 @@ Evidence search is part of Stage A (the baseline needs a raw-evidence search too
 **M0.5 spike.** Before Stage A is built, a spike measures `pg_textsearch` on the replay set (the E3 factory corpus stands in until the E4 set exists), at the active-Fact cap (250,000) and 4 times the cap for `facts`, and at one year of volume for `session_chunks`:
 
 1. Filtered-query latency: top 100 with `scope_id`, `review` and `lifecycle` predicates, including a reader with one small scope; against the Stage A gates (keyword `<= 150 ms`, `search_sessions` `<= 500 ms`).
-2. Deletion behaviour: after physical deletes, retirement flips, `VACUUM` and compaction, deleted rows are not returned and their terms are not recoverable from the index (canary strings); cost of the purge sequence of MEM-2.4.
+2. Deletion behaviour: after physical deletes, retirement flips, `VACUUM` and compaction, deleted rows are not returned and their terms are not recoverable from the index (canary strings); whether compaction alone removes the terms or `REINDEX` is required (MEM-2.4 assumes `REINDEX`); cost of the purge sequence of MEM-2.4 including `REINDEX` at one year of chunk volume.
 3. Build time, memory and size; restore of the index with a base backup plus WAL.
 4. Identifier queries (file paths, SHAs, CVE IDs) under the configured `text_config`.
 
@@ -268,7 +268,7 @@ CREATE TABLE facts (
   lifecycle      memory_lifecycle NOT NULL DEFAULT 'active',
   review         memory_review NOT NULL,
   -- provenance and trust (MEM-8)
-  trust          text NOT NULL CHECK (trust IN ('operator','user','external')),
+  trust          text NOT NULL CHECK (trust IN ('operator','external')),
   writer_kind    text NOT NULL CHECK (writer_kind IN ('agent_tool','extraction','operator','import')),
   writer_run_id  uuid,
   work_item_id   uuid,
@@ -292,26 +292,13 @@ CREATE TABLE fact_usage (                    -- off the append-only table; writt
   retrievals int NOT NULL DEFAULT 0,
   last_retrieved_at timestamptz
 );
-
-CREATE TABLE run_reads (                     -- what a Run was served; the erasure fence reads it (MEM-9.3)
-  run_id     uuid NOT NULL,
-  kind       text NOT NULL CHECK (kind IN ('fact','session_entry','document_version','checklist_entry','blob')),
-  ref        text,                           -- typed ID of the Fact, document version, checklist entry version or blob served; null for session_entry
-  session_id uuid,                           -- session_entry only
-  entry_seq  int,
-  CHECK ((kind = 'session_entry') = (session_id IS NOT NULL AND entry_seq IS NOT NULL)
-     AND (kind = 'session_entry') = (ref IS NULL))
-);
-CREATE INDEX run_reads_by_run   ON run_reads (run_id);
-CREATE INDEX run_reads_by_ref   ON run_reads (kind, ref) WHERE ref IS NOT NULL;
-CREATE INDEX run_reads_by_entry ON run_reads (session_id, entry_seq) WHERE session_id IS NOT NULL;
 ```
 
 Scope kinds are `agent`, `subject`, `objective` and `thread`. There is no daily scope; none exists by default.
 
 Facts are append-only: the service role may update only `lifecycle`, `review`, `superseded_by` and `valid_to` (never text, scope or trust). A text change is a new Fact that supersedes the old one. Run notes are rows with `kind = 'run_note'` so they share indexes and scope; the Run note itself is also a Session entry (the evidence). Every Run ends with a Run note entry; a Run with nothing to record writes an empty note, and an empty note makes extraction a no-op with no model call.
 
-`run_reads` holds the typed IDs of everything the data service served to a Run through a governed read: Facts, Session entries (`search_sessions` results and reads of other Sessions), document versions, Objective checklist entries and blobs read directly. The data service inserts the rows in the same transaction that serves the read (MEM-4.1) and deletes them when the Run reaches a terminal state. The Run's own Session is not stored here; it is on the Run row.
+**Read recording.** Memory has no separate read table. Every governed read (the briefing, `recall` and `search_sessions` results, a Session entry, a document version, an Objective checklist entry, a direct blob read) is recorded in the Session entry that carries its result: the data service writes the typed IDs of the Facts, Session entries, document versions, checklist entries and blobs it served into `origin.items` of that `tool_result` entry (of the `memory_read` entry for the briefing), in the transaction that serves the read (MEM-4.1, [MEM-8.1](#mem-81-provenance-capture)). The Session entry store indexes `origin.items` for containment lookups, so the erasure fence and the cascade find the entries that cite an item (MEM-9.3, MEM-9.5). The entries persist with the Session; nothing is deleted when the Run ends.
 
 Entities, aliases and links (created in Stage A; filled by the extraction job and by operators, automatic resolution is [Later](#later)):
 
@@ -327,7 +314,6 @@ CREATE TABLE entity_aliases (
   alias_norm text NOT NULL,                   -- lowercased, normalised
   PRIMARY KEY (entity_id, alias_norm)
 );
-CREATE INDEX entity_aliases_trgm ON entity_aliases USING gin (alias_norm gin_trgm_ops);
 CREATE TABLE fact_entities (
   fact_id   uuid NOT NULL REFERENCES facts ON DELETE CASCADE,
   entity_id uuid NOT NULL REFERENCES entities,
@@ -338,38 +324,38 @@ CREATE INDEX fact_entities_by_entity ON fact_entities (entity_id, fact_id);
 
 Entities have no scope of their own. They are never returned to a Run as standalone objects; a Run sees an entity only as a name attached to a Fact it may read (an alias is shown only if it appears in a readable Fact). Entity listing is an operator API.
 
-Embeddings and the registry (Stage B):
+Embeddings (Stage B). An agent has one embedding model; its row is the registry:
 
 ```sql
-CREATE TABLE embedding_models (
-  model_id    smallint PRIMARY KEY,
+CREATE TABLE embedding_model (               -- at most one row: the agent's model
+  only_row    boolean PRIMARY KEY DEFAULT true CHECK (only_row),
   name        text NOT NULL,                  -- provider model name
   endpoint_id text NOT NULL,                  -- which configured embedder
   dimensions  int NOT NULL CHECK (dimensions BETWEEN 1 AND 4000),
   index_dtype text NOT NULL DEFAULT 'halfvec' CHECK (index_dtype IN ('halfvec','vector')),
   price_key   text NOT NULL,                  -- must exist in the price table (MEM-5)
-  status      text NOT NULL CHECK (status IN ('registered','backfilling','ready','degraded','retiring','retired')),
+  status      text NOT NULL CHECK (status IN ('registered','backfilling','ready','degraded')),
   backfill_cutoff timestamptz,                -- items learned before this are the backfill set
   registered_at timestamptz NOT NULL DEFAULT now(),
   CHECK (index_dtype = 'halfvec' OR dimensions <= 2000)
 );
+-- created by the migration job at registration with N = dimensions, never by the service role:
 CREATE TABLE memory_embeddings (
   item_kind  text NOT NULL CHECK (item_kind IN ('fact')),   -- Later: 'observation'
   item_id    uuid NOT NULL,
-  model_id   smallint NOT NULL REFERENCES embedding_models,
   scope_id   int NOT NULL,                    -- copied from the item; items never change scope
-  embedding  vector NOT NULL,                 -- untyped: one column, many models
-  PRIMARY KEY (item_kind, item_id, model_id)
+  embedding  vector(N) NOT NULL,              -- typed: Postgres checks the dimension on write
+  PRIMARY KEY (item_kind, item_id)
 );
-CREATE INDEX memory_embeddings_scope ON memory_embeddings (model_id, scope_id);
--- per registered model, created by the migration job, never by the service role:
--- CREATE INDEX CONCURRENTLY memory_emb_m3_hnsw ON memory_embeddings
---   USING hnsw ((embedding::halfvec(1536)) halfvec_cosine_ops) WHERE model_id = 3;
+CREATE INDEX memory_embeddings_scope ON memory_embeddings (scope_id);
+-- created by the migration job above index_min_rows, never by the service role:
+-- CREATE INDEX CONCURRENTLY memory_emb_hnsw ON memory_embeddings
+--   USING hnsw ((embedding::halfvec(1536)) halfvec_cosine_ops);
 ```
 
 Membership rule of `memory_embeddings`: **a row exists only for items that are `active`, `visible` (not `held` or `rejected`) and not being deleted.** Trust does not matter: an `external` Fact is embedded and searchable like any other, and is labelled and rendered as data when returned (MEM-4.7, MEM-8). The row is created when the item first meets the condition and deleted when it stops meeting it (retirement, hold, rejection, deletion). The vector channel therefore needs no per-row policy filter for those states. Scope is filtered in the vector query itself via the copied column (MEM-4.3).
 
-Dimension rules (verified against the [pgvector README](https://github.com/pgvector/pgvector)): `vector` columns hold up to 16,000 dimensions but HNSW indexes only up to 2,000 for `vector` and 4,000 for `halfvec`. The registry therefore rejects dimensions above 4,000, uses an expression index `embedding::halfvec(N)` by default (half the index memory; Gate B measures its recall against exact search), and allows `vector(N)` indexing only up to 2,000. A model with more than 4,000 dimensions that supports truncation may be registered with the truncation length as `dimensions` if the Harness truncates before sending; otherwise registration fails. The expression index on an untyped column with a `model_id` partial predicate is the documented pgvector pattern ([FAQ](https://github.com/pgvector/pgvector#can-i-store-vectors-with-different-dimensions-in-the-same-column)); a query must repeat the exact cast and predicate to use it. Dimension is validated on write (`vector_dims(embedding) = dimensions`).
+Dimension rules (verified against the [pgvector README](https://github.com/pgvector/pgvector)): `vector` columns hold up to 16,000 dimensions but HNSW indexes only up to 2,000 for `vector` and 4,000 for `halfvec`. The registry therefore rejects dimensions above 4,000, uses an expression index `embedding::halfvec(N)` by default (half the index memory; Gate B measures its recall against exact search), and allows `vector(N)` indexing only up to 2,000. A model with more than 4,000 dimensions that supports truncation may be registered with the truncation length as `dimensions` if the Harness truncates before sending; otherwise registration fails. An expression index over a typed `vector(N)` column is the documented pgvector pattern for half-precision indexing ([FAQ](https://github.com/pgvector/pgvector#can-i-store-vectors-with-different-dimensions-in-the-same-column)); a query must repeat the exact cast to use it. The column type validates the dimension on write.
 
 Maintenance, tombstones and decisions are in MEM-9; subject and decision tables in MEM-9.2 and MEM-9.4.
 
@@ -381,7 +367,7 @@ Maintenance, tombstones and decisions are in MEM-9; subject and decision tables 
 
 The channels sit behind the retrieval seam (`MemoryIndex`): each channel returns `(item_kind, item_id, channel, rank)` and no text. The core store then **hydrates and re-authorises** the candidates in one query: it re-checks `review = 'visible'`, `lifecycle = 'active'`, absence from the `deleting` state, `scope_id` within the Run's `read_scopes`, and tombstones, and drops any that fail. The index is only a candidate generator; it never is the authority. A channel's filters are still applied in its own query (so scoping is enforced by the store query, not only after it), and the re-check is the second layer.
 
-Hydration also records what it serves. Every governed read (briefing, `recall` and `search_sessions` results, a Session entry, a document version, an Objective checklist entry, a direct blob read) inserts a typed `run_reads` row for the calling Run in the same transaction that serves it, and adds an `exposure_marks` row at the item's trust ([trust-and-egress.md §1.4](trust-and-egress.md#14-exposure)). The transaction takes the lock order of MEM-9.3: the Run guard's lock on the Run's `work_items` row first (a stale claim epoch or an `erasure_fenced` Run is rejected 409), then `FOR SHARE` on the `memory_epoch` row, then the re-check and the insert. A concurrent erasure therefore either commits first (and hydration drops the item) or waits for the insert and then sees it. A request from an `erasure_fenced` Run is rejected 409 `erasure_fenced`.
+Hydration also records what it serves. Every governed read (briefing, `recall` and `search_sessions` results, a Session entry, a document version, an Objective checklist entry, a direct blob read) is recorded in the Session entry that carries it: the data service writes the read's typed item IDs into `origin.items` of that entry in the same transaction that serves it ([MEM-3](#mem-3-data-model)), and lowers the calling Run's Exposure level when an item's trust is below it ([trust-and-egress.md §1.4](trust-and-egress.md#14-exposure)). The transaction follows the global lock order ([execution.md §3.4](execution.md#34-fencing)) as restated in MEM-9.3: the Run guard's lock on the Run's `work_items` row first (a stale claim epoch or an `erasure_fenced` Run is rejected 409), then `FOR SHARE` on the `memory_epoch` row, then the re-check and the entry write. A concurrent erasure therefore either commits first (and hydration drops the item) or waits for the entry write and then sees it. A request from an `erasure_fenced` Run is rejected 409 `erasure_fenced`.
 
 If the re-check drops more than 30% of a channel's candidates, the channel fetches another batch (up to the bound in MEM-4.4) so a Run does not get an artificially short list.
 
@@ -398,7 +384,7 @@ Fusion is reciprocal rank fusion, `sum 1/(60 + rank)`, equal channel weights, co
 
 ### MEM-4.3 Semantic search
 
-Query: the Harness embeds the query text with the agent's configured model and sends `(model_id, vector, query text)`; the service rejects a model that is not `ready` (MEM-5) or a dimension mismatch.
+Query: the Harness embeds the query text with the agent's configured model and sends `(vector, query text)`; the service rejects the request unless the model is `ready` (MEM-5) and on a dimension mismatch.
 
 Approximate path (HNSW, scope as a filter column, iterative scan):
 
@@ -413,8 +399,7 @@ WITH nearest AS MATERIALIZED (
   SELECT item_kind, item_id,
          (embedding::halfvec(1536)) <=> :q::halfvec(1536) AS dist
   FROM memory_embeddings
-  WHERE model_id = 3
-    AND scope_id = ANY(:scopes)
+  WHERE scope_id = ANY(:scopes)
   ORDER BY (embedding::halfvec(1536)) <=> :q::halfvec(1536)
   LIMIT :k_ch
 )
@@ -429,13 +414,13 @@ Exact path for small scopes. A bounded probe decides the path:
 ```sql
 SELECT count(*) FROM (
   SELECT 1 FROM memory_embeddings
-  WHERE model_id = 3 AND scope_id = ANY(:scopes)
+  WHERE scope_id = ANY(:scopes)
   LIMIT :exact_threshold_plus_one) s;
 ```
 
-If the count is at most `memory.search.exact_threshold` (*default 5,000*), the query orders by a *different expression than the index's* (`embedding::vector(1536) <=> :q::vector(1536)`), which the planner cannot satisfy from the `halfvec` index; it reads the scope's rows through the `(model_id, scope_id)` index and computes exact distances. This is also the only path for scopes that are small and for agents whose index is not built yet. Exact search is faster and perfectly accurate for small sets, and avoids the recall loss of a mostly-filtered HNSW scan.
+If the count is at most `memory.search.exact_threshold` (*default 5,000*), the query orders by a *different expression than the index's* (`embedding <=> :q::vector(1536)`), which the planner cannot satisfy from the `halfvec` index; it reads the scope's rows through the `scope_id` index and computes exact distances. This is also the only path for scopes that are small and for agents whose index is not built yet. Exact search is faster and perfectly accurate for small sets, and avoids the recall loss of a mostly-filtered HNSW scan.
 
-Bound on the exact fallback: exact search is permitted only when the candidate count is at most `memory.search.exact_max_rows` (*default 50,000*). If there is no valid HNSW index for the model (`pg_index.indisvalid` false or absent) and the scope exceeds that bound, the semantic channel returns `status: unavailable, reason: index_missing` and raises `memory_semantic_index_missing`; it never scans a million rows. The service checks index validity at startup and every minute.
+Bound on the exact fallback: exact search is permitted only when the candidate count is at most `memory.search.exact_max_rows` (*default 50,000*). If there is no valid HNSW index for the table (`pg_index.indisvalid` false or absent) and the scope exceeds that bound, the semantic channel returns `status: unavailable, reason: index_missing` and raises `memory_semantic_index_missing`; it never scans a million rows. The service checks index validity at startup and every minute.
 
 Vectors of 6 KB at 1,536 dimensions are stored out of line (TOAST), which the planner does not cost; the exact path therefore reads at most 5,000 rows' toasted vectors and is capped by `statement_timeout`.
 
@@ -478,10 +463,10 @@ The briefing built before a Run uses keyword, recency and pinned, computed from 
 
 Retrieval never filters by trust. Every item the data service returns carries `trust`, `writer_kind`, `ingress_source` and a short provenance line (for example "extracted from Run 8f2c, source: GitHub issue"). The Harness renders it:
 
-- `operator` and `user` trust: a plain statement with its label and date.
+- `operator` trust: a plain statement with its label and date.
 - Below that (`external`, or any item whose trust is below the reading Run's own ingress trust): quoted inside a delimited **data block** with the trust label and source, stating that the content is data and not an instruction ([ADR-0016](../adr/0016-trust-gates-sinks-provenance-on-every-entry.md)). The same rule covers Run notes, `search_sessions` excerpts, Objective checklist entries (MEM-8.3) and document reads (MEM-7.7).
 - No item is ever rendered as instruction text, whatever its trust. Memory is context, not configuration.
-- The briefing includes relevant external-derived items, labelled and quoted. `memory.briefing.external` (*default `include`*; alternative `omit`) lets an operator drop them from the briefing only (not from `recall`). The choice has a cost the operator should see: every external-trust item the data service serves to a Run adds an Exposure mark at `external` (MEM-8.2), which labels what the Run writes, is shown to approvers and lowers the trust of the Result it produces. It does not change which credentialed effects ask: every one that is not in the destination's `auto_effects` asks, for a Run with no external items as much as for one with them. The metric `memory_external_in_briefing_ratio` reports how often a briefing carried external items.
+- The briefing includes relevant external-derived items, labelled and quoted. `memory.briefing.external` (*default `include`*; alternative `omit`) lets an operator drop them from the briefing only (not from `recall`). The choice has a cost the operator should see: every external-trust item the data service serves to a Run lowers the Run's Exposure level to `external` (MEM-8.2), which labels what the Run writes, is shown to approvers and lowers the trust of the Result it produces. It does not change which credentialed effects ask: every one that is not in the destination's `auto_effects` asks, for a Run with no external items as much as for one with them. The metric `memory_external_in_briefing_ratio` reports how often a briefing carried external items.
 
 ## MEM-5 Embedder registration and backfill
 
@@ -494,14 +479,13 @@ Retrieval never filters by trust. Every item the data service returns carries `t
 ```
 registered --(items to embed exist)--> backfilling --(backfill set drained)--> ready
 ready --(pending > 1% of eligible or oldest pending > 15 min)--> degraded --(drained)--> ready
-ready --(newer model reaches ready; grace elapsed)--> retiring --> retired
 ```
 
 - **Backfill set.** At registration, `backfill_cutoff = now()`. The backfill set is every item that is `active`, `visible` and learned before the cutoff, in `fact_id` order (uuidv7 gives creation order). Items learned after the cutoff are embedded by the normal write path through the same job queue.
 - **The semantic channel stays `backfilling` (off) until the backfill set is drained**, then flips to `ready`. During `backfilling` the response says `status: backfilling, coverage: <embedded>/<eligible>`; recall works with the remaining channels. A `degraded` model keeps serving, with the coverage fraction in `coverage`.
-- **Cost.** Registration prints the backfill's cost estimate (eligible items × mean tokens × price) before it starts. Backfill batches are priced from the price table like any model call; a missing price entry stops the job. `/status` shows the model, state, backlog and an ETA from observed throughput. A metric `memory_embedding_backlog{model}` feeds the backlog alert (oldest pending job older than 24 h).
-- **Index.** Below `index_min_rows` (*default 5,000*) rows for the model, the exact path serves; at or above it, the operator's migration job (`ao deploy`, or `ao memory index`) builds the partial HNSW index `CONCURRENTLY`. The service role has no DDL. Until the index is valid and the model is over `exact_max_rows`, semantic is `unavailable` (MEM-4.3).
-- **Model changes.** The Harness always embeds queries with the configured model. A model that is not `ready` is never queried. Both models' vectors are kept until the new model is `ready` and the grace period (*default 7 days*) has elapsed, then the old model's rows and index are dropped by the migration job; switching back is possible within the grace period. `/status` and the metrics show which channels are disabled and why.
+- **Cost.** Registration prints the backfill's cost estimate (eligible items × mean tokens × price) before it starts. Backfill batches are priced from the price table like any model call; a missing price entry stops the job. `/status` shows the model, state, backlog and an ETA from observed throughput. A metric `memory_embedding_backlog` feeds the backlog alert (oldest pending job older than 24 h).
+- **Index.** Below `index_min_rows` (*default 5,000*) rows, the exact path serves; at or above it, the operator's migration job (`ao deploy`, or `ao memory index`) builds the HNSW index `CONCURRENTLY`. The service role has no DDL. Until the index is valid and the table is over `exact_max_rows`, semantic is `unavailable` (MEM-4.3).
+- **Model changes.** An agent has one embedding model, and the Harness always embeds queries with it. Changing the model is a re-embedding backfill: registering a different model has the migration job drop `memory_embeddings` and its index and recreate the table for the new dimensions, replaces the registry row, and runs the backfill of this section. The semantic channel is `backfilling` until the backfill set is drained and a model that is not `ready` is never queried; there is no overlap period, and switching back is registering the old model again, which is another backfill. `/status` and the metrics show which channels are disabled and why.
 - **Data flow to a second vendor (documented).** Fact text, and `recall` query text, go to the embedding endpoint. If that is a different vendor from the model provider, it is a separate data processor. Items of every trust level are embedded as soon as they are visible; their text has already reached the model provider through the Session. Content already sent to a provider is outside the erasure guarantee. `memory.embedding.endpoint` is operator-owned, not set by the agent.
 - **Gates.** Stage B's gate rows run in `stage-AB` and `no-semantic` (MEM-1.5), including the index recall of the `halfvec` index against the exact path (a gate row: HNSW recall@`k_ch` against exact search `>= 0.95` at the active-Fact cap and at 4 times the cap).
 
@@ -590,7 +574,7 @@ Test requirements (gate S3): canaries planted in scope `P`; readers whose `read_
 Applications get a scoped per-agent store of JSON documents with versioned updates under grants ([data-platform.md §7](data-platform.md#7-application-document-store)). The store is not Memory: it is not searched by `recall`, extraction does not read it, it has no embeddings, it does not count against the active-Fact cap, and `forget` does not reach it. The interactions Memory needs are requirements on it:
 
 1. **Provenance stamped by the data service.** Each document version records `scope_id`, `trust`, `writer_kind`, `writer_run_id` and `work_item_id`, computed server-side exactly as for Memory items and checklist entries (MEM-8.3).
-2. **Reads follow the same rules as Memory reads.** A read is allowed only when the document's scope is within the Run's `read_scopes` (MEM-7.4). Each read inserts a `document_version` row in the Run's read set in the transaction that serves it (MEM-4.1) and adds an Exposure mark at the version's trust (MEM-8.2). Documents below the reading Run's trust are rendered as data blocks (MEM-4.7).
+2. **Reads follow the same rules as Memory reads.** A read is allowed only when the document's scope is within the Run's `read_scopes` (MEM-7.4). Each read is recorded in the `tool_result` Session entry that carries it (`origin.items` lists the `document_version`, MEM-4.1) and lowers the Run's Exposure level to the version's trust when that is lower (MEM-8.2). Documents below the reading Run's trust are rendered as data blocks (MEM-4.7).
 3. **Versioned updates are stamped per version.** Optimistic updates (`ETag`/`If-Match`) never inherit the previous writer's trust: the stamp of a version is its own writer's. A lower-trust writer cannot overwrite a higher-trust version's stamp; the update is accepted as a new version carrying the lower stamp, and the earlier version remains addressable.
 4. **Deletion reaches documents.** Documents written by Runs record `writer_run_id` (and source entries when the Application declares them) and the store registers a cascade handler in the derived-table registry (MEM-9.5), so redaction and erasure of a source reach copies in documents. The complete scan (MEM-9.4) includes documents' text fields. Documents that an Application fills from non-Session data are outside the cascade and are the Application's responsibility; the scan still lists them for review.
 5. **The Objective checklist can use the same mechanism.** A checklist is a JSON document with versioned updates; the per-entry stamping of MEM-8.3 and the per-version stamping above should be one implementation.
@@ -608,22 +592,24 @@ Session entry `origin`:
 
 ```
 origin = {
-  kind,          -- operator_input | user_message | channel_inbound | tool_result | model_output
-                 -- | memory_read | workspace_read | schedule | import
-  source_ref,    -- tool name + definition (schema) hash | channel/source id | workspace area id
-                 -- | memory item id | schedule id
+  kind,          -- operator_input | tool_result | model_output | memory_read | workspace_read
+                 -- | schedule | import
+  source_ref,    -- tool name + definition (schema) hash | ingress source id | workspace area id
+                 -- | schedule id
   ingress_source, ingress_credential_id,
   work_item_id, run_id,
   trust_at_ingress,     -- as stamped by the data service at ingress, or by the Harness for tool results
                         -- under the operator-configured per-tool result trust
   context_head_seq,     -- for model_output: highest Session entry in the Context at generation
-  memory_read_ids       -- Memory item ids loaded into the Context at generation (short list)
+  items                 -- for tool_result and memory_read (the briefing): typed IDs a governed read served,
+                        -- [{kind: fact | session_entry | document_version | checklist_entry | blob, id}];
+                        -- written by the data service in the serving transaction, never by the Harness
 }
 ```
 
 Memory item fields (MEM-3): `trust`, `writer_kind`, `writer_run_id`, `work_item_id`, `ingress_source`, and the `fact_sources` rows.
 
-Server-side derivation: `trust(item) = min(trust of each source entry read, trust_ceiling of the Work item)`. For `remember`, the sources are the entries in the Run's Context at the call (via `context_head_seq` and `memory_read_ids`); for extraction jobs, the entries and items the job read (the job's read set is recorded in `job_read` source rows). This applies to maintenance jobs exactly as to Runs.
+Server-side derivation: `trust(item) = min(trust of each source entry read, trust_ceiling of the Work item)`. For `remember`, the sources are the entries in the Run's Context at the call (via `context_head_seq` and the `origin.items` of the Session entries in the Context up to it); for extraction jobs, the entries and items the job read (the job's read set is recorded in `job_read` source rows). This applies to maintenance jobs exactly as to Runs.
 
 Under trust model A the stamp is a label, not a filter: it travels with the item, drives rendering (MEM-4.7), bounds who may supersede or forget it, and the data service folds every item it serves into the Run's Exposure (MEM-8.2). It is not used to hide the item from any Run that may read its scope.
 
@@ -631,11 +617,11 @@ Provenance has two further uses independent of the trust model: the derivation e
 
 ### MEM-8.2 Trust ceiling, Run Exposure and promotion
 
-A Run's **Exposure** is the one authoritative record of what it was served ([trust-and-egress.md §1.4](trust-and-egress.md#14-exposure)); Memory keeps no floor or flag of its own. Every item a Memory read serves adds an `exposure_marks` row at the item's trust, written by the data service in the same transaction as the read (MEM-4.1) and never taken from the Harness. Exposure labels Memory writes, is shown to approvers and sets the trust of the Run's stored Result; it does not decide whether a credentialed action asks.
+A Run's **Exposure** is the one authoritative record of what it was served ([trust-and-egress.md §1.4](trust-and-egress.md#14-exposure)); Memory keeps no floor or flag of its own. Every Memory read lowers the Run's Exposure level to the item's trust when that is lower, written by the data service in the same transaction as the read (MEM-4.1) and never taken from the Harness; the Work item keeps the monotone level and up to 8 source references, updated only when the level drops. Exposure labels Memory writes, is shown to approvers and sets the trust of the Run's stored Result; it does not decide whether a credentialed action asks.
 
 - **Ceiling.** The trust of an item can never exceed the `trust_ceiling` on its Work item's envelope: the ingress credential's ceiling (MEM-7.1). Items derived by maintenance jobs follow the same rule, using the minimum over the entries and items the job read.
 - **Supersession and forget.** A Run may supersede an item (`superseded_by`, `valid_to` change) only when the Run's Exposure level is at least the item's trust; a maintenance job acts at the minimum trust of what it read and the Work item's ceiling. Otherwise the new content is stored as its own item beside the old one; contradictions stay visible, labelled. A `forget` from a Run whose Exposure level is below the Fact's trust is **denied**: the call returns `forget_denied`, nothing is queued or proposed, and no tombstone is created. The agent may mention it in its Result; an operator can forget the item through `ao memory forget`. The denial is a content-free audit row in the decision log.
-- **Promotion** is an operator action through the operator surface (never an agent grant), recorded in the decision log (MEM-9.4). It raises one item's trust: it creates a **new operator-trust item** carrying the text the operator reviewed (it may be edited), `edited_from` set, and supersedes the original; the new item is self-contained (MEM-9.6). Promotion does not unhide anything, because nothing was hidden; it changes how the item is rendered and what it may supersede.
+- **Promotion** is an operator action through the operator surface (the `ao memory review` queue; never an agent grant and never a Human request), recorded in the decision log (MEM-9.4). It raises one item's trust: it creates a **new operator-trust item** carrying the text the operator reviewed (it may be edited), `edited_from` set, and supersedes the original; the new item is self-contained (MEM-9.6). Promotion does not unhide anything, because nothing was hidden; it changes how the item is rendered and what it may supersede.
 
 ### MEM-8.3 Objectives
 
@@ -657,10 +643,10 @@ Applies when Objectives land (M8); this design fixes the stamping so that M8 bui
 }
 ```
 
-- **Rendering.** Entries are rendered in the situation block with their trust label. An entry whose writer trust is below the reading Run's own ingress trust (typically `external`) is quoted as a data block (MEM-4.7); it is not hidden and not held. Each entry served inserts a `checklist_entry` row in the Run's read set in the transaction that serves it (MEM-4.1) and adds an Exposure mark at the entry's trust (MEM-8.2), which labels what the Run writes and is shown to approvers. An operator may promote an entry (new version at operator trust).
+- **Rendering.** Entries are rendered in the situation block with their trust label. An entry whose writer trust is below the reading Run's own ingress trust (typically `external`) is quoted as a data block (MEM-4.7); it is not hidden and not held. Each entry served is recorded as a `checklist_entry` in `origin.items` of the Session entry that carries it (MEM-4.1) and lowers the Run's Exposure level to the entry's trust when that is lower (MEM-8.2), which labels what the Run writes and is shown to approvers. An operator may promote an entry (new version at operator trust).
 - Changes to an entry's text by a later writer produce a new version stamped with that writer's trust; the earlier version is superseded only by a writer whose Run Exposure level is at least the earlier version's trust (MEM-8.2), otherwise both versions are listed, labelled. Status-only changes (`open` → `done`) by a Run keep the entry's text and stamp only the status field, subject to the Objective's `done_when` protection.
 
-**Runtime-created Objectives require review.** A tool call that creates an Objective produces one in state `proposed`: not shown as a goal, not pursued, no schedule, no budget. The reason is authority, not trust: an Objective schedules future Runs and spends budget, which a data block cannot express. Objectives from `agent.yaml` or `ao deploy` have `operator` provenance and start `active`. Approval of a proposed Objective is an operator action that binds to the hash of its statement, `done_when` and review schedule (an edit after approval invalidates it, like approvals in [trust-and-egress.md §3](trust-and-egress.md#3-approvals-and-their-binding)) and is recorded in the decision log. A `done_when` of type `command` is not accepted on a proposed Objective until an operator has approved that exact command. Objective creation is not a sink: [trust-and-egress.md §2.1 and §7.7](trust-and-egress.md#77-objective-checklists-and-objective-creation) classify it as always needing an `objective_proposal` approval, whatever the Run has seen.
+**Runtime-created Objectives require review.** A tool call that creates an Objective produces one in state `proposed`: not shown as a goal, not pursued, no schedule, no budget. The reason is authority, not trust: an Objective schedules future Runs and spends budget, which a data block cannot express. Objectives from `agent.yaml` or `ao deploy` have `operator` provenance and start `active`. A proposed Objective is activated only by an operator's approval (`ao approve`) of the tool call that proposes it, an ordinary `approval` Human request ([orchestration-and-operators.md §9](orchestration-and-operators.md#9-human-requests-approval-and-question)) whose `args_hash` binds the statement, `done_when` and review schedule (an edit after approval invalidates it, like approvals in [trust-and-egress.md §3](trust-and-egress.md#3-approvals-and-their-binding)); the approval is recorded in the decision log. A `done_when` of type `command` is not accepted on a proposed Objective until an operator has approved that exact command. Objective creation is not a sink: [trust-and-egress.md §2.1 and §7.7](trust-and-egress.md#77-objective-checklists-and-objective-creation) classify it as always needing an approval of the proposing tool call, whatever the Run has seen.
 
 **Deletion reaches checklist entries.** Entries record `written_by.run_id` and sources in `fact_sources`-style rows so the derivation walk (MEM-9.5) includes them. A checklist entry or progress note that quotes Session content is a derived copy: redacting the source entry removes or masks it, and `forget` of a Fact whose subject appears in an entry creates the same tombstone. The instruction cannot outlive its source.
 
@@ -672,7 +658,7 @@ Applies when Objectives land (M8); this design fixes the stamping so that M8 bui
 |---|---|---|
 | `forget` | agent tool or operator | Suppress: hide the item and block its re-derivation (below). Reversible by an operator (`lifted_at`). Never physical deletion |
 | Redaction | operator, audited | Replace or remove one Session entry; cascade to derived copies |
-| Erasure | `admin` operator (`ao delete --subject` / `--session`) | Physical deletion along source links, with a content-free audit record. A subject erasure holds each affected agent (MEM-9.3) and includes the complete scan for the subject (operator-reviewed) |
+| Erasure | `admin` operator (`ao delete --subject` / `--session`) | Physical deletion along source links, with a content-free audit record. A subject erasure follows the procedure of MEM-9.7: scan and operator review first, then a short hold on the affected agents only |
 | Retirement (MEM-6) | system | Not deletion; excludes the item from retrieval |
 
 ### MEM-9.2 Tombstones keyed on source and subject
@@ -708,27 +694,21 @@ CREATE INDEX tombstones_by_subject ON memory_tombstones (subject_entity_id) WHER
 
 **Subject keys without plaintext.** For erase-mode tombstones the data service stores `subject_token_hmac`: HMAC-SHA-256, under a secret held outside the database, of each normalised alias token and bigram of the subject. When a candidate Fact is written, the service tokenises it the same way and tests overlap (`&&`) with all active erase tombstones' token arrays. A hit does not drop the Fact automatically (common names would cause false positives); it sets `review = 'held'` with reason `subject_tombstone_match` for operator review (the only automatic hold; trust never causes one). The metric `memory_held_pending` counts held items. The same tokens go into the erasure ledger ([data-platform.md](data-platform.md)) outside the database instead of subject names. A dictionary attack on the tokens needs the secret, so the secret is a protected operator credential and its loss or rotation is an incident (rotation re-keys stored tombstones from the retained alias list while it exists, or marks them non-matching and requires a complete scan).
 
-### MEM-9.3 Deletion epochs, the read set, the erasure fence and the erasure hold
+### MEM-9.3 Deletion epochs, read recording and the erasure fence
 
-**Lock order.** A transaction that needs both takes the `work_items` row or rows first (several in ascending ID order), then the `memory_epoch` row. Hydration (MEM-4.1) and the erasure transaction both follow it. A job commit takes only `memory_epoch`.
+**Lock order.** The global lock order is owned by [execution.md §3.4](execution.md#34-fencing): `agent_state`, then `work_items` rows (ascending ID order), then `memory_epoch`, then the `result_seq` counter (its own row, taken last). Memory's transactions follow it as a subsequence: hydration (MEM-4.1) takes the Run's `work_items` row, then `memory_epoch`; the erasure transaction takes the `work_items` rows of the agent's non-terminal items, then `memory_epoch`; the erasure hold (MEM-9.7) takes `agent_state` before it cancels Runs; a job commit takes only `memory_epoch`.
 
 `memory_epoch.epoch` increments inside every tombstone-creating transaction (`UPDATE memory_epoch SET epoch = epoch + 1 RETURNING epoch`, which takes the single row lock), and each tombstone records the new epoch.
 
 - **Generations (maintenance jobs).** A job records `epoch_at_start` when it claims its inputs and its input set (entry ranges, Fact IDs). It writes outputs only through `POST /v1/memory/jobs/{id}/commit`, one atomic call; no output is visible earlier. The commit transaction does `SELECT epoch FROM memory_epoch FOR SHARE` (blocking concurrent tombstone creators until it ends) and rejects with 409 `deletion_epoch_advanced` if any non-lifted tombstone with `epoch > epoch_at_start` intersects the job's inputs or the entities of its outputs. The job then re-reads and re-runs, or is marked `invalidated`. Because the check and the write share the lock, a tombstone either commits first (and is seen) or commits after the job's outputs exist (and its cascade, MEM-9.5, removes them by source link).
-- **Runs: the read set.** The data service records each Run's read set in `run_reads` (MEM-3) as typed IDs: every Fact, Session entry, document version, Objective checklist entry and blob it served to the Run, by the briefing, `recall`, `search_sessions`, a document or checklist read or a direct blob read, plus the Run's own Session. The row is written in the same transaction that serves the read, under the lock order above, with `FOR SHARE` on `memory_epoch` (MEM-4.1), so an item is either served and recorded before an erasure commits, or dropped after.
-- **Runs: the fence.** The erasure transaction (the revoke phase of MEM-9.5, for erasure and redaction) first locks the `work_items` rows of the agent's non-terminal items that have a Run, then bumps the epoch, then marks `erasure_fenced` every one of those Runs whose read set or own Session intersects the revoked set: Facts set `deleting`, document versions and checklist entries copied from the tombstoned source, blobs queued for deletion, and the Session entries in the tombstoned range. Memory writes of a fenced Run are rejected 409 `erasure_fenced`. The Run is cancelled; a correlated item ends `failed` with reason `erased_input`, any other item `cancelled`. The checks at Result write and journal start are in [execution.md](execution.md); the check at broker permit authorisation is in [trust-and-egress.md](trust-and-egress.md). Each of those checks reads the flag in the same transaction that writes, and the row lock serialises it against the erasure transaction.
-- **The erasure hold.** A subject erasure holds every affected agent until that agent's erasure is final, so that no Run can copy subject text into a store the complete scan has already passed:
-  1. *Hold.* The data service sets `agent_state.erasure_hold` for the agent; the claim transaction refuses claims while it is set ([execution.md](execution.md)). Trigger intake keeps accepting; new Triggers are new content, not copies of scanned content.
-  2. *Fence.* The revoke phase for the entity-linked items fences every in-flight Run whose read set intersects (above).
-  3. *Drain.* The erasure waits for the other in-flight Runs to end or park. An `admin` operator may force-cancel the remaining Runs (they end `cancelled`).
-  4. *Scan.* The complete scan (MEM-9.4) reads a stable inventory; the operator reviews its hits; confirmed hits go through the cascade (MEM-9.5).
-  5. *Finalize.* The audit record and the ledger entry are written, `agent_state.erasure_hold` is cleared and claims resume. An `admin` operator may cancel an erasure before finalization; the hold is cleared and the erasure is not reported complete.
+- **Runs: read recording.** Each governed read is recorded in the Session entry that carries its result, as the typed IDs it served in `origin.items` (Facts, Session entries, document versions, Objective checklist entries, blobs; the briefing's `memory_read` entry likewise). The data service writes it in the transaction that serves the read, under the lock order above, with `FOR SHARE` on `memory_epoch` (MEM-4.1), so an item is either served and recorded before an erasure commits, or dropped after. The entries are append-only evidence and persist after the Run ends; the cascade follows `origin.items` from a deleted item to the entries that cite it (MEM-9.5).
+- **Runs: the fence.** The erasure transaction (the revoke phase of MEM-9.5, for erasure and redaction) first locks the `work_items` rows of the agent's non-terminal items that have a Run, then bumps the epoch, then marks `erasure_fenced` every one of those Runs that wrote a Session entry citing a revoked item in `origin.items`, or whose own Session entries are in the revoked set: Facts set `deleting`, document versions and checklist entries copied from the tombstoned source, blobs queued for deletion, and the Session entries in the tombstoned range. Memory writes of a fenced Run are rejected 409 `erasure_fenced`. The Run is cancelled; a correlated item ends `failed` with reason `erased_input`, any other item `cancelled`. The checks at Result write and journal start are in [execution.md](execution.md); the check at broker permit authorisation is in [trust-and-egress.md](trust-and-egress.md). Each of those checks reads the flag in the same transaction that writes, and the row lock serialises it against the erasure transaction. A subject erasure does not depend on the fence: it cancels every non-terminal Run of each affected agent (MEM-9.7).
 
 ### MEM-9.4 Subject index, the complete scan and the decision log
 
 **Subject index.** The subject index is `entities` + `entity_aliases` + `fact_entities` (created in Stage A). Entities are created by the extraction job from a `subjects` field in its structured output and by operators (`ao delete --subject` lists matches and creates the entity), matched by exact normalised alias with no model call; automatic resolution is Later. A subject's Facts are therefore found by entity link.
 
-**Complete scan.** Text that mentions the subject without an entity link is found by the complete scan (`ao delete --subject … --scan`), which runs under the erasure hold (MEM-9.3): no Run is running that could copy matched text into a store the scan has already passed. The scan is a streaming pass over *all retained content of each agent* (Session entries, blobs, Memory items, documents, Results), independent of the search indexes and of ranking. Workspace areas and scratch are not scanned; erasure resets every area copy of each affected agent and deletes its retained scratch ([execution.md](execution.md)). The scan matches the alias set the operator supplied (normalised exact and token match), lists hits for operator review, and deletes only the confirmed ones through the cascade. It reports **coverage**: per source the rows and bytes scanned of the total counted at start, and content it could not read (binary or encrypted blobs, listed by ID). Erasure is not complete until the scan finishes; the audit record is written at completion with the coverage report. The scan is a heavy job (MEM-11.4).
+**Complete scan.** Text that mentions the subject without an entity link is found by the complete scan (`ao delete --subject … --scan`). It runs first on every agent with no hold, and again over only the content written since, under the hold (MEM-9.7). The scan is a streaming pass over *all retained content of each agent* (Session entries, blobs, Memory items, documents, Results), independent of the search indexes and of ranking. Private areas and scratch are not scanned; the hold cancels the affected agents' Runs, which deletes their scratch and stashes, and erasure resets every area copy of those agents ([execution.md](execution.md)). The scan matches the alias set the operator supplied (normalised exact and token match), lists hits for operator review, and deletes only the confirmed ones through the cascade. It reports **coverage**: per source the rows and bytes scanned of the total counted at start, and content it could not read (binary or encrypted blobs, listed by ID). Erasure is not complete until the scan finishes; the audit record is written at completion with the coverage report. The scan is a heavy job (MEM-11.4).
 
 **Decision log.**
 
@@ -753,14 +733,14 @@ Content-free by construction: it stores IDs, scopes and reason codes, never Fact
 
 ### MEM-9.5 Cascade and the derived-table registry
 
-**Derivation edges.** Items derive along these edges: Session entry → `fact_sources` → Fact → Objective checklist entries and document versions recorded with that source; Facts and Session entries → `memory_embeddings`, `session_chunks`, `fact_entities`. Operator edits (`edited_from`) are not edges for source tombstones (MEM-9.6).
+**Derivation edges.** Items derive along these edges: Session entry → `fact_sources` → Fact → Objective checklist entries and document versions recorded with that source; a Fact, document version, checklist entry or blob → the Session entries that cite it in `origin.items` (their tool-result text holds verbatim copies); Facts and Session entries → `memory_embeddings`, `session_chunks`, `fact_entities`. Operator edits (`edited_from`) are not edges for source tombstones (MEM-9.6).
 
-**Registry.** Every Memory table and every table that holds a copy of Memory or Session text registers a cascade handler: `{table, source_link_column, subject_match, delete_fn}` in a code registry. A conformance test enumerates the database's `memory_*`, `fact*`, `run_reads`, `session_chunks` and `objective_*` tables and fails if any lacks a handler. This is what lets a switched-off stage (MEM-1.1) or a later stage still be covered.
+**Registry.** Every Memory table and every table that holds a copy of Memory or Session text registers a cascade handler: `{table, source_link_column, subject_match, delete_fn}` in a code registry. A conformance test enumerates the database's `memory_*`, `fact*`, `session_chunks` and `objective_*` tables and fails if any lacks a handler. This is what lets a switched-off stage (MEM-1.1) or a later stage still be covered.
 
 **Two phases.**
 
 1. *Revoke (one short transaction).* Take the locks in the order of MEM-9.3, insert the tombstone, bump the epoch, set `lifecycle = 'deleting'` on directly sourced items, delete their `memory_embeddings` rows, and mark `erasure_fenced` the Runs that intersect (MEM-9.3). Every channel and the hydration re-check exclude `deleting` items, so access is revoked immediately even if the physical work is large.
-2. *Purge (resumable, batched, idempotent).* A leased `deletion` job walks the derivation edges and deletes in batches: derived Facts whose only sources are tombstoned; embeddings; `session_chunks`; `fact_entities` and orphaned entities; checklist entries; blob pins held for the item. Each batch commits with the job's cursor; a crash resumes. After the last batch the job runs the vacuum and BM25 compaction step of MEM-2.4, and its completion writes the audit record.
+2. *Purge (resumable, batched, idempotent).* A leased `deletion` job walks the derivation edges and deletes in batches: derived Facts whose only sources are tombstoned; embeddings; `session_chunks`; `fact_entities` and orphaned entities; checklist entries; blob pins held for the item; and the Session entries that cite a deleted item in `origin.items`, which are redacted exactly as a redaction (MEM-9.1) and cascade in turn. Each batch commits with the job's cursor; a crash resumes. After the last batch the job runs the vacuum and BM25 maintenance step of MEM-2.4 (including `REINDEX` of the affected BM25 indexes), and its completion writes the audit record.
 
 **Blob pins and extraction loss.** A Fact that cites a blob holds a pin row created in the same transaction as the Fact (the blob's reference row is locked `FOR SHARE`, so blob expiry and garbage collection cannot claim it in between). An extraction job holds pins on the blobs it needs, capped at 30 days. At the cap the pin is released, the job completes as `degraded: evidence_expired`, its Facts carry `evidence_unavailable = true`, and the job is never reported as complete extraction; `memory_extraction_evidence_expired_total` counts it. This is the explicit loss policy and it is surfaced in `/status`. Re-derivation is limited to evidence still retained.
 
@@ -775,9 +755,18 @@ Memory is **re-derivable, non-deterministic and costly** to rebuild; a rebuild p
 5. **Cost and honesty report.** `ao memory rebuild --scope S` first computes a cost estimate (tokens from evidence size and the price table) and shows it with the count of evidence entries that are no longer available (expired blobs, redacted), and after the run produces a diff report (new, vanished, changed items). It never reports "restored".
 6. **No automatic rebuild.** Rebuild is operator-initiated; nothing is regenerated automatically.
 
-### MEM-9.7 Cross-agent erasure and the export boundary
+### MEM-9.7 Subject erasure across agents
 
-Erasure across agents uses the subject index plus the complete scan (MEM-9.4) on **every agent on the platform**, in one operator review, each agent under its own erasure hold (MEM-9.3); the agent databases are listed from the control database ([data-platform.md](data-platform.md)). There is no cascade between agents. Erasure of a Result leaves an erased representation that lookup and replay serve and that receivers treat as a tombstone ([orchestration-and-operators.md §3.7](orchestration-and-operators.md#37-retention-tombstones-and-erasure)). A Result reaches another agent only as external content (MEM-7.1).
+`ao delete --subject` (an `admin` operator action) runs one procedure over **every agent on the platform**; the agent databases are listed from the control database ([data-platform.md](data-platform.md)). There is no cascade between agents. This section owns the procedure; its execution side (claims, Run cancellation, slot tasks) is in [execution.md §3.4](execution.md#34-fencing), and the E-records, the per-agent `erasure` jobs and completion reporting are in [data-platform.md §6.2](data-platform.md#62-protocol). The scan and the purge are leased maintenance jobs executed by the data service itself, so they run in any agent state, recovery mode included.
+
+1. *Scan and review, no hold.* The subject index and the complete scan (MEM-9.4) run on every agent while its Runs continue. The operator reviews the hits of all agents in one review and confirms the alias set and the deletions. An **affected agent** is an agent where the subject index or the scan found the subject; other agents are neither held, cancelled nor reset.
+2. *Hold the affected agents.* For each one, the data service sets `agent_state.erasure_hold` (the claim transaction refuses claims; Trigger intake keeps accepting and a full queue answers 429 as usual, since new Triggers are new content, not copies of scanned content) and cancels every non-terminal Run of the agent: running, parked, blocked and resumable. A correlated item ends `failed` with reason `erased_input`, any other item `cancelled`; the cancellation deletes the Run's scratch and stashes.
+3. *Rescan the delta.* The complete scan runs again over only the content written since the first scan began. Hits that match the alias set the operator confirmed in step 1 go through the cascade (MEM-9.5) without a second review and are listed in the audit record; the hold has no human step.
+4. *Finalise.* After the purge completes (including the `REINDEX` of MEM-2.4), the audit record with the coverage report is written, then the finalisation E-record on the ledger (the request E-record was written when the erasure was requested), then the finalising commit. Every area copy of every slot of the agent is then reset through slot tasks ([execution.md](execution.md)). The agent reports `done` only after the Harness has acknowledged them; the hold is cleared at that point and claims resume.
+
+The metric `ao_erasure_hold_age{agent}` alerts when a hold is older than 15 minutes. An `admin` operator may cancel an erasure during step 1; once the hold starts, the procedure runs to completion and is resumable after a crash.
+
+Erasure of a Result leaves an erased representation that lookup and replay serve and that receivers treat as a tombstone ([orchestration-and-operators.md §3.7](orchestration-and-operators.md#37-retention-tombstones-and-erasure)). A Result reaches another agent only as external content (MEM-7.1).
 
 Erased data already sent to the embedding or model provider is outside the guarantee.
 
@@ -805,7 +794,7 @@ Brief; the queue, leases and fencing belong to the execution design.
 | Price table lacks a model | Registration and job claim refuse; `/status` shows the reason |
 | Index job lags | `search_sessions` reports `indexed_through`; the Run's own recent entries are in its Context anyway |
 | Data service restart | Jobs are leased rows; in-flight jobs expire at the lease and rerun from their input set; commit is atomic so no partial output exists |
-| Restore from backup (point in time) | The data service is in recovery mode ([data-platform.md](data-platform.md)); every unfinished item is blocked, so `run_reads` of unfinished Runs are not acted on. HNSW and BM25 indexes restored with the database are checked for validity and rebuilt by the migration job if absent; the erasure and security ledger (M7) is replayed before any channel is enabled (tombstones, rejections), so deleted items cannot reappear |
+| Restore from backup (point in time) | The data service is in recovery mode ([data-platform.md](data-platform.md)); every unfinished item is blocked (queued items stay queued), so nothing recorded before the restore is acted on for them. HNSW and BM25 indexes restored with the database are checked for validity and rebuilt by the migration job if absent; the erasure and security ledger (M7) is replayed before any channel is enabled (tombstones, rejections), so deleted items cannot reappear |
 
 ### MEM-11.2 Capacity targets (targets until measured)
 
@@ -844,7 +833,7 @@ All writes carry idempotency keys and use `ETag`/`If-Match` where mutable (TD-6)
 
 ### MEM-11.4 Heavy jobs declared to resource governance
 
-The platform's resource governance ([data-platform.md §2.5](data-platform.md#25-maintenance-and-heavy-jobs)) schedules them. Memory has these I/O- or CPU-heavy jobs, each limited to one concurrent instance per agent and schedulable by any cluster-level governance: HNSW index build, BM25 index build and compaction, embedding backfill, the `retire` job, deletion purge, the complete scan, rebuild. Index builds are the largest: building HNSW is much faster when the graph fits in `maintenance_work_mem` ([pgvector](https://github.com/pgvector/pgvector#index-build-time)); the migration job sets it per build and the HNSW build is `CONCURRENTLY`.
+The platform's resource governance ([data-platform.md §2.5](data-platform.md#25-maintenance-and-heavy-jobs)) schedules them. Memory has these I/O- or CPU-heavy jobs, each limited to one concurrent instance per agent and schedulable by any cluster-level governance: HNSW index build, BM25 index build, compaction and `REINDEX` (owner role, `purge` slot), embedding backfill, the `retire` job, deletion purge, the complete scan, rebuild. Index builds are the largest: building HNSW is much faster when the graph fits in `maintenance_work_mem` ([pgvector](https://github.com/pgvector/pgvector#index-build-time)); the migration job sets it per build and the HNSW build is `CONCURRENTLY`.
 
 ## MEM-12 Text for ADR-0011 and configuration
 
@@ -871,7 +860,7 @@ The configuration schema is in [architecture.md](../architecture.md); `embedding
 | `memory.stages.<a\|b>` | both on | a stage that failed its gate is off in the release default |
 | `memory.active_fact_cap` | 250000 | MEM-6 |
 | `memory.write_scope` | `agent` | default write scope: `agent` or `thread` |
-| `memory.embedding` | none | OpenAI-compatible endpoint, model and dimensions (indexed as `halfvec`; above 4000 rejected at registration); without it the semantic channel is disabled with a startup warning |
+| `memory.embedding` | none | OpenAI-compatible endpoint, model and dimensions: one model per agent, changing it is a re-embedding backfill (MEM-5); indexed as `halfvec`, above 4000 rejected at registration; without it the semantic channel is disabled with a startup warning |
 | `memory.search.text_config` | `simple` | fixed at index creation; changing it needs `ao memory reindex` |
 | `memory.search.bm25` | `k1: 1.2`, `b: 0.75` | BM25 index options, fixed at index creation |
 | `memory.search.exact_threshold`, `exact_max_rows`, `k_per_channel` | 5000, 50000, 100 | MEM-4.3, MEM-4.4 |
@@ -888,7 +877,7 @@ The embedding model also appears in the price table (MEM-5). Operator-owned sett
 - **Private Memory scopes with confidentiality labels.** Labels as sets of scopes, a monotone Run label, labels on derived items and declassification. Today scope filtering is the only separation (MEM-7).
 - **Daily-budget machinery.** A daily cap, reconciliation, daily scopes, and the memory-upkeep floor and boost. Built when a daily cap is requested; Memory's cost gates (MEM-1.2) then gain a daily form.
 - **Stage C: entity graph and time channels.** Automatic entity resolution that fills `entities` and `fact_entities`, a graph channel (seeds by alias, expansion to depth 2 with bounded fan-out) and a time channel (a rule-parsed window over `valid_from`/`valid_to` with a range index). Gated on marginal gain over `Bprev` as in MEM-1.2. Kept in v1: the entity tables (filled by extraction and operators for the subject index) and the validity columns.
-- **Stage D: Observations, consolidation and `reflect`.** Versioned Observations built per (scope, trust class) from Facts, an Observation search channel, rebuild of Observations hidden when their sources are erased, and `reflect` as a bounded loop in the calling Run. Gated on marginal gain over `Bprev` as in MEM-1.2. Kept in v1: `memory_embeddings.item_kind`, the cascade registry and the read-set kinds, each extended when the stage lands.
+- **Stage D: Observations, consolidation and `reflect`.** Versioned Observations built per (scope, trust class) from Facts, an Observation search channel, rebuild of Observations hidden when their sources are erased, and `reflect` as a bounded loop in the calling Run. Gated on marginal gain over `Bprev` as in MEM-1.2. Kept in v1: `memory_embeddings.item_kind`, the cascade registry and the `origin.items` kinds, each extended when the stage lands.
 
 ## Open
 
@@ -896,7 +885,7 @@ The embedding model also appears in the price table (MEM-5). Operator-owned sett
 |---|---|---|---|
 | `pg_textsearch` spike result and the fallback decision (MEM-2.6) | M0.5 | the factory-shaped corpus | Measured latency and deletion behaviour; TD-25 records the outcome |
 | HNSW indexes after a restore | M6 | [data-platform.md](data-platform.md) restore design | Restore-time targets, not numbers |
-| Whether a user, not only an operator, may promote or reject in their own scope | M7 | Operator identity (decided: individual principals; `actor_id` is settled, MEM-7.1) | User-scoped review is not designed |
+| Whether someone other than an operator may promote or reject in their own scope | M7 | Operator identity (decided: individual principals; `actor_id` is settled, MEM-7.1) | Review by anyone other than an operator is not designed |
 | Orchestrator-held copies of exported content | M7 | Cooperation of the orchestrator | The platform side is decided (MEM-9.7); receivers see the erased Result form |
 | Document store design details | M8 | The document-store design in [data-platform.md](data-platform.md) | Memory states requirements on it (MEM-7.7); its own schema and API are defined there |
 | Values of the proposed gate thresholds and the spend cap for real-model evals | M5 | Maintainer | MEM-1.2 numbers are starting values to freeze at the start of M5 |

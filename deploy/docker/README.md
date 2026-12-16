@@ -8,9 +8,9 @@ Two compose files: one **platform** per factory (`deploy/platform/` once split o
 
 | Service | Contents | Database credentials |
 |---|---|---|
-| `data-service` | Domain operations for every agent, routed by the caller's credential; four listeners (agent, intake, operator, internal); blobs; schedules; erasure coordinator; backup jobs; the ledger writer (M7); the Run viewer | Yes |
+| `data-service` | Domain operations for every agent, routed by the caller's credential; four listeners (agent, intake, operator, internal); blobs; schedules; erasure coordinator; backup jobs; the ledger writer (M7); the read-only Run viewer | Yes |
 | `broker` | Credential broker and egress proxy: the only network route of tool runners and the Harness's tunnel to its model provider; plus the delivery module that sends signed Result callbacks from the outbox | No |
-| `postgres` | One server: `ao_control` and a database per agent; pgvector, `pg_textsearch` and `pg_trgm`; `pg_wal` on its own volume; WAL archiving. No pooler: the data service holds bounded pools per agent | n/a |
+| `postgres` | One server: `ao_control` and a database per agent; pgvector and `pg_textsearch`; `pg_wal` on its own volume; WAL archiving. No pooler: the data service holds bounded pools per agent | n/a |
 | ledger volume (M7), backup target | An append-only record of erasures and security events outside every database; base backups, the WAL archive and copied blobs on a separate disk | n/a |
 
 There is no connector container and no public ingress. The orchestrator reaches the data service's intake listener on its own network.
@@ -24,7 +24,7 @@ There is no connector container and no public ingress. The orchestrator reaches 
 
 ## Networks
 
-Per-agent networks (`harness-net-<agent>` and the per-slot `egress-<agent>-<slot>`) are created by `ao deploy` as external networks owned by the platform, with `internal: true` and `com.docker.network.bridge.gateway_mode_ipv4=isolated` (and the IPv6 equivalent). `ao deploy` connects `data-service` and `broker` to them with `docker network connect` on the running containers, so adding an agent never recreates or restarts a shared service.
+Per-agent networks (`harness-net-<agent>` and the per-slot `egress-<agent>-<slot>`) are created by `ao deploy` as external networks owned by the platform, with `internal: true` and `com.docker.network.bridge.gateway_mode_ipv4=isolated` (and the IPv6 equivalent). `ao deploy` connects `data-service` and `broker` to them with `docker network connect` on the running containers, so adding an agent never recreates or restarts a shared service. Shared services mount one secrets directory and load new agents' secret files on a registry rescan.
 
 | Platform network | Members |
 |---|---|

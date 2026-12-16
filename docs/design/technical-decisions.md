@@ -76,7 +76,7 @@ A decision that turns out to be hard to reverse is promoted to an ADR. Decisions
 
 **TD-14: Blobs are content-addressed (SHA-256) and immutable.** On disk under `blobs/<agent>/ab/cd/<hash>`, with reference rows in the agent database and garbage collection by a maintenance job once nothing refers to them and their expiry has passed. Blobs are written before their references commit. Each new blob is copied to the backup target continuously ([data-platform §5.2](data-platform.md)).
 
-**TD-15: Replaced. Memory schema.** See [memory MEM-2 to MEM-6](memory.md): scope as a column, one `pg_textsearch` corpus per logical index, embeddings registered per model with a partial HNSW index per model, entity tables from Stage A, a derived-table registry for the deletion cascade, an active-Fact cap enforced by retirement. Reciprocal rank fusion with k = 60 stays.
+**TD-15: Replaced. Memory schema.** See [memory MEM-2 to MEM-6](memory.md): scope as a column, one `pg_textsearch` corpus per logical index, one embedding model per agent in a typed vector column with one HNSW index (changing the model is a re-embedding backfill), entity tables from Stage A, a derived-table registry for the deletion cascade, an active-Fact cap enforced by retirement. Reciprocal rank fusion with k = 60 stays.
 
 **TD-16: Time.** All timestamps are `timestamptz` in UTC. The database's `now()` is the authority for expiries and dedup windows. Each schedule carries its own time zone for evaluating cron and daylight-saving changes.
 
@@ -113,12 +113,12 @@ These affect what a user, developer or operator sees. Each was proposed and then
 - **M-3: The agent may propose skills but not install them.** A proposed skill, or a change to one, is held until an operator approves it through a Human request.
 - **M-4: Memory writes are their own Effect class, `memory`,** never asked about by default. External-derived Memory is labelled and quoted as data, and reading it marks the Run's Exposure ([ADR-0016](../adr/0016-trust-gates-sinks-provenance-on-every-entry.md)).
 - **M-5: Deleted data stays in backups until they expire,** 30 days by default, and the docs say so. Deletion takes effect at once in the live system; the ledger (M7) re-applies erasures and security records after any restore or import.
-- **M-6: Backups never pause anything.** Postgres base backups plus a continuous WAL archive give point-in-time restore (RPO about 2 minutes), and blobs are copied continuously. After a restore every Work item unfinished at the restore point is blocked for operator review, every open or answered approval is invalidated, and persistent areas are wiped and re-created. Blobs written in the last copy interval may be missing; the restore reports them.
+- **M-6: Backups never pause anything.** Postgres base backups plus a continuous WAL archive give point-in-time restore (RPO about 2 minutes), and blobs are copied continuously. After a restore the agent is in Recovery mode: every item that was running or parked is blocked for operator review (queued items stay queued), open questions are held, every open or answered approval is invalidated, and persistent areas are wiped and re-created. Blobs written in the last copy interval may be missing; the restore reports them.
 - **M-7: Visible deployment changes are accepted:**
   - A platform (`data-service`, broker with its delivery module, Postgres) runs once per factory; an agent's compose file holds its Harness and tool-runner slots and attaches to the platform's networks. An agent cannot run without the platform. There is no PgBouncer and no public ingress.
   - Triggers come only from the orchestrator (which handles Slack, GitHub and email) and from `ao run`; there are no built-in inbound adapters.
   - Tools run in slot containers on every host; there is no local mode.
-  - Each persistent workspace area is a private copy per slot.
+  - Each persistent workspace area is a private copy per slot; scratch is deleted when the Run ends.
   - Operators have three fixed roles: `viewer`, `approver`, `admin`.
   - Each agent uses its own provider key with provider-side limits; there is no shared rate limiter.
   - GenAI telemetry attribute names may change when the semantic conventions are upgraded.
@@ -126,7 +126,13 @@ These affect what a user, developer or operator sees. Each was proposed and then
   - A Run whose data-service writes keep failing stops (`data_unavailable`) and resumes later, instead of continuing with unconfirmed writes.
   - There is no daily Budget in v1; each model call is charged when it settles and the per-Run cap stops the Run, overshooting by at most one call.
   - A credentialed action asks for approval unless the operator's destination entry lists it in `auto_effects`, whether or not the Run has seen external content; approving offers "allow once" (the default) or "always allow" (never for classes in `egress.always_allow_forbidden`, default `[destructive]`).
-  - Approvers answer with `ao approve`, `ao answer` or the Run viewer. There is no Slack Relay in v1; the orchestrator receives a `human_request.opened` event and may post a notice with the viewer link.
+  - Approvers answer with `ao approve` and `ao answer`; the Run viewer is read-only. There is no Slack Relay in v1; the orchestrator receives a `human_request.opened` event and may post a notice with the request ID and the `ao approve` / `ao answer` command (and the viewer link once the viewer ships, M7).
   - One agent's Result reaches the next as ordinary external content; there are no Results by reference, and orchestrator credentials have a fixed `external` ceiling.
   - Memory ships Stages A and B; Stages C and D are Later.
   - n8n is the tested orchestrator; Kestra is documented as a polling router and is untested in v1.
+  - People are notified by the orchestrator from the Results and events it receives; there is no direct human delivery, and Extensions register no outbound delivery formats.
+  - The orchestrator fetches artefacts with `GET /v1/artefacts/{id}` under its bearer token and grant; there are no signed links.
+  - The result-cursor generation is an opaque token minted on restore, import and major upgrade.
+  - Trust levels are `operator` and `external`; answers given with `ao answer` are `operator`.
+  - A blocked item is its own operator review, resolved with `ao work` and `ao recovery review`; Human requests are only `approval` and `question`.
+  - An area copy over its quota is reset; there is no block mode.

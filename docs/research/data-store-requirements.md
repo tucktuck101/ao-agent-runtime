@@ -56,7 +56,7 @@ A "started" record and a "completed" record for every tool call with side effect
 
 ### 4. Human requests, Parked runs and approval audit
 
-**Human requests** (kind `approval` or `question` plus subtype, the parked Run, the effect identity and the operation digest covered, expiry, default, state), their answers (the individual principal or the addressed user, decision, text, time), Permits, and an audit log of every decision.
+**Human requests** (kind `approval` or `question`, the parked Run, the effect identity and the operation digest covered, expiry, default, state), their answers (the individual principal, decision, text, time), Permits, and an audit log of every decision.
 
 | Property | Requirement |
 |---|---|
@@ -65,10 +65,10 @@ A "started" record and a "completed" record for every tool call with side effect
 | Access | List open requests; look up by ID; scan by expiry time. |
 | Volume | Tiny: a handful to hundreds per day. |
 | Retention | The audit log is append-only and kept 1 year by default; requests follow Work item retention. |
-| Concurrency | One writer, but answers from Channels race against expiry, so exactly-once consumption is essential. |
+| Concurrency | One writer, but answers race against expiry, so exactly-once consumption is essential. |
 | Latency | Not critical. |
 | Query | Who approved what and when; time to answer; requests that expired. |
-| Security | The audit log is append-only; tamper-evidence is provided by the ledger (M7) outside the database, the only hash-chained record, not by chains inside the database. Approver identities are personal data. Service credentials never produce an approval. After a restore every open or answered approval is invalidated. |
+| Security | The audit log is append-only; tamper-evidence is provided by the ledger (M7) outside the database, the only hash-chained record, not by chains inside the database. Approver identities are personal data. Service credentials never produce an approval. After a restore questions are held and every open or answered approval is invalidated. |
 
 ### 5. Objectives
 
@@ -101,7 +101,7 @@ For each schedule: when it last fired, when it fires next, its failure streak, a
 
 ### 7. Intake and delivery bookkeeping
 
-Dedup and coalescing keys with rate-limit counters; one **Result** per Work item (the **Outcome**, typed fields, artefact references) plus a delivery outbox (one record per callback delivery, with retries and digest accumulation, claimed by the broker's delivery module); correlation bindings; config versions (a hash mapped to a snapshot of agent.yaml, prompts and tool definitions).
+Dedup and coalescing keys with rate-limit counters; one **Result** per Work item (the **Outcome**, typed fields, artefact references) plus a delivery outbox (one record per callback delivery, with retries, claimed by the broker's delivery module); correlation bindings; config versions (a hash mapped to a snapshot of agent.yaml, prompts and tool definitions).
 
 | Property | Requirement |
 |---|---|
@@ -117,12 +117,12 @@ The workspace has persistent **areas** (declared per agent and instantiated as o
 
 | Property | Requirement |
 |---|---|
-| Durability | Areas survive restarts but are not transactional; the journal's "unknown" state covers half-finished writes. Scratch is retained 24 hours after the Run, inside the slot volume, then deleted. Blobs **must** be flushed to disk before the Session entry that refers to them is committed. |
+| Durability | Areas survive restarts but are not transactional; the journal's "unknown" state covers half-finished writes. Scratch lives in the slot volume and is deleted when the Run ends. Blobs **must** be flushed to disk before the Session entry that refers to them is committed. |
 | Access | Areas and scratch: real directories that subprocesses use through the ordinary filesystem, private to the slot. Blobs: write once, read by hash. |
-| Volume | Workspace: quotas per area, per scratch and per agent (80 GiB by default). Blobs: likely larger than the Session logs; a quota per agent. |
-| Retention | Areas: managed by the Application and the agent, never pruned by the Harness; provenance recorded per area. Blobs: expire after 90 days unless cited by Memory; garbage-collected once nothing refers to them. |
+| Volume | Workspace: quotas per area, per scratch and per agent (120 GiB by default). Blobs: likely larger than the Session logs; a quota per agent. |
+| Retention | Areas: managed by the Application and the agent, never pruned by the Harness; an area copy over its quota is reset; provenance comes from the Run bindings and journal records. Blobs: expire after 90 days unless cited by Memory; garbage-collected once nothing refers to them. |
 | Backup | Blobs are copied continuously; workspaces are not backed up. After a restore, persistent areas are wiped and re-created (re-clone). Blobs written in the last copy interval may be missing; the restore reports them. |
-| Security | **Must** keep the state store, blobs and credentials outside the workspace, where tools cannot reach them. Erasure resets every area copy of the affected agents and deletes their retained scratch, so no scan of workspace files is needed. |
+| Security | **Must** keep the state store, blobs and credentials outside the workspace, where tools cannot reach them. Erasure resets every area copy of the affected agents and cancels their Runs, which deletes their scratch, so no scan of workspace files is needed. |
 
 ### 9. Memory
 
@@ -132,7 +132,7 @@ The workspace has persistent **areas** (declared per agent and instantiated as o
 |---|---|
 | Durability | **Must** be durable, though it can be rebuilt from Sessions; losing it costs extraction money, not truth. |
 | Atomicity | **Must** write a Fact together with its source links, scope and Trust level. **Must** apply a deletion cascade (Facts, Observations and their old versions, embeddings, entity links, chunks, blobs, audit record) as one step, with tombstones keyed on source and subject so re-derivation does not bring data back. |
-| Access | Keyword search (BM25 through a Postgres extension); vector similarity search (with the embedding model recorded per vector); graph traversal over Entities and Facts; time-range queries on both time axes; filters by scope, kind and Trust level; reciprocal rank fusion across channels; following links from Memory back to its sources. |
+| Access | Keyword search (BM25 through a Postgres extension); vector similarity search (one embedding model per agent); filters by scope, kind and Trust level; reciprocal rank fusion across the channels shipped; following links from Memory back to its sources. Graph traversal over Entities and Facts and time-range queries on both time axes are Later. |
 | Volume | Facts grow with Runs (illustrative: 1–20 per Run, 3–60 MB a day per agent); embeddings dominate size (about 6 KB per vector at 1,536 floats). At most 250,000 active Facts per agent; older ones are retired from retrieval, not deleted. |
 | Retention | Kept indefinitely; removed only by a deletion cascade. Superseded Observations are kept for audit unless purged by deletion. |
 | Concurrency | Maintenance jobs are leased rows with one writer per scope and run alongside Runs; Observation updates are versioned. |
@@ -154,7 +154,7 @@ JSON documents in collections per agent, with versioned updates, replacing serve
 
 ### 11. Platform control state and the ledger
 
-The agent registry, credentials and their generations, operator principals, quotas, heavy-job slots, the erasure job table and each agent's dataset epoch live in the control database. The result-cursor generation is the Postgres timeline together with that dataset epoch. The ledger (M7), outside every database, holds only erasure and security records (revocations, retirements), kept there so that erasures are re-applied after a restore.
+The agent registry, credentials and their generations, operator principals, quotas, heavy-job slots, the erasure job table and each agent's opaque result-cursor generation token live in the control database. Restore detection compares the Postgres timeline internally against the platform's recorded baseline. The ledger (M7), outside every database, holds only erasure and security records (revocations, retirements), kept there so that erasures are re-applied after a restore.
 
 | Property | Requirement |
 |---|---|
@@ -174,7 +174,7 @@ These apply to the store as a whole. The R-numbers refer to [data-store-prior-ar
 |---|---|---|
 | R13 | Several writers (concurrent Runs of one agent, and many agents on one server) coordinate safely: Work items are claimed under epochs and fencing by an owning Incarnation, and shared objects use versioned updates. Replaces the single-writer requirement ([ADR-0015](../adr/0015-load-target-team-tier-external-orchestration.md)) | Must |
 | R16 | The schema is versioned and migrated forward, expand-only with an additive API until the first contract migration, with N and N-1 versions of the service and Harness both supported and the previous version recoverable | Must |
-| R20 | All durable state can be backed up without pausing any agent (base backups, a continuous WAL archive and continuous blob copy), and restored to a point in time, with a tested restore and a ledger (M7) that re-applies erasures and security records. After a restore every unfinished item is blocked for operator review and every open or answered approval is invalidated. Restoring one agent is a logical export and import. Deleted data stays in backups until they expire (30 days by default) | Must |
+| R20 | All durable state can be backed up without pausing any agent (base backups, a continuous WAL archive and continuous blob copy), and restored to a point in time, with a tested restore and a ledger (M7) that re-applies erasures and security records. After a restore every item that was running or parked is blocked for operator review (queued items stay queued), questions are held and every open or answered approval is invalidated. Restoring one agent is a logical export and import that replays the agent's whole ledger. Deleted data stays in backups until they expire (30 days by default) | Must |
 | R3 | Each entry has a fixed type and timestamp plus a flexible JSON body; entries of unknown types are kept, not rejected | Should |
 | R21 | Growth is measured per kind of data and per agent against a byte quota, and old Sessions are compressed (separate from Context compaction); archival is Later | Should |
 | R22 | High-volume diagnostic writes do not share the write path with Session, journal and queue writes | Should |
@@ -197,7 +197,7 @@ Options scored against these requirements, with a minimal stack as a constraint:
 
 | Option | Result |
 |---|---|
-| PostgreSQL + pgvector, queues as leased rows, keyword search with `pg_textsearch`, blobs on disk or S3 | **Chosen** ([ADR-0012](../adr/0012-data-engine-postgres-pgvector.md)): one service meets every requirement, including several writers, transactional work claims and all four memory search channels. pgmq was dropped; Postgres built-in full-text ranking is the fallback for keyword search |
+| PostgreSQL + pgvector, queues as leased rows, keyword search with `pg_textsearch`, blobs on disk or S3 | **Chosen** ([ADR-0012](../adr/0012-data-engine-postgres-pgvector.md)): one service meets every requirement, including several writers, transactional work claims and the keyword and semantic memory search channels (graph and time are Later). pgmq was dropped; Postgres built-in full-text ranking is the fallback for keyword search |
 | SQLite (+ FTS5, sqlite-vec) | Rejected: one writer on one host; cannot be shared by a fleet |
 | SQLite for dev, Postgres later | Rejected: two implementations of every port |
 | libSQL/Turso | Rejected: a smaller, single-vendor ecosystem with no gain over Postgres |

@@ -1,0 +1,226 @@
+"""SQLite implementation of `Storage`. The only module allowed to import `sqlite3`.
+
+One connection, used from a worker thread and serialised by a lock, so the event loop never
+blocks on disk. Schema changes are numbered entries in `MIGRATIONS`, applied in order at open
+and tracked with `PRAGMA user_version`.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import secrets
+import sqlite3
+from collections.abc import Callable
+from contextlib import contextmanager
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import TYPE_CHECKING, Any, cast
+
+from pukumahi.data.storage import StoredMessage, Thread, ThreadNotFound, WorkItem, WorkKind
+from pukumahi.harness.messages import Message, UserMessage, message_from_dict, message_to_dict
+
+if TYPE_CHECKING:
+    from collections.abc import Iterator
+
+# Append new migrations; never edit one that has shipped.
+MIGRATIONS: list[str] = [
+    """
+    CREATE TABLE threads (
+        id TEXT PRIMARY KEY,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+    );
+    CREATE TABLE messages (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        thread_id TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+        body TEXT NOT NULL,
+        created_at TEXT NOT NULL
+    );
+    CREATE INDEX messages_by_thread ON messages(thread_id, id);
+    CREATE TABLE work_in (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        kind TEXT NOT NULL,
+        thread_id TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+        message_id INTEGER NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+        status TEXT NOT NULL CHECK (status IN ('pending', 'running', 'done', 'failed')),
+        attempts INTEGER NOT NULL DEFAULT 0,
+        error TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+    );
+    CREATE INDEX work_in_by_status ON work_in(status, id);
+    """,
+]
+
+
+def _ts(value: datetime) -> str:
+    return value.astimezone(UTC).isoformat(timespec="microseconds")
+
+
+def _dt(value: str) -> datetime:
+    return datetime.fromisoformat(value)
+
+
+class SqliteStorage:
+    def __init__(self, conn: sqlite3.Connection) -> None:
+        self._conn = conn
+        self._lock = asyncio.Lock()
+
+    @classmethod
+    async def open(cls, path: Path) -> SqliteStorage:
+        def connect() -> sqlite3.Connection:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            conn = sqlite3.connect(path, check_same_thread=False, isolation_level=None)
+            conn.execute("PRAGMA journal_mode = WAL")
+            conn.execute("PRAGMA foreign_keys = ON")
+            _migrate(conn)
+            return conn
+
+        return cls(await asyncio.to_thread(connect))
+
+    async def close(self) -> None:
+        async with self._lock:
+            await asyncio.to_thread(self._conn.close)
+
+    async def _run[T](self, fn: Callable[[sqlite3.Connection], T]) -> T:
+        async with self._lock:
+            return await asyncio.to_thread(fn, self._conn)
+
+    # Threads and messages
+
+    async def get_thread(self, thread_id: str) -> Thread | None:
+        def op(conn: sqlite3.Connection) -> Thread | None:
+            row = conn.execute(
+                "SELECT id, created_at, updated_at FROM threads WHERE id = ?", (thread_id,)
+            ).fetchone()
+            return _thread(row) if row else None
+
+        return await self._run(op)
+
+    async def list_messages(self, thread_id: str) -> list[StoredMessage]:
+        def op(conn: sqlite3.Connection) -> list[StoredMessage]:
+            rows = conn.execute(
+                "SELECT id, thread_id, body, created_at FROM messages"
+                " WHERE thread_id = ? ORDER BY id",
+                (thread_id,),
+            ).fetchall()
+            return [_stored_message(r) for r in rows]
+
+        return await self._run(op)
+
+    async def append_message(
+        self, thread_id: str, message: Message, now: datetime
+    ) -> StoredMessage:
+        def op(conn: sqlite3.Connection) -> StoredMessage:
+            with _transaction(conn):
+                return _insert_message(conn, thread_id, message, now)
+
+        return await self._run(op)
+
+    # Work in
+
+    async def submit_chat(self, thread_id: str | None, text: str, now: datetime) -> StoredMessage:
+        def op(conn: sqlite3.Connection) -> StoredMessage:
+            with _transaction(conn):
+                tid = thread_id
+                if tid is None:
+                    tid = secrets.token_hex(6)
+                    conn.execute(
+                        "INSERT INTO threads (id, created_at, updated_at) VALUES (?, ?, ?)",
+                        (tid, _ts(now), _ts(now)),
+                    )
+                stored = _insert_message(conn, tid, UserMessage(text), now)
+                conn.execute(
+                    "INSERT INTO work_in (kind, thread_id, message_id, status, created_at,"
+                    " updated_at) VALUES ('chat', ?, ?, 'pending', ?, ?)",
+                    (tid, stored.id, _ts(now), _ts(now)),
+                )
+                return stored
+
+        return await self._run(op)
+
+    async def claim_next_work(self, now: datetime) -> WorkItem | None:
+        def op(conn: sqlite3.Connection) -> WorkItem | None:
+            with _transaction(conn):
+                row = conn.execute(
+                    "SELECT id, kind, thread_id, message_id, attempts FROM work_in"
+                    " WHERE status = 'pending' ORDER BY id LIMIT 1"
+                ).fetchone()
+                if row is None:
+                    return None
+                conn.execute(
+                    "UPDATE work_in SET status = 'running', attempts = attempts + 1,"
+                    " updated_at = ? WHERE id = ?",
+                    (_ts(now), row[0]),
+                )
+                return WorkItem(
+                    id=row[0],
+                    kind=cast(WorkKind, row[1]),
+                    thread_id=row[2],
+                    message_id=row[3],
+                    attempts=row[4] + 1,
+                )
+
+        return await self._run(op)
+
+    async def complete_work(self, work_id: int, now: datetime) -> None:
+        await self._set_work_status(work_id, "done", None, now)
+
+    async def fail_work(self, work_id: int, error: str, now: datetime) -> None:
+        await self._set_work_status(work_id, "failed", error, now)
+
+    async def _set_work_status(
+        self, work_id: int, status: str, error: str | None, now: datetime
+    ) -> None:
+        def op(conn: sqlite3.Connection) -> None:
+            conn.execute(
+                "UPDATE work_in SET status = ?, error = ?, updated_at = ? WHERE id = ?",
+                (status, error, _ts(now), work_id),
+            )
+
+        await self._run(op)
+
+
+def _migrate(conn: sqlite3.Connection) -> None:
+    current = conn.execute("PRAGMA user_version").fetchone()[0]
+    for version, script in enumerate(MIGRATIONS[current:], start=current + 1):
+        conn.executescript(f"BEGIN;\n{script}\nPRAGMA user_version = {version};\nCOMMIT;")
+
+
+@contextmanager
+def _transaction(conn: sqlite3.Connection) -> Iterator[None]:
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        yield
+    except BaseException:
+        conn.execute("ROLLBACK")
+        raise
+    conn.execute("COMMIT")
+
+
+def _insert_message(
+    conn: sqlite3.Connection, thread_id: str, message: Message, now: datetime
+) -> StoredMessage:
+    if conn.execute("SELECT 1 FROM threads WHERE id = ?", (thread_id,)).fetchone() is None:
+        raise ThreadNotFound(thread_id)
+    cursor = conn.execute(
+        "INSERT INTO messages (thread_id, body, created_at) VALUES (?, ?, ?)",
+        (thread_id, json.dumps(message_to_dict(message)), _ts(now)),
+    )
+    conn.execute("UPDATE threads SET updated_at = ? WHERE id = ?", (_ts(now), thread_id))
+    assert cursor.lastrowid is not None
+    return StoredMessage(id=cursor.lastrowid, thread_id=thread_id, message=message, created_at=now)
+
+
+def _thread(row: Any) -> Thread:
+    return Thread(id=row[0], created_at=_dt(row[1]), updated_at=_dt(row[2]))
+
+
+def _stored_message(row: Any) -> StoredMessage:
+    return StoredMessage(
+        id=row[0],
+        thread_id=row[1],
+        message=message_from_dict(json.loads(row[2])),
+        created_at=_dt(row[3]),
+    )

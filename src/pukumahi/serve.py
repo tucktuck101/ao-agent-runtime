@@ -1,0 +1,52 @@
+"""`pukumahi-agent`: run the Agent process until interrupted."""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import signal
+
+from pukumahi.agent import Agent
+from pukumahi.config import Settings
+from pukumahi.data.sqlite import SqliteStorage
+from pukumahi.harness.clock import SystemClock
+from pukumahi.harness.provider import Provider
+from pukumahi.harness.providers.fake import ScriptedProvider, echo
+from pukumahi.harness.providers.openrouter import OpenRouterProvider
+
+
+def make_provider(settings: Settings) -> Provider:
+    if settings.provider == "fake":
+        return ScriptedProvider(fallback=echo)
+    if settings.provider == "openrouter":
+        if not settings.openrouter_api_key:
+            raise SystemExit("OPENROUTER_API_KEY is not set")
+        return OpenRouterProvider(settings.openrouter_api_key)
+    raise SystemExit(f"unknown PUKUMAHI_PROVIDER: {settings.provider!r}")
+
+
+async def run(settings: Settings) -> None:
+    agent = Agent(
+        storage=await SqliteStorage.open(settings.db_path),
+        provider=make_provider(settings),
+        clock=SystemClock(),
+        workspace=settings.workspace,
+        config=lambda: settings.agent,
+        host=settings.host,
+        port=settings.port,
+    )
+    await agent.start()
+    logging.getLogger(__name__).info("Agent listening on %s", agent.url)
+    stop = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        loop.add_signal_handler(sig, stop.set)
+    try:
+        await stop.wait()
+    finally:
+        await agent.stop()
+
+
+def main() -> None:
+    logging.basicConfig(level=logging.INFO)
+    asyncio.run(run(Settings.from_env()))

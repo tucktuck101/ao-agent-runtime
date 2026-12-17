@@ -18,6 +18,7 @@ Pukumahi: a Python template for always-on AI agents. Pi is its reference archite
 
 - `make setup`: install Python dependencies from `uv.lock`
 - `make check`: lint and typecheck
+- `make test`: run the test suite
 - `make format`: apply ruff fixes and formatting
 
 ## Rules

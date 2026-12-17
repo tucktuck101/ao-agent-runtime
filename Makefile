@@ -1,4 +1,4 @@
-.PHONY: setup lint format typecheck check
+.PHONY: setup lint format typecheck check test
 
 ## Install Python dependencies from the lockfile.
 setup:
@@ -16,3 +16,7 @@ typecheck:
 	uv run mypy
 
 check: lint typecheck
+
+## Run the test suite (no network, no real model).
+test:
+	uv run pytest

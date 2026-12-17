@@ -1,0 +1,150 @@
+"""Agent core: owns the storage, provider, clock, event bus, the single worker on Work in
+and the client API server."""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import logging
+from collections.abc import Callable
+from pathlib import Path
+
+from aiohttp import web
+
+from pukumahi.config import AgentConfig
+from pukumahi.data.storage import Storage, StoredMessage, ThreadNotFound, WorkItem
+from pukumahi.events import (
+    REPLY_DELTA,
+    REPLY_DONE,
+    REPLY_FAILED,
+    REPLY_STARTED,
+    Event,
+    EventBus,
+)
+from pukumahi.harness.clock import Clock
+from pukumahi.harness.loop import run_agent_loop
+from pukumahi.harness.provider import Context, Provider, TextDelta
+from pukumahi.wire import ThreadView
+
+log = logging.getLogger(__name__)
+
+
+class Agent:
+    """Usage: `await agent.start()` ... `await agent.stop()`. `stop` also closes the storage."""
+
+    def __init__(
+        self,
+        *,
+        storage: Storage,
+        provider: Provider,
+        clock: Clock,
+        workspace: Path,
+        config: Callable[[], AgentConfig],
+        host: str = "127.0.0.1",
+        port: int = 0,
+    ) -> None:
+        self.storage = storage
+        self.provider = provider
+        self.clock = clock
+        self.workspace = workspace
+        self.config = config  # called before every model call (live reload swaps it)
+        self.events = EventBus()
+        self._host = host
+        self._port = port
+        self._wake = asyncio.Event()
+        self._worker: asyncio.Task[None] | None = None
+        self._runner: web.AppRunner | None = None
+
+    # Lifecycle
+
+    async def start(self) -> None:
+        from pukumahi.api import build_app
+
+        self.workspace.mkdir(parents=True, exist_ok=True)
+        self._runner = web.AppRunner(build_app(self))
+        await self._runner.setup()
+        site = web.TCPSite(self._runner, self._host, self._port)
+        await site.start()
+        self._port = self._runner.addresses[0][1]
+        self._worker = asyncio.create_task(self._work_forever(), name="agent-worker")
+        self._wake.set()  # pick up work left pending by an earlier run
+
+    async def stop(self) -> None:
+        self.events.close()  # ends open event streams so the server can shut down
+        if self._runner is not None:
+            await self._runner.cleanup()
+        if self._worker is not None:
+            self._worker.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await self._worker
+        await self.storage.close()
+
+    @property
+    def url(self) -> str:
+        return f"http://{self._host}:{self._port}"
+
+    # Operations (the client API calls these)
+
+    async def send_message(self, thread_id: str | None, text: str) -> StoredMessage:
+        """Store the person's message (new Thread if `thread_id` is None) and queue the reply.
+        Raises `ThreadNotFound`."""
+        stored = await self.storage.submit_chat(thread_id, text, self.clock.now())
+        self._wake.set()
+        return stored
+
+    async def get_thread(self, thread_id: str) -> ThreadView:
+        """Raises `ThreadNotFound`."""
+        thread = await self.storage.get_thread(thread_id)
+        if thread is None:
+            raise ThreadNotFound(thread_id)
+        return ThreadView(thread, await self.storage.list_messages(thread_id))
+
+    # Worker: one item of Work in at a time, in arrival order
+
+    async def _work_forever(self) -> None:
+        while True:
+            item = await self.storage.claim_next_work(self.clock.now())
+            if item is None:
+                await self._wake.wait()
+                self._wake.clear()
+                continue
+            await self._handle(item)
+
+    async def _handle(self, item: WorkItem) -> None:
+        try:
+            reply = await self._chat(item)
+        except Exception as exc:
+            log.exception("work item %s failed", item.id)
+            await self.storage.fail_work(item.id, str(exc), self.clock.now())
+            self.events.publish(
+                Event(
+                    REPLY_FAILED,
+                    item.thread_id,
+                    {"in_reply_to": item.message_id, "error": str(exc)},
+                )
+            )
+            return
+        await self.storage.complete_work(item.id, self.clock.now())
+        self.events.publish(
+            Event(
+                REPLY_DONE,
+                item.thread_id,
+                {"in_reply_to": item.message_id, "message_id": reply.id},
+            )
+        )
+
+    async def _chat(self, item: WorkItem) -> StoredMessage:
+        """Answer the Thread: run the agent loop over its history and store the reply."""
+        history = await self.storage.list_messages(item.thread_id)
+        config = self.config()
+        context = Context(config.system_prompt, tuple(m.message for m in history))
+        in_reply_to = {"in_reply_to": item.message_id}
+        self.events.publish(Event(REPLY_STARTED, item.thread_id, in_reply_to))
+
+        async def on_delta(delta: TextDelta) -> None:
+            self.events.publish(
+                Event(REPLY_DELTA, item.thread_id, {**in_reply_to, "text": delta.text})
+            )
+
+        reply = await run_agent_loop(self.provider, config.model, context, on_delta)
+        return await self.storage.append_message(item.thread_id, reply, self.clock.now())

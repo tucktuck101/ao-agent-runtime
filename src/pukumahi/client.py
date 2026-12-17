@@ -1,0 +1,138 @@
+"""Python client for the Agent's client API. Used by the CLI and by tests."""
+
+from __future__ import annotations
+
+import json
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from dataclasses import dataclass
+from types import TracebackType
+from typing import Any, Self
+
+import aiohttp
+
+from pukumahi.events import HELLO, REPLY_DELTA, REPLY_DONE, REPLY_FAILED, Event
+from pukumahi.wire import SentMessage, ThreadView
+
+
+class AgentError(Exception):
+    """The Agent could not be reached or rejected the request."""
+
+
+@dataclass(frozen=True)
+class ReplyResult:
+    thread_id: str
+    text: str
+    error: str | None  # set when the reply failed
+
+
+class ReplyStream:
+    """The events answering one sent message: iterate to stream them; ends after the terminal
+    `reply.done` / `reply.failed`."""
+
+    def __init__(self, sent: SentMessage, events: AsyncIterator[Event]) -> None:
+        self.sent = sent
+        self._events = events
+
+    async def __aiter__(self) -> AsyncIterator[Event]:
+        async for event in self._events:
+            if event.data.get("in_reply_to") != self.sent.message_id:
+                continue
+            yield event
+            if event.type in (REPLY_DONE, REPLY_FAILED):
+                return
+        raise AgentError("the Agent stopped before finishing the reply")
+
+    async def result(self) -> ReplyResult:
+        text: list[str] = []
+        async for event in self:
+            if event.type == REPLY_DELTA:
+                text.append(event.data["text"])
+            elif event.type == REPLY_FAILED:
+                return ReplyResult(self.sent.thread_id, "".join(text), event.data["error"])
+        return ReplyResult(self.sent.thread_id, "".join(text), None)
+
+
+class AgentClient:
+    def __init__(self, url: str) -> None:
+        self._url = url.rstrip("/")
+        # No total timeout: event streams and replies are long-lived.
+        self._session = aiohttp.ClientSession(
+            timeout=aiohttp.ClientTimeout(total=None, sock_connect=5)
+        )
+
+    async def __aenter__(self) -> Self:
+        return self
+
+    async def __aexit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        tb: TracebackType | None,
+    ) -> None:
+        await self.close()
+
+    async def close(self) -> None:
+        await self._session.close()
+
+    async def send_message(self, text: str, thread_id: str | None = None) -> SentMessage:
+        body = await self._request("POST", "/messages", {"text": text, "thread_id": thread_id})
+        return SentMessage.from_dict(body)
+
+    async def get_thread(self, thread_id: str) -> ThreadView:
+        return ThreadView.from_dict(await self._request("GET", f"/threads/{thread_id}"))
+
+    @asynccontextmanager
+    async def events(self) -> AsyncIterator[AsyncIterator[Event]]:
+        """Subscribe to the live event stream. The subscription is active on entry."""
+        try:
+            async with self._session.get(f"{self._url}/events") as response:
+                if response.status != 200:
+                    raise AgentError(f"events stream failed: HTTP {response.status}")
+                stream = _parse_events(response)
+                hello = await anext(stream, None)
+                if hello is None or hello.type != HELLO:
+                    raise AgentError("events stream did not start")
+                yield stream
+        except aiohttp.ClientError as exc:
+            raise self._unreachable(exc) from exc
+
+    @asynccontextmanager
+    async def send_and_stream(
+        self, text: str, thread_id: str | None = None
+    ) -> AsyncIterator[ReplyStream]:
+        """Send a message and stream the reply. Subscribes first, so no event is missed."""
+        async with self.events() as events:
+            sent = await self.send_message(text, thread_id)
+            yield ReplyStream(sent, events)
+
+    async def send(self, text: str, thread_id: str | None = None) -> ReplyResult:
+        """Send a message and wait for the complete reply."""
+        async with self.send_and_stream(text, thread_id) as reply:
+            return await reply.result()
+
+    async def _request(
+        self, method: str, path: str, body: dict[str, Any] | None = None
+    ) -> dict[str, Any]:
+        try:
+            async with self._session.request(method, f"{self._url}{path}", json=body) as response:
+                payload: dict[str, Any] = await response.json()
+                if response.status >= 400:
+                    raise AgentError(payload.get("error", f"HTTP {response.status}"))
+                return payload
+        except aiohttp.ClientError as exc:
+            raise self._unreachable(exc) from exc
+
+    def _unreachable(self, exc: aiohttp.ClientError) -> AgentError:
+        return AgentError(f"cannot reach the Agent at {self._url}: {exc}")
+
+
+async def _parse_events(response: aiohttp.ClientResponse) -> AsyncIterator[Event]:
+    data: list[str] = []
+    async for raw in response.content:
+        line = raw.decode().rstrip("\r\n")
+        if line.startswith("data:"):
+            data.append(line.removeprefix("data:").lstrip())
+        elif not line and data:
+            yield Event.from_dict(json.loads("\n".join(data)))
+            data = []

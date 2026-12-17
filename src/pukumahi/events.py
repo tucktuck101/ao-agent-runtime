@@ -13,7 +13,8 @@ from typing import Any
 # every reply event carries `in_reply_to`, the id of the person's message being answered.
 REPLY_STARTED = "reply.started"
 REPLY_DELTA = "reply.delta"  # data: in_reply_to, text
-REPLY_DONE = "reply.done"  # data: in_reply_to, message_id
+# data: in_reply_to, message_id (None when the Thread was deleted while the Agent was answering)
+REPLY_DONE = "reply.done"
 # The attempt failed and the work will be tried again once the wait is over (it is not
 # terminal). data: in_reply_to, error, attempt (the one that failed), retry_in (seconds)
 REPLY_RETRYING = "reply.retrying"
@@ -31,6 +32,9 @@ MESSAGE_OUT = "message.out"
 # `in_reply_to` and the model's `call_id`.
 TOOL_STARTED = "tool.started"  # data: call_id, name, arguments
 TOOL_FINISHED = "tool.finished"  # data: call_id, name, text, is_error
+# A Thread left the Inbox (archived) or no longer exists (deleted). Lets other CLIs refresh.
+THREAD_ARCHIVED = "thread.archived"
+THREAD_DELETED = "thread.deleted"
 # A Task fired: a Run started a new Thread (`thread_id`) and queued it. The Inbox has a new
 # Thread; the Run's result arrives later as a `message.out`. data: task_id, run_id
 TASK_FIRED = "task.fired"

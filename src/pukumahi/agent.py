@@ -35,6 +35,8 @@ from pukumahi.events import (
     REPLY_RETRYING,
     REPLY_STARTED,
     TASK_FIRED,
+    THREAD_ARCHIVED,
+    THREAD_DELETED,
     TOOL_FINISHED,
     TOOL_STARTED,
     Event,
@@ -53,6 +55,7 @@ from pukumahi.harness.provider import Provider, TextDelta, ToolSpec
 from pukumahi.harness.tools import Allow, Decision, Tool, ToolError, ToolOutput, ToolRegistry
 from pukumahi.runner.memory_tools import memory_tools
 from pukumahi.runner.task_tools import task_tools
+from pukumahi.runner.thread_tools import thread_tools
 from pukumahi.runner.tools import workspace_tools
 from pukumahi.scheduler import Scheduler
 from pukumahi.wire import SentMessage, ThreadView, out_message_event, retry_queued_text
@@ -91,9 +94,15 @@ class Agent:
         self.memory = Memory(memory_dir)
         # Owns Tasks; `timezone` is the local zone Schedules are read in.
         self.scheduler = Scheduler(storage, clock, timezone, self._task_fired)
-        # Tools the model can call (Memory and Task tools are not gated by Permissions).
+        # Tools the model can call (Memory, Task and Thread tools are not gated by Permissions
+        # except `delete_thread`).
         self.tools = ToolRegistry(
-            [*workspace_tools(workspace), *memory_tools(self.memory), *task_tools(self.scheduler)]
+            [
+                *workspace_tools(workspace),
+                *memory_tools(self.memory),
+                *task_tools(self.scheduler),
+                *thread_tools(self),
+            ]
         )
         self.tools.register(self._retry_thread_tool())
         # Asked before every call to a gated Tool. #7 replaces it with the Permission check.
@@ -191,6 +200,16 @@ class Agent:
     async def mark_read(self, thread_id: str) -> None:
         """Raises `ThreadNotFound`."""
         await self.storage.mark_thread_read(thread_id)
+
+    async def archive_thread(self, thread_id: str) -> None:
+        """Hide the Thread from the Inbox. Raises `ThreadNotFound`."""
+        await self.storage.archive_thread(thread_id)
+        self.events.publish(Event(THREAD_ARCHIVED, thread_id))
+
+    async def delete_thread(self, thread_id: str) -> None:
+        """Remove the Thread. A reply being written to it is dropped. Raises `ThreadNotFound`."""
+        await self.storage.delete_thread(thread_id)
+        self.events.publish(Event(THREAD_DELETED, thread_id))
 
     async def undelivered_out(self) -> list[OutMessage]:
         """Messages out no CLI has acknowledged yet, in production order."""
@@ -292,6 +311,13 @@ class Agent:
     async def _handle(self, item: WorkItem) -> None:
         try:
             reply = await self._chat(item)
+            await self.storage.complete_work(item.id, self.clock.now())
+            await self.send_out(item.thread_id, "message", {"message_id": reply.id})
+        except ThreadNotFound:
+            # Deleted while the Agent was answering (e.g. "delete this thread"): nothing is
+            # left to answer into, and its Work in went with it.
+            self._publish_reply_done(item, None)
+            return
         except Exception as exc:
             log.warning(
                 "work item %s failed (attempt %s): %s",
@@ -302,13 +328,14 @@ class Agent:
             )
             await self._attempt_failed(item, str(exc))
             return
-        await self.storage.complete_work(item.id, self.clock.now())
-        await self.send_out(item.thread_id, "message", {"message_id": reply.id})
+        self._publish_reply_done(item, reply.id)
+
+    def _publish_reply_done(self, item: WorkItem, message_id: int | None) -> None:
         self.events.publish(
             Event(
                 REPLY_DONE,
                 item.thread_id,
-                {"in_reply_to": item.message_id, "message_id": reply.id},
+                {"in_reply_to": item.message_id, "message_id": message_id},
             )
         )
 
@@ -360,7 +387,8 @@ class Agent:
             # turn of every Thread and follows what `remember`/`forget` change mid-Run.
             return ModelChoice(
                 config.model,
-                f"{config.system_prompt}\n\n{self.memory.prompt_section()}\n\n{self._time_section()}",
+                f"{config.system_prompt}\n\n{self.memory.prompt_section()}\n\n"
+                f"{self._time_section()}\n\n{_current_thread_section(item.thread_id)}",
             )
 
         await run_agent_loop(
@@ -393,6 +421,14 @@ def _final_reply_after(history: list[StoredMessage], message_id: int) -> StoredM
         if isinstance(message, AssistantMessage) and not message.tool_calls:
             return stored
     return None
+
+
+def _current_thread_section(thread_id: str) -> str:
+    return (
+        "# Current Thread\n\n"
+        f"You are replying in Thread `{thread_id}`. Use this ID for `archive_thread` and "
+        "`delete_thread` when the person means this Thread."
+    )
 
 
 async def _allow_all(item: WorkItem, call: ToolCall, tool: Tool) -> Decision:

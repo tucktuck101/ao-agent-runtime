@@ -27,6 +27,10 @@ class AgentError(Exception):
     """The Agent could not be reached or rejected the request."""
 
 
+class NotFound(AgentError):
+    """The Thread asked for does not exist (any more)."""
+
+
 @dataclass(frozen=True)
 class ReplyResult:
     thread_id: str
@@ -103,6 +107,14 @@ class AgentClient:
 
     async def mark_read(self, thread_id: str) -> None:
         await self._request("POST", f"/threads/{thread_id}/read")
+
+    async def archive_thread(self, thread_id: str) -> None:
+        """Hide the Thread from the Inbox. Raises `AgentError` if there is no such Thread."""
+        await self._request("POST", f"/threads/{thread_id}/archive")
+
+    async def delete_thread(self, thread_id: str) -> None:
+        """Delete the Thread. Raises `AgentError` if there is no such Thread."""
+        await self._request("DELETE", f"/threads/{thread_id}")
 
     async def ack(self, ids: Sequence[int]) -> None:
         """Confirm Messages out (their `id`s) were received; they stop being replayed."""
@@ -197,7 +209,8 @@ class AgentClient:
             async with self._session.request(method, f"{self._url}{path}", json=body) as response:
                 payload: dict[str, Any] = await response.json()
                 if response.status >= 400:
-                    raise AgentError(payload.get("error", f"HTTP {response.status}"))
+                    error = AgentError if response.status != 404 else NotFound
+                    raise error(payload.get("error", f"HTTP {response.status}"))
                 return payload
         except aiohttp.ClientError as exc:
             raise self._unreachable(exc) from exc

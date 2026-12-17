@@ -9,10 +9,11 @@ from textual import on
 from textual.app import ComposeResult
 from textual.binding import Binding, BindingType
 from textual.screen import Screen
-from textual.widgets import Footer, Label, ListItem, ListView, Static
+from textual.widgets import Footer, Input, Label, ListItem, ListView, Static
 
 from pukumahi.data.storage import ThreadSummary
-from pukumahi.tui.render import clip, clock_time, preview
+from pukumahi.harness.messages import preview
+from pukumahi.tui.render import clip, clock_time
 
 if TYPE_CHECKING:
     from pukumahi.tui.app import PukumahiApp
@@ -39,9 +40,13 @@ class InboxScreen(Screen[None]):
     DEFAULT_CSS = """
     InboxScreen ThreadRow.unread { text-style: bold; }
     InboxScreen #empty { margin: 1 2; color: $text-muted; }
+    InboxScreen #command { display: none; }
+    InboxScreen #command.shown { display: block; }
     """
     BINDINGS: ClassVar[list[BindingType]] = [
         Binding("n", "new_thread", "New thread"),
+        Binding("slash", "command", "Command"),
+        Binding("escape", "cancel_command", show=False),
         Binding("q", "app.quit", "Quit"),
     ]
 
@@ -51,6 +56,9 @@ class InboxScreen(Screen[None]):
         self._refreshing = asyncio.Lock()
         self.threads = ListView(id="threads")
         self._empty = Static("No threads yet. Press n to start one.", id="empty")
+        self.command = Input(
+            placeholder="/command  (escape: cancel)", id="command", select_on_focus=False
+        )
         self._loaded = False
         self._composed = asyncio.Event()  # the widgets exist; events may arrive before that
 
@@ -65,6 +73,7 @@ class InboxScreen(Screen[None]):
         yield Static("Inbox", id="title")
         yield self.threads
         yield self._empty
+        yield self.command
         yield Footer()
 
     @property
@@ -73,6 +82,12 @@ class InboxScreen(Screen[None]):
 
     def summary(self, thread_id: str | None) -> ThreadSummary | None:
         return self._summaries.get(thread_id) if thread_id else None
+
+    @property
+    def selected_thread_id(self) -> str | None:
+        """The Thread under the cursor: what a Slash command here acts on."""
+        row = self.threads.highlighted_child
+        return row.thread_id if isinstance(row, ThreadRow) else None
 
     def on_mount(self) -> None:
         self._composed.set()
@@ -105,3 +120,28 @@ class InboxScreen(Screen[None]):
 
     async def action_new_thread(self) -> None:
         await self.pukumahi.open_thread_screen(None)
+
+    def action_command(self) -> None:
+        self.command.add_class("shown")
+        self.command.value = "/"
+        self.command.cursor_position = 1
+        self.command.focus()
+
+    def action_cancel_command(self) -> None:
+        self._close_command()
+
+    def _close_command(self) -> None:
+        self.command.remove_class("shown")
+        self.command.value = ""
+        self.threads.focus()
+
+    @on(Input.Submitted, "#command")
+    async def run_command(self, event: Input.Submitted) -> None:
+        text = event.value.strip()
+        self._close_command()
+        if text and not await self.pukumahi.run_command(text, self.selected_thread_id):
+            self.notify("Commands start with /. Try /help.", title="Command", markup=False)
+
+    async def show_note(self, text: str) -> None:
+        """Show a command's output (the Inbox has no history to put it in)."""
+        self.notify(text, title="Command", timeout=20, markup=False)

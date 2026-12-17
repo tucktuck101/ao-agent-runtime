@@ -16,9 +16,17 @@ from textual import work
 from textual.app import App
 
 from pukumahi.client import AgentClient, AgentError
-from pukumahi.events import MESSAGE_OUT, MESSAGE_RECEIVED, TASK_FIRED, Event
+from pukumahi.events import (
+    MESSAGE_OUT,
+    MESSAGE_RECEIVED,
+    TASK_FIRED,
+    THREAD_ARCHIVED,
+    THREAD_DELETED,
+    Event,
+)
+from pukumahi.harness.messages import preview
+from pukumahi.slash import OpenThread, SlashContext, SlashError, ToInbox, parse_slash, run_slash
 from pukumahi.tui.inbox import InboxScreen
-from pukumahi.tui.render import preview
 from pukumahi.tui.thread import ThreadScreen
 
 
@@ -58,8 +66,45 @@ class PukumahiApp(App[None]):
     # Navigation
 
     async def open_thread_screen(self, thread_id: str | None) -> None:
-        """Open a Thread, or a blank one (`None`) whose first message starts it."""
-        await self.push_screen(ThreadScreen(thread_id))
+        """Open a Thread, or a blank one (`None`) whose first message starts it. A Thread
+        already on screen is replaced, so the Inbox stays one step back."""
+        current = self.open_thread
+        if current is None:
+            await self.push_screen(ThreadScreen(thread_id))
+        else:
+            current.leaving = True  # its screen is replaced, not popped
+            # Not awaited: we may be running on the replaced screen's own message loop.
+            self.switch_screen(ThreadScreen(thread_id))
+
+    # Slash commands
+
+    async def run_command(self, text: str, thread_id: str | None) -> bool:
+        """Run `text` if it is a Slash command and show the outcome; False if it is an
+        ordinary message. `thread_id` is the Thread the command acts on (the open or the
+        selected one)."""
+        screen = self.screen
+        try:
+            command = parse_slash(text)
+            if command is None:
+                return False
+            outcome = await run_slash(
+                SlashContext(self.client, thread_id, interactive=True), command
+            )
+        except (SlashError, AgentError) as exc:
+            self.notify(str(exc), title="Command failed", severity="error", markup=False)
+            return True
+        navigate = outcome.navigate
+        if isinstance(navigate, OpenThread):
+            await self.open_thread_screen(navigate.thread_id)  # `/open`'s transcript is for `send`
+            return True
+        if isinstance(navigate, ToInbox):
+            thread = self.open_thread
+            if thread is not None:
+                thread.leave()
+            self.notify(outcome.text, title=f"/{command.name}", markup=False)
+        elif outcome.text and isinstance(screen, ThreadScreen | InboxScreen):
+            await screen.show_note(outcome.text)
+        return True
 
     # The live stream
 
@@ -94,8 +139,22 @@ class PukumahiApp(App[None]):
         claimed = thread is not None and thread.claims(event)
         if thread is not None and claimed:
             await thread.handle_event(event)
-        if event.type in (MESSAGE_OUT, MESSAGE_RECEIVED, TASK_FIRED):
+        if event.type in (
+            MESSAGE_OUT,
+            MESSAGE_RECEIVED,
+            TASK_FIRED,
+            THREAD_ARCHIVED,
+            THREAD_DELETED,
+        ):
             await self.inbox.refresh_threads()
+        if (
+            event.type == THREAD_DELETED
+            and thread is not None
+            and thread.thread_id == event.thread_id
+        ):
+            if not thread.leaving:
+                self.notify("This Thread was deleted.", title="Thread deleted", markup=False)
+            thread.leave()
         if event.type == MESSAGE_OUT:
             if not claimed and event.data["id"] not in self._notified:
                 self._announce(event)

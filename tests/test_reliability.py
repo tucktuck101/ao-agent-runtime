@@ -208,7 +208,7 @@ async def test_slash_retry_needs_a_thread(harness: AgentHarness) -> None:
     result = await harness.cli("send", "/retry")
 
     assert result.code == 2
-    assert "usage: /retry <thread>" in result.stderr
+    assert "/retry needs a Thread" in result.stderr
 
 
 async def test_slash_retry_of_a_thread_that_has_not_failed_is_refused(

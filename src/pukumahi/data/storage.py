@@ -141,7 +141,18 @@ class Storage(Protocol):
     ) -> StoredMessage: ...
 
     async def list_threads(self) -> list[ThreadSummary]:
-        """Every Thread, newest activity first (ties: the one with the later message first)."""
+        """Every Thread that is not archived, newest activity first (ties: the one with the
+        later message first)."""
+        ...
+
+    async def archive_thread(self, thread_id: str) -> None:
+        """Hide the Thread from `list_threads` (it stays readable by id) until the person
+        next sends a message in it (`submit_chat`). Idempotent. Raises `ThreadNotFound`."""
+        ...
+
+    async def delete_thread(self, thread_id: str) -> None:
+        """Remove the Thread with its messages, pending Work in and Messages out.
+        Raises `ThreadNotFound`."""
         ...
 
     async def mark_thread_read(self, thread_id: str) -> None:
@@ -203,8 +214,9 @@ class Storage(Protocol):
 
     # Work in
     async def submit_chat(self, thread_id: str | None, text: str, now: datetime) -> StoredMessage:
-        """Atomically store the person's message (creating the Thread if `thread_id` is None)
-        and enqueue a `chat` work item. Raises `ThreadNotFound`."""
+        """Atomically store the person's message (creating the Thread if `thread_id` is None;
+        an archived Thread is restored to the Inbox) and enqueue a `chat` work item.
+        Raises `ThreadNotFound`."""
         ...
 
     async def claim_next_work(self, now: datetime) -> WorkItem | None:

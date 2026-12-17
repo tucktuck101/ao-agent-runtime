@@ -130,6 +130,10 @@ MIGRATIONS: list[str] = [
     CREATE INDEX work_in_by_status ON work_in(status, id);
     CREATE INDEX work_in_by_thread ON work_in(thread_id, id);
     """,
+    # Archive (#13): an archived Thread is hidden from the Inbox until the person writes in it.
+    """
+    ALTER TABLE threads ADD COLUMN archived INTEGER NOT NULL DEFAULT 0;
+    """,
 ]
 
 # 1 when the Thread's latest work is in the dead letter. `{t}` is the threads table alias.
@@ -222,6 +226,7 @@ class SqliteStorage:
                 " m.id, m.thread_id, m.body, m.created_at"
                 " FROM threads t JOIN messages m"
                 "  ON m.id = (SELECT MAX(id) FROM messages WHERE thread_id = t.id)"
+                " WHERE t.archived = 0"
                 " ORDER BY t.updated_at DESC, m.id DESC"
             ).fetchall()
             return [ThreadSummary(_thread(r), bool(r[4]), _stored_message(r[5:])) for r in rows]
@@ -236,6 +241,23 @@ class SqliteStorage:
                 " WHERE id = ?",
                 (thread_id,),
             )
+            if cursor.rowcount == 0:
+                raise ThreadNotFound(thread_id)
+
+        await self._run(op)
+
+    async def archive_thread(self, thread_id: str) -> None:
+        def op(conn: sqlite3.Connection) -> None:
+            cursor = conn.execute("UPDATE threads SET archived = 1 WHERE id = ?", (thread_id,))
+            if cursor.rowcount == 0:
+                raise ThreadNotFound(thread_id)
+
+        await self._run(op)
+
+    async def delete_thread(self, thread_id: str) -> None:
+        def op(conn: sqlite3.Connection) -> None:
+            # Messages, Work in and Messages out go with it (ON DELETE CASCADE).
+            cursor = conn.execute("DELETE FROM threads WHERE id = ?", (thread_id,))
             if cursor.rowcount == 0:
                 raise ThreadNotFound(thread_id)
 
@@ -395,6 +417,7 @@ class SqliteStorage:
             with _transaction(conn):
                 tid = thread_id if thread_id is not None else _insert_thread(conn, now)
                 stored = _insert_message(conn, tid, UserMessage(text), now)
+                conn.execute("UPDATE threads SET archived = 0 WHERE id = ?", (tid,))
                 _insert_work(conn, "chat", tid, stored.id, now)
                 return stored
 

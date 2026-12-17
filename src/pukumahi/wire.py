@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
 
+from pukumahi.data.memory import MemoryView
 from pukumahi.data.storage import StoredMessage, Thread
 from pukumahi.harness.messages import message_from_dict, message_to_dict
 
@@ -65,3 +66,11 @@ class ThreadView:
             for m in raw["messages"]
         ]
         return cls(thread=thread, messages=messages)
+
+
+def memory_to_dict(view: MemoryView) -> dict[str, Any]:
+    return {"index": view.index, "topics": view.topics}
+
+
+def memory_from_dict(raw: dict[str, Any]) -> MemoryView:
+    return MemoryView(index=raw["index"], topics=raw["topics"])

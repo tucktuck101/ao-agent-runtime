@@ -11,8 +11,9 @@ from typing import Any, Self
 
 import aiohttp
 
+from pukumahi.data.memory import MemoryView
 from pukumahi.events import HELLO, REPLY_DELTA, REPLY_DONE, REPLY_FAILED, TOOL_STARTED, Event
-from pukumahi.wire import SentMessage, ThreadView
+from pukumahi.wire import SentMessage, ThreadView, memory_from_dict
 
 
 class AgentError(Exception):
@@ -83,6 +84,20 @@ class AgentClient:
 
     async def get_thread(self, thread_id: str) -> ThreadView:
         return ThreadView.from_dict(await self._request("GET", f"/threads/{thread_id}"))
+
+    async def get_memory(self) -> MemoryView:
+        return memory_from_dict(await self._request("GET", "/memory"))
+
+    async def remember(self, fact: str, topic: str | None = None) -> str:
+        """Save a fact; returns what the Agent did. Raises `AgentError` if it is rejected."""
+        body = await self._request("POST", "/memory/remember", {"fact": fact, "topic": topic})
+        return str(body["text"])
+
+    async def forget(self, fact: str) -> str:
+        """Remove a fact; returns what was removed. Raises `AgentError` if no single stored
+        fact matches."""
+        body = await self._request("POST", "/memory/forget", {"fact": fact})
+        return str(body["text"])
 
     @asynccontextmanager
     async def events(self) -> AsyncIterator[AsyncIterator[Event]]:

@@ -36,6 +36,7 @@ class AgentHarness:
     def __init__(self, root: Path) -> None:
         self.db_path = root / "data" / "pukumahi.db"
         self.workspace = root / "workspace"
+        self.memory_dir = root / "memory"
         self.provider = ScriptedProvider()
         self.clock = ManualClock()
         self.agent_yaml = root / "agent.yaml"
@@ -66,6 +67,7 @@ class AgentHarness:
             provider=self.provider,
             clock=self.clock,
             workspace=self.workspace,
+            memory_dir=self.memory_dir,
             config=AgentConfigFile.load(self.agent_yaml),
         )
         await self._agent.start()

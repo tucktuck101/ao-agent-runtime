@@ -2,6 +2,7 @@
 #
 # On the Mac (PUKUMAHI_HOME, default ~/pukumahi):
 #   workspace/   mounted at /workspace, shared with the Agent
+#   memory/      mounted at /memory: the Agent's Memory, plain Markdown you can read and edit
 #   config/      mounted at /config: agent.yaml and permissions.yaml (a directory, not single
 #                files, so editors that replace a file on save keep working)
 #   .env         TZ (the container cannot see the Mac's /etc/localtime; init-home.sh writes it,
@@ -24,6 +25,7 @@ services:
     volumes:
       - data:/data
       - ${PUKUMAHI_HOME:-${HOME}/pukumahi}/workspace:/workspace
+      - ${PUKUMAHI_HOME:-${HOME}/pukumahi}/memory:/memory
       - ${PUKUMAHI_HOME:-${HOME}/pukumahi}/config:/config
     healthcheck:
       test: ["CMD", "python", "-c", "import socket; socket.create_connection(('127.0.0.1', 8765), 2)"]

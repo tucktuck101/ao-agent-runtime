@@ -135,7 +135,7 @@ class AgentClient:
         return approval_from_dict(body)
 
     async def list_tasks(self) -> list[Task]:
-        """The active Tasks (Schedules and Timers)."""
+        """The active Tasks (Schedules, Timers and Watches)."""
         body = await self._request("GET", "/tasks")
         return [task_from_dict(raw) for raw in body["tasks"]]
 
@@ -150,6 +150,25 @@ class AgentClient:
     ) -> Task:
         """Create a Timer due in `in_seconds`, or at `at` (ISO date and time, local)."""
         body = {"kind": "timer", "prompt": prompt, "in_seconds": in_seconds, "at": at}
+        return task_from_dict(await self._request("POST", "/tasks", body))
+
+    async def create_watch(
+        self,
+        prompt: str,
+        interval_seconds: float,
+        *,
+        folder: str | None = None,
+        url: str | None = None,
+    ) -> Task:
+        """Create a Watch on a workspace `folder` or a `url`, polled every `interval_seconds`;
+        a Run starts only when its content changes."""
+        body = {
+            "kind": "watch",
+            "prompt": prompt,
+            "interval_seconds": interval_seconds,
+            "folder": folder,
+            "url": url,
+        }
         return task_from_dict(await self._request("POST", "/tasks", body))
 
     async def cancel_task(self, task_id: int) -> Task:

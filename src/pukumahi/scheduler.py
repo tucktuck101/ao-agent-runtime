@@ -7,8 +7,9 @@ Firing a Task and moving its `next_due_at` on are one storage transaction, so a 
 neither lose nor repeat a firing. A Task that fell due while the Agent was down fires once
 when it comes back and is then rescheduled from the current time (missed firings coalesce).
 
-Each kind of Task is a `TriggerKind`: how its first and next due times are worked out. A new
-kind (a Watch, #10) is another `TriggerKind` registered in `Scheduler.kinds`.
+Each kind of Task is a `TriggerKind`: how its first and next due times are worked out. A Watch
+is due every `interval` seconds, but being due only means "look": it fires (starts a Run) when
+what it observes differs from the previous poll. Its first poll is a baseline and never fires.
 """
 
 from __future__ import annotations
@@ -18,6 +19,7 @@ import contextlib
 import logging
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta, tzinfo
+from pathlib import Path
 from typing import Any, Protocol
 from zoneinfo import ZoneInfo
 
@@ -25,12 +27,15 @@ from cronsim import CronSim, CronSimError
 
 from pukumahi.data.storage import Firing, Storage, Task, TaskKind
 from pukumahi.harness.clock import Clock
+from pukumahi.watches import FolderObserver, Observer, UrlObserver, WatchError
 
 log = logging.getLogger(__name__)
 
 # How long the scheduler sleeps at most; a ceiling so a wall clock that jumped (the Mac slept)
 # is noticed. Creating or cancelling a Task wakes it at once.
 MAX_SLEEP = 30.0
+# The shortest time between two polls of a Watch (seconds).
+MIN_INTERVAL = 1
 
 
 class TaskError(Exception):
@@ -92,11 +97,26 @@ class TimerKind:
         return None
 
 
+class WatchKind:
+    """Polled: due every `trigger["interval"]` seconds, for as long as it is active."""
+
+    def first_due(self, trigger: dict[str, Any], now: datetime) -> datetime:
+        return self._after(trigger, now)
+
+    def next_due(self, trigger: dict[str, Any], now: datetime) -> datetime | None:
+        return self._after(trigger, now)
+
+    @staticmethod
+    def _after(trigger: dict[str, Any], now: datetime) -> datetime:
+        return now + timedelta(seconds=trigger["interval"])
+
+
 class Scheduler:
     """Usage: create/list/cancel Tasks; `start()` runs the loop that fires them, `stop()` ends it.
 
     `on_fired` is called after each firing is stored (the Agent wakes its worker and tells the
-    clients). `timezone` is the local zone new Tasks are created in.
+    clients). `timezone` is the local zone new Tasks are created in. Watches on folders are
+    confined to `workspace`.
     """
 
     def __init__(
@@ -105,12 +125,20 @@ class Scheduler:
         clock: Clock,
         timezone: tzinfo,
         on_fired: Callable[[Firing], None],
+        workspace: Path,
     ) -> None:
         self._storage = storage
         self._clock = clock
         self._zone = timezone
         self._on_fired = on_fired
-        self.kinds: dict[TaskKind, TriggerKind] = {"schedule": ScheduleKind(), "timer": TimerKind()}
+        self.kinds: dict[TaskKind, TriggerKind] = {
+            "schedule": ScheduleKind(),
+            "timer": TimerKind(),
+            "watch": WatchKind(),
+        }
+        self._folders = FolderObserver(workspace)
+        self._urls = UrlObserver()
+        self._ticking = asyncio.Lock()  # one tick at a time: a Watch is never polled twice
         self._changed = asyncio.Event()
         self._loop: asyncio.Task[None] | None = None
 
@@ -168,6 +196,32 @@ class Scheduler:
             due = (parsed if parsed.tzinfo else parsed.replace(tzinfo=self._zone)).astimezone(UTC)
         return await self._create("timer", prompt, {"at": due.isoformat()})
 
+    async def create_watch(
+        self,
+        prompt: str,
+        interval_seconds: float,
+        *,
+        folder: str | None = None,
+        url: str | None = None,
+    ) -> Task:
+        """A Watch on `folder` (inside the workspace) or on `url`, polled every
+        `interval_seconds`. Exactly one of `folder` and `url`. Raises `TaskError`."""
+        if (folder is None) == (url is None):
+            raise TaskError("give either folder or url, not both or neither")
+        if isinstance(interval_seconds, bool) or interval_seconds < MIN_INTERVAL:
+            raise TaskError(f"the interval must be at least {MIN_INTERVAL} second")
+        trigger: dict[str, Any] = {"interval": interval_seconds}
+        try:
+            if folder is not None:
+                trigger["folder"] = self._folders.check(folder)
+            else:
+                assert url is not None
+                self._urls.check(url)
+                trigger["url"] = url
+        except WatchError as exc:
+            raise TaskError(str(exc)) from exc
+        return await self._create("watch", prompt, trigger)
+
     async def list_tasks(self) -> list[Task]:
         return await self._storage.list_tasks()
 
@@ -200,15 +254,48 @@ class Scheduler:
 
     async def tick(self) -> list[Firing]:
         """Fire every Task that is due at the clock's current time."""
+        async with self._ticking:
+            return await self._tick()
+
+    async def _tick(self) -> list[Firing]:
         now = self._clock.now()
         fired: list[Firing] = []
+        watches: list[Task] = []
         for task in await self._storage.due_tasks(now):
+            if task.kind == "watch":
+                watches.append(task)
+                continue
             next_due = self.kinds[task.kind].next_due(task.trigger, now)
             firing = await self._storage.fire_task(task, now, next_due)
             if firing is not None:
                 fired.append(firing)
                 self._on_fired(firing)
-        return fired
+        # Polled together: a slow URL must not hold up the others.
+        polled = await asyncio.gather(*(self._poll(task, now) for task in watches))
+        return fired + [firing for firing in polled if firing is not None]
+
+    async def _poll(self, task: Task, now: datetime) -> Firing | None:
+        """Look at what a Watch observes; start a Run only if it differs from the last look."""
+        next_due = self.kinds["watch"].next_due(task.trigger, now)
+        assert next_due is not None
+        observer: Observer = self._folders if "folder" in task.trigger else self._urls
+        try:
+            seen = await observer.observe(task.trigger, task.state)
+        except WatchError as exc:
+            log.warning("watch #%s could not be polled: %s", task.id, exc)
+            await self._storage.reschedule_task(task, next_due)
+            return None
+        if not seen.changed:
+            await self._storage.reschedule_task(
+                task, next_due, seen.state if seen.state != task.state else None
+            )
+            return None
+        firing = await self._storage.fire_task(
+            task, now, next_due, state=seen.state, prompt=f"{task.prompt}\n\n{seen.detail}"
+        )
+        if firing is not None:
+            self._on_fired(firing)
+        return firing
 
     async def _run(self) -> None:
         while True:

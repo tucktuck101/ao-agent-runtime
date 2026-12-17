@@ -1,4 +1,4 @@
-"""The Task Tools: create a Schedule, create a Timer, list Tasks, cancel a Task.
+"""The Task Tools: create a Schedule, a Timer or a Watch, list Tasks, cancel a Task.
 
 Not gated by Permissions (the Agent creates Tasks without asking). Each result says exactly
 what was stored so the Agent can report it: the cron expression, the time zone and the next
@@ -37,6 +37,25 @@ def task_tools(scheduler: Scheduler) -> list[Tool]:
             raise ToolError("at must be a string")
         task = await _guard(
             scheduler.create_timer(_text(args, "prompt"), in_seconds=in_seconds, at=at)
+        )
+        return ToolOutput(_created(scheduler, task))
+
+    async def create_watch(args: dict[str, Any]) -> ToolOutput:
+        interval = args.get("interval_seconds")
+        if interval is None:
+            raise ToolError(
+                "interval_seconds is required and the person has not said how often to check. "
+                "Ask them, and create the Watch only once they have answered."
+            )
+        if isinstance(interval, bool) or not isinstance(interval, int | float):
+            raise ToolError("interval_seconds must be a number of seconds (5 minutes is 300)")
+        folder, url = args.get("folder"), args.get("url")
+        if (folder is not None and not isinstance(folder, str)) or (
+            url is not None and not isinstance(url, str)
+        ):
+            raise ToolError("folder and url must be strings")
+        task = await _guard(
+            scheduler.create_watch(_text(args, "prompt"), interval, folder=folder, url=url)
         )
         return ToolOutput(_created(scheduler, task))
 
@@ -101,8 +120,45 @@ def task_tools(scheduler: Scheduler) -> list[Tool]:
         ),
         Tool(
             ToolSpec(
+                "create_watch",
+                "Create a Watch: a Task that checks a folder in the workspace or a URL at a "
+                "fixed interval and starts a Run, in a new Thread, only when its content has "
+                "changed since the last check (the first check just records the current "
+                "content). Give exactly one of `folder` and `url`. The interval is REQUIRED: "
+                "if the person did not say how often to check, do NOT guess and do not call "
+                "this tool yet. Ask them how often first, then create the Watch with their "
+                "answer. Once the interval is known, create it straight away without asking "
+                "anything else, then tell the person what you created. For a URL the whole "
+                "response is compared, so pages that embed the time change on every check.",
+                _schema(
+                    {
+                        "prompt": _string(
+                            "What to do each time the content changes, as an instruction to "
+                            "yourself, without the timing (for 'watch notes/ every 10 minutes "
+                            "and summarise what changed' the prompt is 'summarise what "
+                            "changed'). You are told what changed at the start of the Run."
+                        ),
+                        "interval_seconds": {
+                            "type": "number",
+                            "description": "Seconds between checks: 'every 5 minutes' is 300. "
+                            "Required; ask the person if they did not say.",
+                        },
+                        "folder": _string(
+                            "A folder inside the workspace, relative to its root ('.' is the "
+                            "whole workspace)."
+                        ),
+                        "url": _string("An http or https URL."),
+                    },
+                    ["prompt", "interval_seconds"],
+                ),
+            ),
+            create_watch,
+            gated=False,
+        ),
+        Tool(
+            ToolSpec(
                 "list_tasks",
-                "List the active Tasks (Schedules and Timers) with their ids.",
+                "List the active Tasks (Schedules, Timers and Watches) with their ids.",
                 _schema({}, []),
             ),
             list_tasks,
@@ -129,6 +185,13 @@ async def _guard(work: Awaitable[Task]) -> Task:
 
 def _created(scheduler: Scheduler, task: Task) -> str:
     zone = task_zone(task)
+    if task.kind == "watch":
+        first = format_time(scheduler.upcoming(task, 1)[0], zone)
+        return (
+            f"Created {format_task(task)}\n"
+            f"First check: {first} (it records the current content; a Run starts only when "
+            "a later check finds the content changed)."
+        )
     upcoming = "; ".join(format_time(t, zone) for t in scheduler.upcoming(task, 3))
     return f"Created {format_task(task)}\nNext runs: {upcoming}"
 

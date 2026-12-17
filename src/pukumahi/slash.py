@@ -125,6 +125,28 @@ _SCHEDULE_USAGE = "/schedule <cron expression> <what to do>   e.g. /schedule 0 8
 _TIMER_USAGE = "/timer <when> <what to do>   when: 90s, 30m, 2h, 1h30m, 1d or 2026-01-31T09:30"
 
 
+_WATCH_USAGE = (
+    "/watch <folder or http(s) URL> <how often: 90s, 5m, 2h, 1d> <what to do>   "
+    "e.g. /watch notes 10m summarise what changed"
+)
+
+
+async def _watch(context: SlashContext, argument: str) -> SlashOutcome:
+    words = argument.split(None, 2)
+    if len(words) < 3 or not words[2].strip():
+        raise SlashError(f"usage: {_WATCH_USAGE}")
+    target, every, prompt = words
+    seconds = parse_duration(every)
+    if seconds is None:
+        raise SlashError(f"not a time interval: {every!r}\nusage: {_WATCH_USAGE}")
+    client = context.client
+    if target.lower().startswith(("http://", "https://")):
+        task = await client.create_watch(prompt.strip(), seconds, url=target)
+    else:
+        task = await client.create_watch(prompt.strip(), seconds, folder=target)
+    return SlashOutcome("Created " + format_task(task))
+
+
 def split_schedule(argument: str) -> tuple[str, str]:
     """`/schedule` argument -> (cron, prompt): the cron expression is the first five words, or
     whatever is inside leading quotes."""
@@ -252,6 +274,7 @@ COMMANDS: dict[str, SlashSpec] = {
     "delete": SlashSpec("/delete", "Delete this Thread", False, _delete),
     "schedule": SlashSpec(_SCHEDULE_USAGE, "Create a recurring Task", True, _schedule),
     "timer": SlashSpec(_TIMER_USAGE, "Create a one-off Task", True, _timer),
+    "watch": SlashSpec(_WATCH_USAGE, "Watch a folder or URL for changes", True, _watch),
     "list": SlashSpec("/list", "List active Tasks", False, _list),
     "cancel": SlashSpec("/cancel <task id>", "Cancel a Task", True, _cancel),
     "remember": SlashSpec("/remember <fact>", "Save a fact to Memory", True, _remember),

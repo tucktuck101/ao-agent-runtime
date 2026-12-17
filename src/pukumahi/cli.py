@@ -39,7 +39,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         "send",
         help="send a message and print the reply",
         description="Send a message and print the reply. A message that is a Slash command "
-        "(/schedule, /timer, /list, /cancel, /remember, /forget, /memory, /open <thread>, "
+        "(/schedule, /timer, /watch, /list, /cancel, /remember, /forget, /memory, /open <thread>, "
         "/archive, /delete, /help, /retry [thread]) runs that command instead; /archive, /delete "
         "and a bare /retry act on the Thread given by --thread.",
     )

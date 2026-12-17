@@ -210,6 +210,19 @@ CASES = [
         observe=tasks_state,
     ),
     Case(
+        "watch",
+        slash=lambda s: ["send", "/watch notes 10m summarise what changed"],
+        request="watch the notes folder every 10 minutes and summarise what changed",
+        steps=lambda s: [
+            CallTool(
+                "create_watch",
+                {"prompt": "summarise what changed", "interval_seconds": 600, "folder": "notes"},
+            ),
+            "Created.",
+        ],
+        observe=tasks_state,
+    ),
+    Case(
         "list",
         prepare=one_schedule,
         slash=lambda s: ["send", "/list"],

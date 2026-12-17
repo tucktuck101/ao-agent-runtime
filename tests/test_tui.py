@@ -283,3 +283,19 @@ class StallingProvider:
         await self._release.wait()
         yield TextDelta("world")
         yield Done(AssistantMessage((TextBlock("Hello world"),)))
+
+
+async def test_a_run_started_by_a_task_appears_in_the_open_inbox_with_a_notification(
+    harness: AgentHarness,
+) -> None:
+    """Ticket #9: a Timer firing while the CLI is open adds a Thread and raises a Notification."""
+    harness.provider.add("Y is done")
+    await harness.client.create_timer("do Y", in_seconds=60)
+
+    async with open_cli(harness) as (app, _):
+        await inbox_shows(app, 0)
+        await harness.clock.advance(60)
+
+        await inbox_shows(app, 1)
+        await shows_one_notification(app, "Y is done")
+        assert inbox(app)[0][1].startswith("● Y is done")

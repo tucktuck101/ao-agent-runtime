@@ -35,6 +35,7 @@ async def run(settings: Settings) -> None:
         provider=make_provider(settings),
         clock=SystemClock(),
         workspace=settings.workspace,
+        timezone=settings.timezone,
         config=config,
         host=settings.host,
         port=settings.port,
@@ -53,4 +54,8 @@ async def run(settings: Settings) -> None:
 
 def main() -> None:
     logging.basicConfig(level=logging.INFO)
-    asyncio.run(run(Settings.from_env()))
+    try:
+        settings = Settings.from_env()
+    except ConfigError as e:
+        raise SystemExit(str(e)) from e
+    asyncio.run(run(settings))

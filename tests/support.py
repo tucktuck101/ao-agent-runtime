@@ -10,9 +10,11 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import io
+import re
 from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 import yaml
 
@@ -39,6 +41,8 @@ class AgentHarness:
         self.workspace = root / "workspace"
         self.provider = ScriptedProvider()
         self.clock = ManualClock()
+        # The Mac's local zone as the Agent sees it; set another before `restart()` to change it.
+        self.timezone = ZoneInfo("Pacific/Auckland")
         self.agent_yaml = root / "agent.yaml"
         self._agent_fields: dict[str, str] = {}
         self.write_agent_yaml(name="Testy", system_prompt="You are a test agent.", model="m1")
@@ -70,6 +74,7 @@ class AgentHarness:
             clock=self.clock,
             workspace=self.workspace,
             config=AgentConfigFile.load(self.agent_yaml),
+            timezone=self.timezone,
             port=self._port,
         )
         await self._agent.start()
@@ -128,6 +133,12 @@ async def take(
         return taken
 
     return await asyncio.wait_for(collect(), within)
+
+
+def configured_prompt(system_prompt: str) -> str:
+    """The `agent.yaml` part of a system prompt the model received (the Agent appends its
+    Time section after it)."""
+    return re.split(r"\n\n# (?:Memory|Time)\n", system_prompt, maxsplit=1)[0]
 
 
 async def eventually(condition: Callable[[], bool | Awaitable[bool]], *, within: float = 5) -> None:

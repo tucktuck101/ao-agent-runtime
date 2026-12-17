@@ -25,6 +25,9 @@ MESSAGE_OUT = "message.out"
 # `in_reply_to` and the model's `call_id`.
 TOOL_STARTED = "tool.started"  # data: call_id, name, arguments
 TOOL_FINISHED = "tool.finished"  # data: call_id, name, text, is_error
+# A Task fired: a Run started a new Thread (`thread_id`) and queued it. The Inbox has a new
+# Thread; the Run's result arrives later as a `message.out`. data: task_id, run_id
+TASK_FIRED = "task.fired"
 HELLO = "hello"  # first event on every stream: the subscription is live
 
 

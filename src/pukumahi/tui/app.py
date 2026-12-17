@@ -16,7 +16,7 @@ from textual import work
 from textual.app import App
 
 from pukumahi.client import AgentClient, AgentError
-from pukumahi.events import MESSAGE_OUT, MESSAGE_RECEIVED, Event
+from pukumahi.events import MESSAGE_OUT, MESSAGE_RECEIVED, TASK_FIRED, Event
 from pukumahi.tui.inbox import InboxScreen
 from pukumahi.tui.render import preview
 from pukumahi.tui.thread import ThreadScreen
@@ -94,7 +94,7 @@ class PukumahiApp(App[None]):
         claimed = thread is not None and thread.claims(event)
         if thread is not None and claimed:
             await thread.handle_event(event)
-        if event.type in (MESSAGE_OUT, MESSAGE_RECEIVED):
+        if event.type in (MESSAGE_OUT, MESSAGE_RECEIVED, TASK_FIRED):
             await self.inbox.refresh_threads()
         if event.type == MESSAGE_OUT:
             if not claimed and event.data["id"] not in self._notified:

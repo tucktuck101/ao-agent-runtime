@@ -14,6 +14,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass, fields
 from pathlib import Path
 from typing import Any
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import yaml
 
@@ -93,6 +94,24 @@ class AgentConfigFile:
         return self._config
 
 
+def local_timezone(env: Mapping[str, str], localtime: Path = Path("/etc/localtime")) -> ZoneInfo:
+    """The zone Schedules are read in: `TZ` (an IANA name such as Pacific/Auckland; the
+    container is given it because it cannot see the Mac's /etc/localtime), else the zone
+    /etc/localtime points at, else UTC. An unknown `TZ` is an error, not a silent UTC."""
+    name = env.get("TZ")
+    if not name:
+        try:
+            _, _, name = str(localtime.resolve()).partition("zoneinfo/")
+        except OSError:
+            name = ""
+    if not name:
+        return ZoneInfo("UTC")
+    try:
+        return ZoneInfo(name)
+    except (ZoneInfoNotFoundError, ValueError) as e:
+        raise ConfigError(f"TZ={name!r} is not a time zone name (e.g. Pacific/Auckland)") from e
+
+
 @dataclass(frozen=True)
 class Settings:
     db_path: Path
@@ -102,6 +121,7 @@ class Settings:
     provider: str  # "openrouter" or "fake"
     openrouter_api_key: str | None
     agent_config_path: Path  # agent.yaml: name, system prompt, model (live-reloaded)
+    timezone: ZoneInfo  # the local time zone Schedules are read in
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] | None = None) -> Settings:
@@ -114,4 +134,5 @@ class Settings:
             provider=e.get("PUKUMAHI_PROVIDER", "openrouter"),
             openrouter_api_key=e.get("OPENROUTER_API_KEY"),
             agent_config_path=Path(e.get("PUKUMAHI_AGENT_CONFIG", "agent.yaml")).expanduser(),
+            timezone=local_timezone(e),
         )

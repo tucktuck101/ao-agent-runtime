@@ -11,6 +11,8 @@ PUKUMAHI_PROVIDER=fake uv run pukumahi-agent &   # or set OPENROUTER_API_KEY and
 uv run pukumahi send "hello"                     # --no-wait prints the Thread ID; --thread ID continues one
 ```
 
+The Agent's name, system prompt and model live in `agent.yaml` (path: `$PUKUMAHI_AGENT_CONFIG`, default `./agent.yaml`). Edit it while the Agent runs; the next model call uses the new values. An invalid edit is logged and the last good config stays in use. The OpenRouter key stays in the environment.
+
 ## Repository layout
 
 ```text

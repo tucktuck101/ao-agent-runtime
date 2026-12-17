@@ -15,6 +15,10 @@ REPLY_STARTED = "reply.started"
 REPLY_DELTA = "reply.delta"  # data: in_reply_to, text
 REPLY_DONE = "reply.done"  # data: in_reply_to, message_id
 REPLY_FAILED = "reply.failed"  # data: in_reply_to, error
+# Tool activity inside a reply, between `reply.started` and the terminal event; carries
+# `in_reply_to` and the model's `call_id`.
+TOOL_STARTED = "tool.started"  # data: call_id, name, arguments
+TOOL_FINISHED = "tool.finished"  # data: call_id, name, text, is_error
 HELLO = "hello"  # first event on every stream: the subscription is live
 
 

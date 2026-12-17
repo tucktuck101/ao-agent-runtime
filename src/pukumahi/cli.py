@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import json
 import os
 import sys
 from collections.abc import Sequence
+from typing import Any
 
 from pukumahi.client import AgentClient, AgentError
-from pukumahi.events import REPLY_DELTA, REPLY_FAILED
+from pukumahi.events import REPLY_DELTA, REPLY_FAILED, TOOL_FINISHED, TOOL_STARTED
 
 DEFAULT_URL = "http://127.0.0.1:8765"
 
@@ -44,13 +46,52 @@ async def _send(url: str, text: str, thread_id: str | None, no_wait: bool) -> in
             return 0
         async with client.send_and_stream(text, thread_id) as reply:
             print(f"thread: {reply.sent.thread_id}", file=sys.stderr)
+            at_line_start = True
+
+            def write(chunk: str) -> None:
+                nonlocal at_line_start
+                if not chunk:
+                    return
+                sys.stdout.write(chunk)
+                sys.stdout.flush()
+                at_line_start = chunk.endswith("\n")
+
             async for event in reply:
                 if event.type == REPLY_DELTA:
-                    sys.stdout.write(event.data["text"])
-                    sys.stdout.flush()
+                    write(event.data["text"])
+                elif event.type == TOOL_STARTED:
+                    write(("" if at_line_start else "\n") + describe_call(event.data) + "\n")
+                elif event.type == TOOL_FINISHED:
+                    write(describe_result(event.data))
                 elif event.type == REPLY_FAILED:
-                    sys.stdout.write("\n")
+                    write("" if at_line_start else "\n")
                     print(f"error: {event.data['error']}", file=sys.stderr)
                     return 1
-        sys.stdout.write("\n")
+            write("" if at_line_start else "\n")
         return 0
+
+
+RESULT_LINES_SHOWN = 8
+RESULT_LINE_WIDTH = 200
+
+
+def describe_call(data: dict[str, Any]) -> str:
+    """One line for a Tool call, as shown inline in `send` output."""
+    name, arguments = data["name"], data["arguments"]
+    if name in ("read", "write") and isinstance(arguments.get("path"), str):
+        return f"[tool] {name} {arguments['path']}"
+    if name == "bash" and isinstance(arguments.get("command"), str):
+        first, *more = arguments["command"].splitlines() or [""]
+        return f"[tool] bash: {first}{' ...' if more else ''}"
+    return f"[tool] {name} {json.dumps(arguments)}"
+
+
+def describe_result(data: dict[str, Any]) -> str:
+    """The first few lines of a Tool result, indented under its call."""
+    lines = data["text"].splitlines()
+    if data["is_error"] and lines:
+        lines[0] = f"error: {lines[0]}"
+    shown = [line[:RESULT_LINE_WIDTH] for line in lines[:RESULT_LINES_SHOWN]]
+    if len(lines) > RESULT_LINES_SHOWN:
+        shown.append(f"... ({len(lines) - RESULT_LINES_SHOWN} more lines)")
+    return "".join(f"  {line}\n" for line in shown)

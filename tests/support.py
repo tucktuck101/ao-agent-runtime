@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import io
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -84,3 +85,9 @@ class AgentHarness:
 
         code = await asyncio.to_thread(run)
         return CliResult(code, out.getvalue(), err.getvalue())
+
+
+async def eventually(check: Callable[[], bool]) -> None:
+    """Wait until `check()` is true (the per-test timeout bounds the wait)."""
+    while not check():  # noqa: ASYNC110 - polling real subprocess/file state, no event to await
+        await asyncio.sleep(0.01)

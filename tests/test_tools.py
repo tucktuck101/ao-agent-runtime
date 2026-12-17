@@ -1,0 +1,423 @@
+"""Ticket #5: the Agent acts in the workspace with the `read`, `write` and `bash` Tools."""
+
+import asyncio
+import os
+from pathlib import Path
+
+import pytest
+
+from pukumahi.data.storage import WorkItem
+from pukumahi.harness.loop import ModelChoice, run_agent_loop
+from pukumahi.harness.messages import (
+    AssistantMessage,
+    Message,
+    TextBlock,
+    ToolCall,
+    ToolResultMessage,
+    UserMessage,
+)
+from pukumahi.harness.provider import TextDelta, ToolSpec
+from pukumahi.harness.providers.fake import CallTool, Reply, ScriptedProvider
+from pukumahi.harness.tools import Allow, Block, Decision, Tool, ToolOutput, ToolRegistry
+from tests.support import AgentHarness, eventually
+
+
+def files_in(folder: Path) -> list[str]:
+    return sorted(p.name for p in folder.iterdir() if p.is_file())
+
+
+def same_path(a: str | Path, b: Path) -> bool:
+    return Path(a).resolve() == b.resolve()
+
+
+async def tool_results(harness: AgentHarness, thread_id: str) -> list[ToolResultMessage]:
+    view = await harness.client.get_thread(thread_id)
+    return [m.message for m in view.messages if isinstance(m.message, ToolResultMessage)]
+
+
+async def test_agent_writes_a_script_runs_it_and_reports_the_output(
+    harness: AgentHarness,
+) -> None:
+    harness.provider.add(
+        CallTool("write", {"path": "hello.sh", "content": "echo hello from the script\n"}),
+        CallTool("bash", {"command": "sh hello.sh"}),
+        "The script printed: hello from the script",
+    )
+
+    result = await harness.client.send("write a script and run it")
+
+    assert result.error is None
+    assert (harness.workspace / "hello.sh").read_text() == "echo hello from the script\n"
+    assert "The script printed: hello from the script" in result.text
+    [bash_result] = (await tool_results(harness, result.thread_id))[1:]
+    assert bash_result.tool_name == "bash"
+    assert bash_result.text == "hello from the script\n"
+    assert not bash_result.is_error
+
+
+async def test_every_model_call_and_tool_step_is_stored_in_order(harness: AgentHarness) -> None:
+    harness.provider.add(
+        CallTool("write", {"path": "a.txt", "content": "A"}, id="w1", text="Writing it."),
+        CallTool("read", {"path": "a.txt"}, id="r1"),
+        "Done.",
+    )
+
+    result = await harness.client.send("go")
+    thread = await harness.client.get_thread(result.thread_id)
+
+    messages = [m.message for m in thread.messages]
+    assert [type(m) for m in messages] == [
+        UserMessage,
+        AssistantMessage,
+        ToolResultMessage,
+        AssistantMessage,
+        ToolResultMessage,
+        AssistantMessage,
+    ]
+    write_turn, write_result, read_turn, read_result, last = messages[1:]
+    assert isinstance(write_turn, AssistantMessage)
+    assert write_turn.text == "Writing it."
+    assert write_turn.tool_calls == (ToolCall("w1", "write", {"path": "a.txt", "content": "A"}),)
+    assert isinstance(write_result, ToolResultMessage)
+    assert write_result.tool_call_id == "w1"
+    assert isinstance(read_result, ToolResultMessage)
+    assert (read_result.tool_call_id, read_result.text) == ("r1", "A")
+    assert isinstance(last, AssistantMessage)
+    assert last.text == "Done."
+    assert isinstance(read_turn, AssistantMessage)
+
+
+async def test_each_step_is_stored_before_the_next_model_call(harness: AgentHarness) -> None:
+    gate = asyncio.Event()
+    harness.provider.add(
+        CallTool("write", {"path": "a.txt", "content": "A"}), Reply("finished", gate=gate)
+    )
+
+    sent = await harness.client.send_message("go")
+    await eventually(lambda: len(harness.provider.calls) == 2)  # now waiting on the gate
+    thread = await harness.client.get_thread(sent.thread_id)
+
+    kinds = [type(m.message) for m in thread.messages]
+    assert kinds == [UserMessage, AssistantMessage, ToolResultMessage]
+    gate.set()
+
+
+async def test_model_sees_tool_results_and_the_tool_definitions(harness: AgentHarness) -> None:
+    harness.provider.add(CallTool("bash", {"command": "echo hi"}, id="b1"), "ok")
+
+    await harness.client.send("run it")
+
+    (_, first), (_, second) = harness.provider.calls
+    assert {t.name for t in first.tools} == {"read", "write", "bash"}
+    assert all(t.parameters["type"] == "object" for t in first.tools)
+    assert second.messages[-1] == ToolResultMessage("b1", "bash", "hi\n")
+
+
+async def test_tool_calls_and_results_stream_as_events_in_order(harness: AgentHarness) -> None:
+    harness.provider.add(
+        CallTool("bash", {"command": "echo hi"}, id="b1", text="Running."), "All done"
+    )
+
+    async with harness.client.send_and_stream("go") as reply:
+        events = [e async for e in reply]
+
+    assert [e.type for e in events if e.type != "reply.delta"] == [
+        "reply.started",
+        "tool.started",
+        "tool.finished",
+        "reply.done",
+    ]
+    started = next(e for e in events if e.type == "tool.started")
+    finished = next(e for e in events if e.type == "tool.finished")
+    assert started.data["call_id"] == finished.data["call_id"] == "b1"
+    assert started.data["name"] == "bash"
+    assert started.data["arguments"] == {"command": "echo hi"}
+    assert (finished.data["text"], finished.data["is_error"]) == ("hi\n", False)
+
+
+async def test_send_shows_tool_calls_and_results_inline(harness: AgentHarness) -> None:
+    harness.provider.add(
+        CallTool("write", {"path": "n.txt", "content": "1\n2\n"}, text="I will write it."),
+        CallTool("bash", {"command": "cat n.txt"}),
+        "It contains two lines.",
+    )
+
+    result = await harness.cli("send", "do it")
+
+    assert result.code == 0
+    assert result.stdout.splitlines() == [
+        "I will write it.",
+        "[tool] write n.txt",
+        "  Wrote 4 bytes to n.txt",
+        "[tool] bash: cat n.txt",
+        "  1",
+        "  2",
+        "It contains two lines.",
+    ]
+
+
+async def test_inline_results_are_cut_to_a_few_lines(harness: AgentHarness) -> None:
+    harness.provider.add(CallTool("bash", {"command": "seq 1 100"}), "done")
+
+    result = await harness.cli("send", "count")
+
+    lines = result.stdout.splitlines()
+    assert lines[:2] == ["[tool] bash: seq 1 100", "  1"]
+    assert "  ... (92 more lines)" in lines
+    assert "  100" not in lines
+
+
+# read and write are confined to the workspace
+
+
+async def test_read_and_write_work_on_files_in_subdirectories_of_the_workspace(
+    harness: AgentHarness,
+) -> None:
+    harness.provider.add(
+        CallTool("write", {"path": "notes/deep/a.txt", "content": "hello"}),
+        CallTool("read", {"path": str(harness.workspace / "notes/deep/a.txt")}),
+        "ok",
+    )
+
+    result = await harness.client.send("go")
+
+    assert (harness.workspace / "notes/deep/a.txt").read_text() == "hello"
+    assert [(r.text, r.is_error) for r in await tool_results(harness, result.thread_id)][1] == (
+        "hello",
+        False,
+    )
+
+
+async def test_read_outside_the_workspace_is_refused(harness: AgentHarness, tmp_path: Path) -> None:
+    (tmp_path / "secret.txt").write_text("top secret")
+    (harness.workspace / "link").symlink_to(tmp_path)
+    harness.provider.add(
+        CallTool("read", {"path": "../secret.txt"}, id="1"),
+        CallTool("read", {"path": str(tmp_path / "secret.txt")}, id="2"),
+        CallTool("read", {"path": "link/secret.txt"}, id="3"),
+        "ok",
+    )
+
+    result = await harness.client.send("go")
+
+    results = await tool_results(harness, result.thread_id)
+    assert len(results) == 3
+    for r in results:
+        assert r.is_error
+        assert "outside the workspace" in r.text
+        assert "top secret" not in r.text
+
+
+async def test_write_outside_the_workspace_is_refused(
+    harness: AgentHarness, tmp_path: Path
+) -> None:
+    (harness.workspace / "link").symlink_to(tmp_path)
+    harness.provider.add(
+        CallTool("write", {"path": "../escape.txt", "content": "x"}, id="1"),
+        CallTool("write", {"path": str(tmp_path / "abs.txt"), "content": "x"}, id="2"),
+        CallTool("write", {"path": "link/via-link.txt", "content": "x"}, id="3"),
+        "ok",
+    )
+
+    result = await harness.client.send("go")
+
+    assert all(r.is_error for r in await tool_results(harness, result.thread_id))
+    assert files_in(tmp_path) == []
+
+
+async def test_large_files_are_cut_when_read(harness: AgentHarness) -> None:
+    harness.workspace.mkdir(exist_ok=True)
+    (harness.workspace / "big.txt").write_text("x" * 200_000)
+    harness.provider.add(CallTool("read", {"path": "big.txt"}), "ok")
+
+    result = await harness.client.send("go")
+
+    [read] = await tool_results(harness, result.thread_id)
+    assert len(read.text) < 60_000
+    assert "truncated" in read.text
+
+
+# bash
+
+
+async def test_bash_runs_in_the_workspace_and_failures_are_errors(harness: AgentHarness) -> None:
+    harness.provider.add(
+        CallTool("bash", {"command": "pwd"}, id="1"),
+        CallTool("bash", {"command": "echo oops >&2; exit 3"}, id="2"),
+        "ok",
+    )
+
+    result = await harness.client.send("go")
+
+    pwd, failed = await tool_results(harness, result.thread_id)
+    assert same_path(pwd.text.strip(), harness.workspace)
+    assert failed.is_error
+    assert "oops" in failed.text
+    assert "exit code 3" in failed.text
+
+
+async def test_bash_does_not_expose_the_provider_key(
+    harness: AgentHarness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("OPENROUTER_API_KEY", "sk-secret")
+    harness.provider.add(CallTool("bash", {"command": "env"}), "ok")
+
+    result = await harness.client.send("go")
+
+    [out] = await tool_results(harness, result.thread_id)
+    assert "sk-secret" not in out.text
+
+
+async def test_bash_returns_when_the_shell_exits_even_if_it_left_a_process_behind(
+    harness: AgentHarness,
+) -> None:
+    harness.provider.add(CallTool("bash", {"command": "sleep 3 & echo started"}), "ok")
+
+    result = await harness.client.send("go")
+
+    [out] = await tool_results(harness, result.thread_id)
+    assert out.text == "started\n"
+
+
+async def test_stopping_the_agent_kills_a_running_command(harness: AgentHarness) -> None:
+    command = "echo $$ > pid.txt; sleep 30"
+    harness.provider.add(CallTool("bash", {"command": command}))
+    await harness.client.send_message("go")
+    pid_file = harness.workspace / "pid.txt"
+    await eventually(lambda: pid_file.exists() and pid_file.read_text().strip() != "")
+    pid = int(pid_file.read_text())
+
+    await harness.stop()
+
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        pass
+    else:
+        raise AssertionError("the command is still running")
+
+
+# Bad calls are reported to the model, never crash the Run
+
+
+async def test_unknown_tools_and_bad_arguments_are_errors_the_model_can_see(
+    harness: AgentHarness,
+) -> None:
+    harness.provider.add(
+        CallTool("teleport", {}, id="1"),
+        CallTool("read", {}, id="2"),
+        CallTool("write", {"path": "a.txt", "content": 5}, id="3"),
+        CallTool("read", {"path": "missing.txt"}, id="4"),
+        "I could not do any of that",
+    )
+
+    result = await harness.client.send("go")
+
+    assert result.error is None
+    results = await tool_results(harness, result.thread_id)
+    assert [r.is_error for r in results] == [True, True, True, True]
+    assert "teleport" in results[0].text
+    assert "path" in results[1].text
+    assert "content" in results[2].text
+    assert "missing.txt" in results[3].text
+    assert result.text.endswith("I could not do any of that")
+
+
+# The Permission gate seam (#7) and resume seam (#12)
+
+
+async def test_a_blocked_tool_call_is_not_run_and_the_model_is_told_why(
+    harness: AgentHarness,
+) -> None:
+    seen: list[tuple[str, str, ToolCall]] = []
+
+    async def gate(item: WorkItem, call: ToolCall, tool: Tool) -> Decision:
+        seen.append((item.thread_id, tool.spec.name, call))
+        return Block("not today")
+
+    harness.agent.gate = gate
+    harness.provider.add(CallTool("write", {"path": "a.txt", "content": "A"}, id="w"), "ok")
+
+    result = await harness.client.send("go")
+
+    assert not (harness.workspace / "a.txt").exists()
+    [blocked] = await tool_results(harness, result.thread_id)
+    assert blocked.is_error
+    assert "not today" in blocked.text
+    assert seen == [
+        (result.thread_id, "write", ToolCall("w", "write", {"path": "a.txt", "content": "A"}))
+    ]
+
+
+async def test_tools_that_are_not_gated_skip_the_gate(harness: AgentHarness) -> None:
+    async def noop(arguments: dict[str, object]) -> ToolOutput:
+        return ToolOutput("done")
+
+    async def gate(item: WorkItem, call: ToolCall, tool: Tool) -> Decision:
+        raise AssertionError("the gate must not be asked about ungated tools")
+
+    harness.agent.gate = gate
+    harness.agent.tools.register(Tool(spec_of("ping"), noop, gated=False))
+    harness.provider.add(CallTool("ping", {}, id="p"), "ok")
+
+    result = await harness.client.send("go")
+
+    [out] = await tool_results(harness, result.thread_id)
+    assert (out.text, out.is_error) == ("done", False)
+
+
+def spec_of(name: str) -> ToolSpec:
+    return ToolSpec(name, "test tool", {"type": "object", "properties": {}})
+
+
+class Recorder:
+    def __init__(self) -> None:
+        self.messages: list[Message] = []
+
+    async def message(self, message: Message) -> None:
+        self.messages.append(message)
+
+    async def text_delta(self, delta: TextDelta) -> None:
+        pass
+
+    async def tool_started(self, call: ToolCall) -> None:
+        pass
+
+    async def tool_finished(self, call: ToolCall, result: ToolResultMessage) -> None:
+        pass
+
+
+async def test_loop_resumes_from_a_history_that_ends_in_unanswered_tool_calls() -> None:
+    ran: list[str] = []
+
+    async def mark(arguments: dict[str, object]) -> ToolOutput:
+        ran.append(str(arguments["n"]))
+        return ToolOutput(f"ran {arguments['n']}")
+
+    async def allow(call: ToolCall, tool: Tool) -> Decision:
+        return Allow()
+
+    tools = ToolRegistry([Tool(spec_of("mark"), mark)])
+    calls = (ToolCall("a", "mark", {"n": 1}), ToolCall("b", "mark", {"n": 2}))
+    history: list[Message] = [
+        UserMessage("go"),
+        AssistantMessage((TextBlock("working"), *calls), stop_reason="tool_use"),
+        ToolResultMessage("a", "mark", "ran 1"),  # the first call finished before the crash
+    ]
+    provider = ScriptedProvider(["all done"])
+    observer = Recorder()
+
+    final = await run_agent_loop(
+        provider, lambda: ModelChoice("m", "sys"), tools, allow, history, observer
+    )
+
+    assert ran == ["2"]  # only the unanswered call is run again
+    assert final.text == "all done"
+    assert observer.messages == [ToolResultMessage("b", "mark", "ran 2"), final]
+    [(_, context)] = provider.calls
+    assert [type(m) for m in context.messages] == [
+        UserMessage,
+        AssistantMessage,
+        ToolResultMessage,
+        ToolResultMessage,
+    ]

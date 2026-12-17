@@ -81,13 +81,13 @@ Statement, status, `done_when` check, JSON progress checklist, review schedule a
 | Access | List active Objectives on every Run; look up by ID; read checklist history. |
 | Volume | Tiny: tens of Objectives, a few KB to MB of history each. |
 | Retention | Kept indefinitely while active; done Objectives are archived, never deleted. |
-| Source of truth | Both agent.yaml and Objectives added at runtime. `ao deploy` reconciles the store with agent.yaml: new ones added, changed ones updated with progress kept, removed ones archived. An Objective created by the runtime needs operator approval and may then carry a review schedule (the one schedule source besides agent.yaml); checklist entries record the writer's trust and low-trust entries are labelled with it, not hidden and not held. |
+| Source of truth | Both agent.yaml and Objectives added at runtime. `pukumahi deploy` reconciles the store with agent.yaml: new ones added, changed ones updated with progress kept, removed ones archived. An Objective created by the runtime needs operator approval and may then carry a review schedule (the one schedule source besides agent.yaml); checklist entries record the writer's trust and low-trust entries are labelled with it, not hidden and not held. |
 | Query | Progress over time; contributing Runs; spend per Objective. |
 | Security | Low sensitivity; progress notes may quote Session content. |
 
 ### 6. Schedule bookkeeping and Budget spend ledger
 
-For each schedule: when it last fired, when it fires next, its failure streak, and whether it is paused (a row keyed by its logical ID with an `enabled` flag; restore and import clear `enabled`, registration sets it, and the runtime state survives; definitions come from `agent.yaml` and, as the one exception, from the review schedule of an approved Objective). The spend ledger has one row per model or embedding attempt, charged when it settles: tokens in, out and cached, cost in USD, model, price version, and links to Run, Objective and schedule. A full manifest of the references behind each attempt lets `ao inspect` show what was sent and received.
+For each schedule: when it last fired, when it fires next, its failure streak, and whether it is paused (a row keyed by its logical ID with an `enabled` flag; restore and import clear `enabled`, registration sets it, and the runtime state survives; definitions come from `agent.yaml` and, as the one exception, from the review schedule of an approved Objective). The spend ledger has one row per model or embedding attempt, charged when it settles: tokens in, out and cached, cost in USD, model, price version, and links to Run, Objective and schedule. A full manifest of the references behind each attempt lets `pukumahi inspect` show what was sent and received.
 
 | Property | Requirement |
 |---|---|
@@ -165,7 +165,7 @@ These apply to the store as a whole. The R-numbers refer to [data-store-prior-ar
 | R3 | Each entry has a fixed type and timestamp plus a flexible JSON body; entries of unknown types are kept, not rejected | Should |
 | R21 | Growth is measured per kind of data and per agent against a byte quota, and old Sessions are compressed (separate from Context compaction); archival is Later | Should |
 | R22 | High-volume diagnostic writes do not share the write path with Session, journal and queue writes | Should |
-| R23 | Status pages, the CLI and `ao inspect` can read while the agent writes | Should |
+| R23 | Status pages, the CLI and `pukumahi inspect` can read while the agent writes | Should |
 | R24 | One set of conformance tests runs against the storage implementation behind each seam (Postgres; the `BlobStore` filesystem and, later, S3-compatible implementations) | Should |
 | R28 | A Session can be exported to a documented, human-readable line format, and imported for test fixtures | Should |
 | R29 | Erasure is complete inside the platform: the subject index and a complete scan of every agent, repeated in operator-reviewed passes until a review closes with no confirmed hit; confirmed content is revoked at once and purged from live stores and derived copies, and every area copy on every agent is reset; the boundary outside is documented | Must |

@@ -1,7 +1,7 @@
 [project]
-name = "ao-agent-runtime"
+name = "pukumahi"
 version = "0.0.0"
-description = "Template for always-on AI agents: a Python agent harness with always-on capabilities built in, using Pi as its reference architecture."
+description = "Pukumahi: a template for always-on AI agents with a Python harness."
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]
@@ -20,7 +20,7 @@ requires = ["uv_build>=0.12.20,<0.13.0"]
 build-backend = "uv_build"
 
 [tool.uv.build-backend]
-module-name = ["ao_harness", "ao_data", "ao_runner"]
+module-name = "pukumahi"
 
 [tool.ruff]
 line-length = 100

@@ -1,6 +1,6 @@
 # Orchestration and operators: the machine contract, operator identity and Human requests
 
-Design for the boundary between an agent and the things around it: an external orchestrator (n8n, Kestra or a script) that submits work and needs one reliable answer back, `ao run` for operators, and the operators who approve effects and answer questions. Terms in **bold** are defined in [GLOSSARY.md](../../GLOSSARY.md); [§0.4](#04-terms) lists the ones this document uses most.
+Design for the boundary between an agent and the things around it: an external orchestrator (n8n, Kestra or a script) that submits work and needs one reliable answer back, `pukumahi run` for operators, and the operators who approve effects and answer questions. Terms in **bold** are defined in [GLOSSARY.md](../../GLOSSARY.md); [§0.4](#04-terms) lists the ones this document uses most.
 
 Nothing here is implemented. Names of tables, endpoints, headers, CLI flags and files are indicative; the code owner finalises them. Numbers marked *proposal* are defaults the capacity model may change; the mechanisms do not depend on them. External facts were checked against the sources in [§15](#15-external-facts-relied-on); anything not checked is tagged **[INFERENCE]**. The decisions this design applies are in [§0.2](#02-decisions); what is still open is in [§16](#16-open), and what is deferred in [§17](#17-later).
 
@@ -31,21 +31,21 @@ Nothing here is implemented. Names of tables, endpoints, headers, CLI flags and 
 
 ### 0.1 What this document owns
 
-**Owns:** the Trigger API as seen by an orchestrator and by `ao run`; the **Result** (the machine record every **Work item** ends with) and its schema, including its erased form; the delivery protocol (callbacks, signing, retries, replay, lookup, cursors); artefact export; the trust rules at the agent boundary (the fixed `external` ceiling of service credentials); operator principals, key-pair sign-in, the three operator roles and the `ao keygen`, `ao login` and `ao operator` commands, service credentials and their place in `grants.yaml`; the two **Human request** kinds and their lifecycles; the audit model for all of these; the orchestrator integration pattern (Pattern A); the `ao run`, `ao approve`, `ao answer` and `ao results` commands.
+**Owns:** the Trigger API as seen by an orchestrator and by `pukumahi run`; the **Result** (the machine record every **Work item** ends with) and its schema, including its erased form; the delivery protocol (callbacks, signing, retries, replay, lookup, cursors); artefact export; the trust rules at the agent boundary (the fixed `external` ceiling of service credentials); operator principals, key-pair sign-in, the three operator roles and the `pukumahi keygen`, `pukumahi login` and `pukumahi operator` commands, service credentials and their place in `grants.yaml`; the two **Human request** kinds and their lifecycles; the audit model for all of these; the orchestrator integration pattern (Pattern A); the `pukumahi run`, `pukumahi approve`, `pukumahi answer` and `pukumahi results` commands.
 
-**Does not own** (referenced, not duplicated): the Work-item state machine, fencing, parking and its resource bounds ([execution.md](execution.md)); credential rotation and revocation, secret scrubbing, alert rules and `ao inspect` ([operations.md](operations.md)); the credential-kind and listener table, token exchange, networks, the broker's delivery module, outbox tables, the ledger and the erasure protocol ([data-platform.md](data-platform.md)); how sinks are gated (destination allowlists and `auto_effects`), the rule that everything a Run writes is `external`, the broker, and how approvals bind to tool calls ([trust-and-egress.md](trust-and-egress.md), [ADR-0016](../adr/0016-trust-gates-sinks-provenance-on-every-entry.md)); Memory trust and scopes ([memory.md](memory.md)). The contract as a decision is [ADR-0019](../adr/0019-orchestrator-contract-and-operator-principals.md).
+**Does not own** (referenced, not duplicated): the Work-item state machine, fencing, parking and its resource bounds ([execution.md](execution.md)); credential rotation and revocation, secret scrubbing, alert rules and `pukumahi inspect` ([operations.md](operations.md)); the credential-kind and listener table, token exchange, networks, the broker's delivery module, outbox tables, the ledger and the erasure protocol ([data-platform.md](data-platform.md)); how sinks are gated (destination allowlists and `auto_effects`), the rule that everything a Run writes is `external`, the broker, and how approvals bind to tool calls ([trust-and-egress.md](trust-and-egress.md), [ADR-0016](../adr/0016-trust-gates-sinks-provenance-on-every-entry.md)); Memory trust and scopes ([memory.md](memory.md)). The contract as a decision is [ADR-0019](../adr/0019-orchestrator-contract-and-operator-principals.md).
 
 ### 0.2 Decisions
 
 | # | Decision | Realised in |
 |---|---|---|
 | 1 | **Orchestrator contract.** Every Trigger carries a `correlation_id`, which is its identity: nothing is merged, coalesced or steered. Exactly one final Result per correlation ID. Each Work item ends with a Result in a versioned JSON schema: status, **Outcome** type, typed fields the agent fills (declared per agent in `agent.yaml`), artefact references. The orchestrator reads it with `GET /v1/results/{correlation_id}`; from M2 it is also delivered to a registered callback as a Standard Webhooks request, retried until a `2xx` or the 72-hour delivery window ends. Artefacts are fetched with `GET /v1/artefacts/{id}` under the orchestrator's own bearer token and grant. People are told by the orchestrator, from the Results and events it receives; the platform sends nothing to people directly | §2 to §5, §7 |
-| 2 | **Operator identity.** Individual operator principals with three fixed roles: `viewer`, `approver`, `admin`. An operator signs in with an Ed25519 key pair (`ao keygen`, `ao login`); an `admin` registers keys and manages principals and roles with `ao operator`. Service credentials (for example n8n) hold a closed list of rights and never approve. Approvals and answers are made by people with `ao approve` and `ao answer` only; the `viewer` role is read-only. The orchestrator receives a `human_request.opened` event and may post a notice. Two **Human request** kinds: `approval` (gates a tool call) and `question` (clarification; any `approver` or `admin` may answer; the answer is data and never approves) | §8 to §10 |
+| 2 | **Operator identity.** Individual operator principals with three fixed roles: `viewer`, `approver`, `admin`. An operator signs in with an Ed25519 key pair (`pukumahi keygen`, `pukumahi login`); an `admin` registers keys and manages principals and roles with `pukumahi operator`. Service credentials (for example n8n) hold a closed list of rights and never approve. Approvals and answers are made by people with `pukumahi approve` and `pukumahi answer` only; the `viewer` role is read-only. The orchestrator receives a `human_request.opened` event and may post a notice. Two **Human request** kinds: `approval` (gates a tool call) and `question` (clarification; any `approver` or `admin` may answer; the answer is data and never approves) | §8 to §10 |
 | 3 | **Cross-agent trust by ceiling.** An orchestrator (`service`) credential has a fixed trust ceiling of `external`; one agent's Result reaches the next as ordinary external content. There are no references between agents and no cross-database read at intake | §6, §1.2 |
-| 4 | **One data service** routing by credential, one Postgres with a database per agent; Triggers enter only from the orchestrator (intake listener) and from `ao run` (operator listener) | §1 |
+| 4 | **One data service** routing by credential, one Postgres with a database per agent; Triggers enter only from the orchestrator (intake listener) and from `pukumahi run` (operator listener) | §1 |
 | 5 | **Capacity per agent.** 500 Runs a day; 10 Triggers a second in bursts | §13 |
 | 6 | **Pattern A only.** The orchestrator runs a submit workflow and an event-driven results router; no execution waits on a Result | §7 |
-| 7 | **Approvals are allow once or always allow** (trust-and-egress.md §3.9). A person decides with `ao approve`; always allow is chosen only by an `admin` | §8.5, §9.3 |
+| 7 | **Approvals are allow once or always allow** (trust-and-egress.md §3.9). A person decides with `pukumahi approve`; always allow is chosen only by an `admin` | §8.5, §9.3 |
 
 ### 0.3 Interfaces assumed from other documents
 
@@ -84,10 +84,10 @@ Defined in [GLOSSARY.md](../../GLOSSARY.md): **Correlation ID**, **Result**, **O
 
 | Milestone | What this document delivers |
 |---|---|
-| M1 | The intake listener and `POST /v1/triggers` with required correlation IDs; the fixed `external` ceiling of `service` credentials; key-pair sign-in (`ao keygen`, `ao login`, the signed login assertion and the 15-minute token) with one bootstrap `admin` principal whose key `ao deploy` registers; Results read by `GET /v1/results/{correlation_id}` (n8n polls or reads after its own signal); `ao run` and `ao results`. No outbox, callbacks or signing. Ownership-scoped calls carry `incarnation_id` and `epoch` with trivial values; intake and authentication do not |
+| M1 | The intake listener and `POST /v1/triggers` with required correlation IDs; the fixed `external` ceiling of `service` credentials; key-pair sign-in (`pukumahi keygen`, `pukumahi login`, the signed login assertion and the 15-minute token) with one bootstrap `admin` principal whose key `pukumahi deploy` registers; Results read by `GET /v1/results/{correlation_id}` (n8n polls or reads after its own signal); `pukumahi run` and `pukumahi results`. No outbox, callbacks or signing. Ownership-scoped calls carry `incarnation_id` and `epoch` with trivial values; intake and authentication do not |
 | M2 | The `deliveries` table, the broker's delivery module, Standard Webhooks signing, replay; the cancel endpoint and the retention purge that C10 and C11 exercise |
 | M3 | `grants.yaml` validation (V1 to V7), with C28a, which exercises V2 |
-| M4 | Roles, both Human request kinds, `ao approve`, `ao answer`, the `human_request.opened` event; then the C24 slice, which needs one approvable effect tool, `git_push` ([trust-and-egress.md §9.2](trust-and-egress.md#92-roadmap-dependency-order)) |
+| M4 | Roles, both Human request kinds, `pukumahi approve`, `pukumahi answer`, the `human_request.opened` event; then the C24 slice, which needs one approvable effect tool, `git_push` ([trust-and-egress.md §9.2](trust-and-egress.md#92-roadmap-dependency-order)) |
 
 ---
 
@@ -99,7 +99,7 @@ Defined in [GLOSSARY.md](../../GLOSSARY.md): **Correlation ID**, **Result**, **O
 flowchart LR
     subgraph Outside
         ORCH[Orchestrator: n8n, Kestra, script<br/>Slack, GitHub and email are its business]
-        OPS[Operator: ao CLI, ao run]
+        OPS[Operator: pukumahi CLI, pukumahi run]
     end
 
     subgraph Platform
@@ -110,7 +110,7 @@ flowchart LR
     H[Harness, one per agent<br/>no inbound port]
     PG[(Postgres: one database per agent)]
 
-    ORCH -->|service credential, ao-orchestrator| DS
+    ORCH -->|service credential, pukumahi-orchestrator| DS
     OPS -->|operator token| DS
     H -->|runtime token| DS
     DS --> PG
@@ -118,18 +118,18 @@ flowchart LR
     BR -->|signed webhooks and events| ORCH
 ```
 
-One data service routes by credential: every credential except an operator token is bound to one agent, so a request needs no agent in its path; operator calls name the agent. Each agent still has its own database ([ADR-0015](../adr/0015-load-target-team-tier-external-orchestration.md), [ADR-0018](../adr/0018-one-data-platform-per-factory.md)). Triggers come only from the orchestrator and from `ao run`; there is no gateway, no built-in inbound adapter and no connector container ([data-platform.md §3.2](data-platform.md#32-the-intake-listener)). The template provides no messaging between agents: an orchestrator moves Results from one agent to the next ([§7](#7-orchestrator-integration-n8n-and-kestra)).
+One data service routes by credential: every credential except an operator token is bound to one agent, so a request needs no agent in its path; operator calls name the agent. Each agent still has its own database ([ADR-0015](../adr/0015-load-target-team-tier-external-orchestration.md), [ADR-0018](../adr/0018-one-data-platform-per-factory.md)). Triggers come only from the orchestrator and from `pukumahi run`; there is no gateway, no built-in inbound adapter and no connector container ([data-platform.md §3.2](data-platform.md#32-the-intake-listener)). The template provides no messaging between agents: an orchestrator moves Results from one agent to the next ([§7](#7-orchestrator-integration-n8n-and-kestra)).
 
 ### 1.2 Credential kinds
 
 The kinds, who holds each, their rights, what they can never do and their ceilings are the one table of [data-platform.md §3.1](data-platform.md#31-credential-kinds-and-listeners). The `runtime`, `service` and `internal` kinds share the credential table, state machine and per-request revocation check of operations.md §3.6; an `operator` token is a 15-minute token minted from a signed login assertion and has no credential row ([§8.1](#81-principals-and-tokens)). A secret is 256 random bits, stored as its SHA-256, shown once. What this document adds:
 
 * A `service` credential belongs to a **service principal** and is bound to exactly one agent. A service principal is one integration for one agent: an entry of `credentials:` in `grants.yaml` ([§8.3](#83-grantsyaml)). Rotation issues a new credential for the same principal ([operations.md §3.6](operations.md)), so everything the principal owns carries over; the issuing credential ID stays in audit. Correlation bindings, `work.cancel_own` and `results.read:own` are by principal ([§2.5](#25-correlation-and-dedup)). The credential holds only the closed list `trigger.submit`, `blobs.upload`, `work.cancel_own`, `results.read:own` or `results.read:agent`, `artefacts.read`. Its trust ceiling is fixed at `external`: no setting raises it, and it never holds an operator right.
-* **Routing credentials are separate from operator authority** (decision 3). n8n holds `service` credentials for routing work. A person who approves does so with their own operator token (`ao approve` or `ao answer`); the orchestrator learns that a request opened from an `ao.human_request.opened` event and may post a notice ([§9.3](#93-approval-lifecycle-the-operators-view)).
+* **Routing credentials are separate from operator authority** (decision 3). n8n holds `service` credentials for routing work. A person who approves does so with their own operator token (`pukumahi approve` or `pukumahi answer`); the orchestrator learns that a request opened from an `pukumahi.human_request.opened` event and may post a notice ([§9.3](#93-approval-lifecycle-the-operators-view)).
 
 ### 1.3 Listeners per audience
 
-Each audience has its own listener, network and route set, and a credential of a kind a listener does not accept is refused with 401 before routing. The table of listeners, networks and route sets is [data-platform.md §3.1](data-platform.md#31-credential-kinds-and-listeners). The orchestrator reaches the **intake listener** on `ao-orchestrator`; `ao run`, `ao results`, `ao approve` and the other operator commands reach the **operator API** with an operator token. The Harness opens no inbound port and is not a Trigger path for anyone ([data-platform.md §3.3](data-platform.md#33-the-harness-opens-no-inbound-port)); Triggers enter where the data service stamps trust ([§2.3](#23-trust-stamping)).
+Each audience has its own listener, network and route set, and a credential of a kind a listener does not accept is refused with 401 before routing. The table of listeners, networks and route sets is [data-platform.md §3.1](data-platform.md#31-credential-kinds-and-listeners). The orchestrator reaches the **intake listener** on `pukumahi-orchestrator`; `pukumahi run`, `pukumahi results`, `pukumahi approve` and the other operator commands reach the **operator API** with an operator token. The Harness opens no inbound port and is not a Trigger path for anyone ([data-platform.md §3.3](data-platform.md#33-the-harness-opens-no-inbound-port)); Triggers enter where the data service stamps trust ([§2.3](#23-trust-stamping)).
 
 ### 1.4 Delivery
 
@@ -143,12 +143,12 @@ Outbound delivery of Results and human-request events (the two `deliveries` kind
 
 ```http
 POST /v1/triggers HTTP/1.1
-Host: ao.example.internal
+Host: pukumahi.example.internal
 Authorization: Bearer <service credential>
 Content-Type: application/json
 
 {
-  "schema": "ao.trigger/1",
+  "schema": "pukumahi.trigger/1",
   "source": "n8n-factory",
   "correlation_id": "issue-482:code:1",
   "inputs": [
@@ -169,9 +169,9 @@ A Trigger names no agent: the intake listener takes the agent from the credentia
 
 | Field | Required | Meaning |
 |---|---|---|
-| `schema` | yes | `ao.trigger/1`. Additive changes keep the major; unknown fields are rejected, so a typo is not silently ignored |
+| `schema` | yes | `pukumahi.trigger/1`. Additive changes keep the major; unknown fields are rejected, so a typo is not silently ignored |
 | `source` | yes | A Trigger source declared in `agent.yaml` (`triggers.sources`) and permitted to the credential. Per-source rate rules come from there |
-| `correlation_id` | yes | 1 to 200 characters of `[A-Za-z0-9._:~-]`, case-sensitive, unique within the agent. No `/`, so it is safe in a path segment. A Trigger without one is `422 correlation-required`; `ao run` mints one |
+| `correlation_id` | yes | 1 to 200 characters of `[A-Za-z0-9._:~-]`, case-sensitive, unique within the agent. No `/`, so it is safe in a path segment. A Trigger without one is `422 correlation-required`; `pukumahi run` mints one |
 | `inputs` | yes | 1 to 32 parts, below. Total body at most 256 KiB (*proposal*) |
 | `priority` | no | `high`, `normal` (default) or `low`; capped by the credential's `max_priority`. Selects the claim class of execution.md §4.2: strict priority, then FIFO within a class, with per-source caps |
 | `session_key` | no | The shared key of a keyed-thread **Session strategy**. Ignored under the default per-work-item strategy. Stored only as a keyed hash (the per-agent HMAC under `agent_key`, as for `correlation_hash`), so an erasure has nothing to replace ([memory.md](memory.md)) |
@@ -218,7 +218,7 @@ Errors are RFC 9457 problem details with a stable `type`; `Retry-After` is set w
 
 ### 2.5 Correlation and dedup
 
-Correlation IDs are bound to the submitter that created them: the **service principal** of the credential (so a rotated credential of the same principal keeps every binding), or for `ao run` the operator principal. Another submitter gets 403 on the same ID unless it holds `results.read:agent`. The issuing credential ID is recorded for audit only.
+Correlation IDs are bound to the submitter that created them: the **service principal** of the credential (so a rotated credential of the same principal keeps every binding), or for `pukumahi run` the operator principal. Another submitter gets 403 on the same ID unless it holds `results.read:agent`. The issuing credential ID is recorded for audit only.
 
 **No generic idempotency store.** Trigger submission (`POST /v1/triggers` and its operator form) does not use the `Idempotency-Key` response store of TD-6: the permanent correlation binding below is its idempotency. The decision table gives exactly one Work item per correlation ID for as long as the binding lives, which is permanently, not for 24 hours; an `Idempotency-Key` header on a Trigger is not read.
 
@@ -260,7 +260,7 @@ Rate and queue bounds are those of execution.md §4.4 (`Q_cap`, per-source share
 
 ### 3.1 One Result per Work item
 
-Every Work item that reaches a terminal state gets one Result, including those with no correlation ID (firings of schedules). Only correlated ones can be looked up by ID and delivered to a callback; the others are visible to operators (`ao results get --work-item`).
+Every Work item that reaches a terminal state gets one Result, including those with no correlation ID (firings of schedules). Only correlated ones can be looked up by ID and delivered to a callback; the others are visible to operators (`pukumahi results get --work-item`).
 
 | Work-item terminal state | `status` | `outcome.type` | `outcome.reason` |
 |---|---|---|---|
@@ -271,15 +271,15 @@ Every Work item that reaches a terminal state gets one Result, including those w
 
 A **quiet success** (`succeeded` with `nothing_to_report`) is delivered like any other (R3), so an orchestrator is never left waiting on a Run that had nothing to say.
 
-A Work item that is not yet terminal reports its state, not a Result ([§4.6](#46-replay-lookup-and-reconciliation)). **`blocked` is not terminal and no timeout or retry ends it.** A blocked item ends in one of two ways: an operator releases or abandons it (execution.md §3.2), or an erasure hold ends it `failed/erased` ([§3.6](#36-special-terminal-paths)). When a correlated Work item has been blocked longer than `blocked_result_timeout` (24 h, *proposal*), the data service sends a non-terminal `ao.work.blocked` notification to the agent's `results` callbacks ([§4.1](#41-callbacks)) and raises an operator alert. The event is not a Result and carries no content: `{work_item_id, correlation_id, reason, blocked_at}`, where `reason` is the block reason of execution.md §3.2 (`poison_review`, `unknown_effect`, `workspace_mismatch`, `area_mismatch`, `restore_review`, `session_review`). The item stays blocked; the orchestrator may cancel it, wait, or start a replacement under a new correlation ID. The Result is created when an operator abandons the item (`failed`, `operator_abandoned`), releases it and it finishes, or an erasure hold ends it.
+A Work item that is not yet terminal reports its state, not a Result ([§4.6](#46-replay-lookup-and-reconciliation)). **`blocked` is not terminal and no timeout or retry ends it.** A blocked item ends in one of two ways: an operator releases or abandons it (execution.md §3.2), or an erasure hold ends it `failed/erased` ([§3.6](#36-special-terminal-paths)). When a correlated Work item has been blocked longer than `blocked_result_timeout` (24 h, *proposal*), the data service sends a non-terminal `pukumahi.work.blocked` notification to the agent's `results` callbacks ([§4.1](#41-callbacks)) and raises an operator alert. The event is not a Result and carries no content: `{work_item_id, correlation_id, reason, blocked_at}`, where `reason` is the block reason of execution.md §3.2 (`poison_review`, `unknown_effect`, `workspace_mismatch`, `area_mismatch`, `restore_review`, `session_review`). The item stays blocked; the orchestrator may cancel it, wait, or start a replacement under a new correlation ID. The Result is created when an operator abandons the item (`failed`, `operator_abandoned`), releases it and it finishes, or an erasure hold ends it.
 
 ### 3.2 Envelope
 
-`ao.result/1`. Within a major version changes are additive and receivers ignore unknown fields.
+`pukumahi.result/1`. Within a major version changes are additive and receivers ignore unknown fields.
 
 ```json
 {
-  "schema": "ao.result/1",
+  "schema": "pukumahi.result/1",
   "result_id": "res_7Q4M",
   "result_seq": 1184,
   "generation": "MZ4QJ5KXN2VBT6RWD7HP3ACFEA",
@@ -340,7 +340,7 @@ A Work item that is not yet terminal reports its state, not a Result ([§4.6](#4
 
 ```json
 {
-  "schema": "ao.result/1",
+  "schema": "pukumahi.result/1",
   "result_id": "res_7Q4M",
   "result_seq": 1190,
   "generation": "MZ4QJ5KXN2VBT6RWD7HP3ACFEA",
@@ -383,11 +383,11 @@ result:
     - { name: change.patch, media_types: [text/x-diff], required: false, max_bytes: 5MiB }
 ```
 
-* **Closed schema.** `additionalProperties: false` at every object level (checked at deploy); no `$ref` except local `$defs`; at most six levels deep; integers within the I-JSON range of RFC 8785 (up to 2^53 − 1), so every JSON consumer reads them exactly. A schema that breaks these rules fails `ao deploy`.
+* **Closed schema.** `additionalProperties: false` at every object level (checked at deploy); no `$ref` except local `$defs`; at most six levels deep; integers within the I-JSON range of RFC 8785 (up to 2^53 − 1), so every JSON consumer reads them exactly. A schema that breaks these rules fails `pukumahi deploy`.
 * **Size.** `fields` at most 32 KiB serialised, `summary` at most 4 KiB, at most 20 artefacts (*proposals*), so a delivery body stays under about 64 KiB. [Standard Webhooks](https://github.com/standard-webhooks/standard-webhooks/blob/main/spec/standard-webhooks.md) recommends payloads under about 20 KB: keep typed fields small and put bulk content in artefacts.
-* **Versioning.** A declaration is identified by the SHA-256 of its JCS form, never by a counter: policy versions are compared by content hash, so a restore that rewinds a counter cannot make two declarations share an identity. `ao deploy --plan` classifies a change against the declaration now in force: *additive* (a new optional property, a widened enum) or *breaking* (anything else). A breaking change needs `--accept-breaking-result-change`, and the plan prints which orchestrator workflows to update. A Work item finishes under the declaration it started with (it stores its config version, architecture.md "State"), and a Result always names the hash of the schema it was produced under.
+* **Versioning.** A declaration is identified by the SHA-256 of its JCS form, never by a counter: policy versions are compared by content hash, so a restore that rewinds a counter cannot make two declarations share an identity. `pukumahi deploy --plan` classifies a change against the declaration now in force: *additive* (a new optional property, a widened enum) or *breaking* (anything else). A breaking change needs `--accept-breaking-result-change`, and the plan prints which orchestrator workflows to update. A Work item finishes under the declaration it started with (it stores its config version, architecture.md "State"), and a Result always names the hash of the schema it was produced under.
 * **Discovery.** `GET /v1/result-schema` (intake listener, any credential of the agent) returns the envelope version, the current fields schema with its hash, and the hashes of the previous declarations still in flight. Orchestrator authors generate validation from it.
-* **Envelope compatibility.** A callback pins `result_schema: 1`. A future `ao.result/2` is served only to callbacks that opt in, and `/1` stays available for one deprecation window.
+* **Envelope compatibility.** A callback pins `result_schema: 1`. A future `pukumahi.result/2` is served only to callbacks that opt in, and `/1` stays available for one deprecation window.
 
 An agent with no `result:` block still produces valid Results: `fields` is `{}`, the Outcome and summary come from the Run's existing Outcome mechanism, and `fields_schema.sha256` is the hash of the empty declaration.
 
@@ -404,7 +404,7 @@ If the agent reports `outcome: failed`, the Work item is `failed` with reason `a
 ### 3.5 Data model and the terminal transaction
 
 ```text
-correlations(correlation_hash PK, work_item_id, result_id NULL, submitter_id, fingerprint,      -- submitter_id: the service principal, or the operator principal for ao run; never a credential ID
+correlations(correlation_hash PK, work_item_id, result_id NULL, submitter_id, fingerprint,      -- submitter_id: the service principal, or the operator principal for pukumahi run; never a credential ID
              status NULL, outcome_type NULL, completed_at NULL, created_at, retired_at NULL)
 results(result_id PK, work_item_id UNIQUE, correlation_hash UNIQUE NULL, result_seq UNIQUE, generation,
         schema_ver, fields_schema_sha256, status, outcome_type, outcome_reason, input_erased bool NULL, fields jsonb NULL,
@@ -429,14 +429,14 @@ INSERT INTO deliveries (kind, ...) SELECT 'result', ... FROM bound_callbacks(...
 
 The transaction takes the `result_counter` row last, after `agent_state` and the item's `work_items` row, in the global lock order owned by [execution.md §3.4](execution.md#34-fencing); at about 500 Results a day the serialisation on that row costs nothing. Work-item delivery is at least once (ADR-0007), but a Run resumed after a crash writes this transaction at most once, because the unique constraints reject a second.
 
-Erasure of a Result runs one transaction of the same shape: it takes the next `result_seq` for the erased row and inserts an `ao.result.erased` row of kind `result` for each bound results callback ([§3.7](#37-retention-tombstones-and-erasure)).
+Erasure of a Result runs one transaction of the same shape: it takes the next `result_seq` for the erased row and inserts an `pukumahi.result.erased` row of kind `result` for each bound results callback ([§3.7](#37-retention-tombstones-and-erasure)).
 
 ### 3.6 Special terminal paths
 
 | Path | Result |
 |---|---|
 | Quiet success | `succeeded` / `nothing_to_report`, delivered |
-| Run crashes, then `crash_limit` | An uncorrelated item fails as in execution.md §5.2. A correlated item lands `blocked(poison_review)` and gets its Result only when the operator abandons it (`operator_abandoned`), releases it and it finishes, or an erasure hold ends it (`erased`); `blocked_result_timeout` only notifies ([§3.1](#31-one-result-per-work-item)). `ao work retry` is therefore refused on a correlated item that already has a Result (R6) |
+| Run crashes, then `crash_limit` | An uncorrelated item fails as in execution.md §5.2. A correlated item lands `blocked(poison_review)` and gets its Result only when the operator abandons it (`operator_abandoned`), releases it and it finishes, or an erasure hold ends it (`erased`); `blocked_result_timeout` only notifies ([§3.1](#31-one-result-per-work-item)). `pukumahi work retry` is therefore refused on a correlated item that already has a Result (R6) |
 | Queue TTL | `expired` / `ttl`, created by the data service's expiry |
 | Cancel | `cancelled`; no `fields` |
 | Restore | Every item that had started is `blocked(restore_review)` (queued items stay queued) and follows the blocked rule of §3.1 |
@@ -447,9 +447,9 @@ Erasure of a Result runs one transaction of the same shape: it takes the next `r
 ### 3.7 Retention, tombstones and erasure
 
 * **Results and deliveries** follow Work-item retention (90 days, data-store requirements §7). **Tombstones** in `correlations` are permanent and tiny (a keyed hash, a status, two timestamps, an ID): about 180,000 rows a year at 500 a day.
-* **Erasure produces the erased form.** The `results` row keeps `result_id`, `correlation_hash` (the keyed hash of the correlation ID; the plain ID is not kept), `status`, `generation`, the schema version and `erased_at`; `fields`, `summary`, `outcome`, `client_context`, `usage` and artefact references are removed, artefact blobs are deleted, and `attached` Trigger parts and the delivery rows' `last_error` are removed with them. In the same transaction the erased row takes a new `result_seq` from the agent's counter, so incremental listing revisits it, and its ETag changes; an `ao.result.erased` delivery, with its own event ID and carrying `result_id` and the new `result_seq`, is inserted for each bound results callback. `GET /v1/results/{cid}`, the list endpoint and a replay serve the erased form of [§3.2](#32-envelope); the correlation binding is intact, so R1 and R4 still hold. `deliveries` rows store no payload: a replay re-renders from `results`, so redaction takes effect on replay.
+* **Erasure produces the erased form.** The `results` row keeps `result_id`, `correlation_hash` (the keyed hash of the correlation ID; the plain ID is not kept), `status`, `generation`, the schema version and `erased_at`; `fields`, `summary`, `outcome`, `client_context`, `usage` and artefact references are removed, artefact blobs are deleted, and `attached` Trigger parts and the delivery rows' `last_error` are removed with them. In the same transaction the erased row takes a new `result_seq` from the agent's counter, so incremental listing revisits it, and its ETag changes; an `pukumahi.result.erased` delivery, with its own event ID and carrying `result_id` and the new `result_seq`, is inserted for each bound results callback. `GET /v1/results/{cid}`, the list endpoint and a replay serve the erased form of [§3.2](#32-envelope); the correlation binding is intact, so R1 and R4 still hold. `deliveries` rows store no payload: a replay re-renders from `results`, so redaction takes effect on replay.
 * **Across agents** the erasure protocol of [data-platform.md §6](data-platform.md#6-erasure-inside-the-platform) is the only cascade; there is none through the orchestrator.
-* **Outside the guarantee:** whatever the orchestrator copied (its execution data, its logs). Receivers learn of an erasure from the `ao.result.erased` event and from the erased form on list and replay, and erase their own copies ([§16](#16-open)); the operator alert event of an erasure reaches them through the `events` callbacks and carries no subject and no content.
+* **Outside the guarantee:** whatever the orchestrator copied (its execution data, its logs). Receivers learn of an erasure from the `pukumahi.result.erased` event and from the erased form on list and replay, and erase their own copies ([§16](#16-open)); the operator alert event of an erasure reaches them through the `events` callbacks and carries no subject and no content.
 
 ---
 
@@ -459,55 +459,55 @@ From M2. In M1 the orchestrator reads the Result by `GET` ([§4.6](#46-replay-lo
 
 ### 4.1 Callbacks
 
-A **callback** is registered by the operator in `grants.yaml` ([§8.3](#83-grantsyaml)), never by a Trigger and never by a service credential, so a compromised or injected submitter cannot send results anywhere new. A Trigger names a callback by `id` only; it never supplies a URL. Each callback's URL must also fall under a destination entry with `role: outcome_callback` in the agent's egress config, so the broker authorises the post ([trust-and-egress.md §2.7](trust-and-egress.md#27-result-and-event-deliveries)); `ao deploy` refuses a callback without one. Callbacks are loaded per agent into the agent's database at deploy ([§3.5](#35-data-model-and-the-terminal-transaction)) as rows keyed by `callback_id` with an `enabled` flag: a restore or an import clears it and registration sets it ([data-platform.md §1.4](data-platform.md#deploy-loaded-state)). The paused state and the pending deliveries stay on the row, and a pending delivery resumes when the callback is enabled again. Two kinds share the transport:
+A **callback** is registered by the operator in `grants.yaml` ([§8.3](#83-grantsyaml)), never by a Trigger and never by a service credential, so a compromised or injected submitter cannot send results anywhere new. A Trigger names a callback by `id` only; it never supplies a URL. Each callback's URL must also fall under a destination entry with `role: outcome_callback` in the agent's egress config, so the broker authorises the post ([trust-and-egress.md §2.7](trust-and-egress.md#27-result-and-event-deliveries)); `pukumahi deploy` refuses a callback without one. Callbacks are loaded per agent into the agent's database at deploy ([§3.5](#35-data-model-and-the-terminal-transaction)) as rows keyed by `callback_id` with an `enabled` flag: a restore or an import clears it and registration sets it ([data-platform.md §1.4](data-platform.md#deploy-loaded-state)). The paused state and the pending deliveries stay on the row, and a pending delivery resumes when the callback is enabled again. Two kinds share the transport:
 
 | Kind | Receives |
 |---|---|
-| `results` | `ao.result.final` (the Result, or its erased form), `ao.result.erased` ([§3.7](#37-retention-tombstones-and-erasure)) and the non-terminal `ao.work.blocked` ([§3.1](#31-one-result-per-work-item)); never suppressed (R3) |
-| `events` | `ao.human_request.opened`, `ao.human_request.resolved`, and operator alerts; never digested or suppressed ([§9.6](#96-events-and-inbox)) |
+| `results` | `pukumahi.result.final` (the Result, or its erased form), `pukumahi.result.erased` ([§3.7](#37-retention-tombstones-and-erasure)) and the non-terminal `pukumahi.work.blocked` ([§3.1](#31-one-result-per-work-item)); never suppressed (R3) |
+| `events` | `pukumahi.human_request.opened`, `pukumahi.human_request.resolved`, and operator alerts; never digested or suppressed ([§9.6](#96-events-and-inbox)) |
 
 ### 4.2 Event envelope and headers
 
 ```http
-POST /webhook/ao-results HTTP/1.1
+POST /webhook/pukumahi-results HTTP/1.1
 Content-Type: application/json
-User-Agent: ao-delivery/1
+User-Agent: pukumahi-delivery/1
 webhook-id: dlv_2H8F
 webhook-timestamp: 1765793273
 webhook-signature: v1,K5oZfzN95Z9UVu1EsfQmfVNQhnkZ2pj9o9NDN/H/pI4=
-ao-event: ao.result.final
-ao-idempotency-key: issue-482:code:1
+pukumahi-event: pukumahi.result.final
+pukumahi-idempotency-key: issue-482:code:1
 ```
 
 ```json
 {
-  "schema": "ao.event/1",
-  "type": "ao.result.final",
+  "schema": "pukumahi.event/1",
+  "type": "pukumahi.result.final",
   "delivery": { "delivery_id": "dlv_2H8F", "attempt": 3, "sent_at": "2026-12-15T10:08:41Z", "replay": false },
   "agent": "coder",
   "data": { "…": "the Result envelope of §3.2" }
 }
 ```
 
-* `webhook-id` is the **delivery ID**: constant across the retries of one delivery. `ao-idempotency-key` is the **correlation ID**: constant across every delivery and replay of the Result; on an erased form it carries the correlation hash instead ([§3.2](#32-envelope)).
+* `webhook-id` is the **delivery ID**: constant across the retries of one delivery. `pukumahi-idempotency-key` is the **correlation ID**: constant across every delivery and replay of the Result; on an erased form it carries the correlation hash instead ([§3.2](#32-envelope)).
 * The body is serialised once per attempt and signed as sent. `attempt` and `sent_at` change per attempt; the Result inside is identical, including `result_id`.
-* `ao.ping` (a signed no-content event) is sent by `ao callbacks test`.
+* `pukumahi.ping` (a signed no-content event) is sent by `pukumahi callbacks test`.
 
 ### 4.3 Signing and verification
 
-**Scheme: Standard Webhooks `v1`** (HMAC-SHA256). The signed content is `webhook-id.webhook-timestamp.body`; the signature is `base64(HMAC-SHA256(key, content))`; the key is the base64-decoded bytes of the callback secret `whsec_…` (24 to 64 random bytes, generated by `ao callbacks create`, shown once). The header carries a space-separated list of signatures, which gives zero-downtime rotation: during a rotation overlap the delivery module signs with both the new and the old key. This signs the metadata as well as the body. Receivers verify this scheme directly; there is no second signature header.
+**Scheme: Standard Webhooks `v1`** (HMAC-SHA256). The signed content is `webhook-id.webhook-timestamp.body`; the signature is `base64(HMAC-SHA256(key, content))`; the key is the base64-decoded bytes of the callback secret `whsec_…` (24 to 64 random bytes, generated by `pukumahi callbacks create`, shown once). The header carries a space-separated list of signatures, which gives zero-downtime rotation: during a rotation overlap the delivery module signs with both the new and the old key. This signs the metadata as well as the body. Receivers verify this scheme directly; there is no second signature header.
 
 **Receiver checklist** (the contract a consumer must meet):
 
 1. Read the **raw body**; do not re-serialise before verifying.
 2. Recompute the signature with a constant-time comparison; accept if any signature in the header matches any secret you hold.
 3. Reject if `|now − webhook-timestamp|` exceeds 5 minutes (replay window; clocks must be within it).
-4. **Admit by sequence.** Keep a permanent record per `(agent, result_id)` of the highest `result_seq` seen, independent of inbox payloads. An `ao.result.final` or `ao.result.erased` delivery whose `result_seq` is not higher than the record is discarded (answer `2xx`): it is a duplicate, a replay, or an older full Result overtaken by its tombstone. Otherwise raise the record and write a `pending` inbox entry in one atomic step. Every other event type is deduplicated by `webhook-id`. A different `result_id` for a known correlation ID is expected after a restore or import: accept it only when its `generation` differs from the generation of the Result you hold for that correlation ID. With the same generation it is a bug: alert, do not process.
+4. **Admit by sequence.** Keep a permanent record per `(agent, result_id)` of the highest `result_seq` seen, independent of inbox payloads. An `pukumahi.result.final` or `pukumahi.result.erased` delivery whose `result_seq` is not higher than the record is discarded (answer `2xx`): it is a duplicate, a replay, or an older full Result overtaken by its tombstone. Otherwise raise the record and write a `pending` inbox entry in one atomic step. Every other event type is deduplicated by `webhook-id`. A different `result_id` for a known correlation ID is expected after a restore or import: accept it only when its `generation` differs from the generation of the Result you hold for that correlation ID. With the same generation it is a bug: alert, do not process.
 5. Return `2xx` only after the inbox entry is durable.
 6. Process from the inbox; mark the entry `processed` once the next step is durable. There is no acknowledgement call ([§4.5](#45-completion-and-missed-deliveries)).
-7. An event whose Result is in the erased form, and every `ao.result.erased` event, is a tombstone: stop using the earlier content and delete your copy, including the payload of a `pending` inbox entry. Keep the per-`result_id` record, which holds no content: it is what discards an older full delivery that arrives later.
+7. An event whose Result is in the erased form, and every `pukumahi.result.erased` event, is a tombstone: stop using the earlier content and delete your copy, including the payload of a `pending` inbox entry. Keep the per-`result_id` record, which holds no content: it is what discards an older full delivery that arrives later.
 
-**Rotation.** `ao callbacks rotate <id>` creates a second secret; for `overlap` (default 24 h) the delivery module signs with both; then the old one retires. A receiver that can hold only one secret gets 401s from its own verifier when it switches; the retry schedule ([§4.4](#44-attempts-schedule-and-status-handling)) absorbs this, so nothing is lost, and the operator sees the 401 alert of §4.4.
+**Rotation.** `pukumahi callbacks rotate <id>` creates a second secret; for `overlap` (default 24 h) the delivery module signs with both; then the old one retires. A receiver that can hold only one secret gets 401s from its own verifier when it switches; the retry schedule ([§4.4](#44-attempts-schedule-and-status-handling)) absorbs this, so nothing is lost, and the operator sees the 401 alert of §4.4.
 
 ### 4.4 Attempts, schedule and status handling
 
@@ -523,7 +523,7 @@ Each delay gets ±20% jitter. The window is 72 h from the first attempt (`retry.
 |---|---|
 | `2xx` | Delivered: the delivery is complete |
 | `3xx` | Failure. Redirects are not followed; fix the registered URL |
-| `410 Gone` | The receiver no longer wants this callback: the callback is paused, an operator alert is raised, the delivery waits (`paused`) for `ao callbacks resume` |
+| `410 Gone` | The receiver no longer wants this callback: the callback is paused, an operator alert is raised, the delivery waits (`paused`) for `pukumahi callbacks resume` |
 | `429`, `502`, `503`, `504` | Failure; `Retry-After` honoured; the callback's `max_in_flight` is halved for 10 minutes |
 | `401`, `403` | Failure; after 3 consecutive across any results, an operator alert names the callback (secret rotation or a misconfigured verifier is the usual cause) |
 | other `4xx`, `5xx`, timeout, connection error | Failure on the schedule |
@@ -538,8 +538,8 @@ stateDiagram-v2
     in_flight --> pending: failure, next attempt scheduled
     in_flight --> exhausted: window ended
     in_flight --> paused: 410 or circuit breaker
-    paused --> pending: ao callbacks resume
-    exhausted --> pending: ao results replay (a new delivery)
+    paused --> pending: pukumahi callbacks resume
+    exhausted --> pending: pukumahi results replay (a new delivery)
     delivered --> [*]
 ```
 
@@ -559,13 +559,13 @@ Authorization: Bearer <service credential>
 | Response | Meaning |
 |---|---|
 | `200` | The Result envelope (final or erased form), plus from M2 `delivery: {state, attempts, delivered_at}`. `ETag` is `"<result_id>-<result_seq>"`, so it changes when the Result is erased; `If-None-Match` is supported |
-| `202` with `Retry-After: 5` | Not yet terminal: `{"schema": "ao.result.pending/1", "state": "queued/running/parked/resumable/blocked/cancelling", "waiting_on": {"kind": "approval/question", "request_id": "hr_8F2K", "expires_at": "…"}, "blocked": {"reason": "poison_review", "since": "…"}, "accepted_at": "…"}`. `waiting_on` and `blocked` carry identifiers, reasons and times only, never content. An orchestrator uses it to tell a slow Run from a stuck one |
+| `202` with `Retry-After: 5` | Not yet terminal: `{"schema": "pukumahi.result.pending/1", "state": "queued/running/parked/resumable/blocked/cancelling", "waiting_on": {"kind": "approval/question", "request_id": "hr_8F2K", "expires_at": "…"}, "blocked": {"reason": "poison_review", "since": "…"}, "accepted_at": "…"}`. `waiting_on` and `blocked` carry identifiers, reasons and times only, never content. An orchestrator uses it to tell a slow Run from a stuck one |
 | `404` | Unknown to this principal. A credential with `results.read:own` cannot probe other principals' IDs |
 | `410 correlation-retired` | Purged; the body keeps status, Outcome type and `completed_at` |
 
 * **List and reconcile.** `GET /v1/results?after=<generation>:<seq>&limit=100` returns `{generation, results[], next}` with Results in `result_seq` order; `next` is the cursor to pass back. `result_seq` increases with commit order. A Result keeps its position until it is erased, when it takes a new, later one, so an orchestrator that was down or lost callbacks catches up by reading from its last cursor and sees the erased form too. With no `after`, the read starts at the beginning of the current generation. Poll no faster than every 5 s; there is a rate limit of 2 per second per credential.
-* **Cursors are generation-aware.** The `generation` is an opaque random token (128 bits, base32), one per agent, stored in `ao_control`. It is minted when a restore is detected and on every per-agent import ([data-platform.md §5.3](data-platform.md#53-restore-procedure-fleet-to-a-point-in-time) and [§5.7](data-platform.md#57-restoring-one-agent-logical-export-and-import) own the procedures). A Postgres major upgrade moves no data back in time and keeps the generation and every cursor ([§5.10](data-platform.md#510-postgres-major-upgrade)). Restore detection compares the Postgres timeline with `platform_state` inside the data service; the timeline never appears on the wire. A restore or an import rolls `result_seq` back or replaces the data, so the same `seq` can later name a different Result; the token tells them apart, and clients compare it only for equality. A cursor whose generation differs from the current one gets `409 cursor_generation_stale` with the current generation; the client re-reads the current generation from the start and deduplicates by `result_id`. Each Result carries the generation it was created in, which lets a receiver tell a replacement Result from a conflict ([§4.3](#43-signing-and-verification)).
-* **Replay** (M2). `ao results replay <correlation-id> [--callback <id>]` (role `admin`) creates a **new delivery** (new `delivery_id`, same `result_id`, `replay: true`, `replayed_by` recorded) of the stored Result, or of its erased form, to the callback. Bulk: `--state exhausted --since 2026-12-14`. Replay is never automatic. Receivers deduplicate on `(agent, result_id)`, so a replay of a handled Result is harmless.
+* **Cursors are generation-aware.** The `generation` is an opaque random token (128 bits, base32), one per agent, stored in `pukumahi_control`. It is minted when a restore is detected and on every per-agent import ([data-platform.md §5.3](data-platform.md#53-restore-procedure-fleet-to-a-point-in-time) and [§5.7](data-platform.md#57-restoring-one-agent-logical-export-and-import) own the procedures). A Postgres major upgrade moves no data back in time and keeps the generation and every cursor ([§5.10](data-platform.md#510-postgres-major-upgrade)). Restore detection compares the Postgres timeline with `platform_state` inside the data service; the timeline never appears on the wire. A restore or an import rolls `result_seq` back or replaces the data, so the same `seq` can later name a different Result; the token tells them apart, and clients compare it only for equality. A cursor whose generation differs from the current one gets `409 cursor_generation_stale` with the current generation; the client re-reads the current generation from the start and deduplicates by `result_id`. Each Result carries the generation it was created in, which lets a receiver tell a replacement Result from a conflict ([§4.3](#43-signing-and-verification)).
+* **Replay** (M2). `pukumahi results replay <correlation-id> [--callback <id>]` (role `admin`) creates a **new delivery** (new `delivery_id`, same `result_id`, `replay: true`, `replayed_by` recorded) of the stored Result, or of its erased form, to the callback. Bulk: `--state exhausted --since 2026-12-14`. Replay is never automatic. Receivers deduplicate on `(agent, result_id)`, so a replay of a handled Result is harmless.
 * **Lookup after a lost callback** is the same `GET`; every fact in a callback is available there.
 
 ### 4.7 Ordering and concurrency
@@ -588,9 +588,9 @@ The data service never withdraws or rewrites a delivered Result except by erasur
 
 ### 4.9 Destination safety and failure notification
 
-* **SSRF.** [Standard Webhooks](https://github.com/standard-webhooks/standard-webhooks/blob/main/spec/standard-webhooks.md) names webhooks as especially exposed to server-side request forgery. Callback URLs are operator-registered and https only (an `http` upstream is accepted only where the operator declares that host record, and `ao deploy --plan` flags it). The delivery module connects only through the **broker**, only to a host record the operator declared in the egress config, so a Trigger cannot point a delivery at a new host. The broker resolves the host at connect time and refuses link-local and cloud-metadata addresses always; private and loopback addresses are reachable only because an operator declared the host (an in-cluster n8n is private). It never follows redirects.
+* **SSRF.** [Standard Webhooks](https://github.com/standard-webhooks/standard-webhooks/blob/main/spec/standard-webhooks.md) names webhooks as especially exposed to server-side request forgery. Callback URLs are operator-registered and https only (an `http` upstream is accepted only where the operator declares that host record, and `pukumahi deploy --plan` flags it). The delivery module connects only through the **broker**, only to a host record the operator declared in the egress config, so a Trigger cannot point a delivery at a new host. The broker resolves the host at connect time and refuses link-local and cloud-metadata addresses always; private and loopback addresses are reachable only because an operator declared the host (an in-cluster n8n is private). It never follows redirects.
 * **Failure notification** is not a callback: an exhausted delivery or a paused callback becomes an `alert` event to the operators through the `events` callbacks (the same path as operations.md's `AoHumanRequestExpiredDeny`).
-* **Metrics.** `ao_deliveries_total{callback,event,result}`, `ao_delivery_attempts` (histogram), `ao_delivery_oldest_pending_age_seconds{callback}`, `ao_callback_state{callback,state}`. Alert examples: oldest pending delivery older than 15 min; any `exhausted`; a callback paused more than 30 min.
+* **Metrics.** `pukumahi_deliveries_total{callback,event,result}`, `pukumahi_delivery_attempts` (histogram), `pukumahi_delivery_oldest_pending_age_seconds{callback}`, `pukumahi_callback_state{callback,state}`. Alert examples: oldest pending delivery older than 15 min; any `exhausted`; a callback paused more than 30 min.
 
 ---
 
@@ -619,14 +619,14 @@ A Work item's trust is stamped at ingress by the data service from the authentic
 * **Orchestrators are `external`.** A `service` credential has a fixed ceiling of `external`; no field raises it ([§1.2](#12-credential-kinds)). Everything an orchestrator submits is `external` whatever it is, and everything a Run writes, its Result included, is `external` ([trust-and-egress.md §1.4](trust-and-egress.md#14-run-writes-are-external)). That does not block the work: trust gates sinks, not Runs ([ADR-0016](../adr/0016-trust-gates-sinks-provenance-on-every-entry.md)). Every credentialed effect of such a Run, as of any Run, asks a person unless an operator has listed it in the destination's `auto_effects` ([trust-and-egress.md §2.5](trust-and-egress.md#25-the-decision-table)).
 * **Handoffs are ordinary content.** The orchestrator copies what the next agent needs: a Result's `fields` and `summary` as a `json` or `text` part, an artefact as a `blob` part ([§7.4](#74-worked-example-coding--review--security-n8n)). It arrives as `external` content, like an issue body, and the receiving agent treats it as data.
 * **The receiver stamps by its own credential.** B's Work item is stamped by the credential that submitted it; Memory and the sink policy use that stamp exactly as for any Work item ([ADR-0016](../adr/0016-trust-gates-sinks-provenance-on-every-entry.md)).
-* **Only a person raises trust.** A Trigger submitted with an operator token (`ao run`) is stamped `operator`; that is the only route to a stamp above `external`.
+* **Only a person raises trust.** A Trigger submitted with an operator token (`pukumahi run`) is stamped `operator`; that is the only route to a stamp above `external`.
 * **Worked examples.**
 
 | Case | Parts | Ceiling | Result |
 |---|---|---|---|
 | Default n8n, forwards coder's `fields` and `summary` | `json` | external | `external` |
 | n8n moves an artefact | `blob` | external | `external` |
-| `ao run` by an operator token | text | operator | `operator` |
+| `pukumahi run` by an operator token | text | operator | `operator` |
 
 ---
 
@@ -641,7 +641,7 @@ All from the vendors' documentation; links in [§15](#15-external-facts-relied-o
 | Capability | n8n | Kestra |
 |---|---|---|
 | Receive a webhook | Webhook node: methods incl. POST; auth **Basic, Header, JWT** or n8n user OAuth2; **Raw Body** option; IP allowlist; "Respond" immediately, when the last node finishes, or from a **Respond to Webhook** node; default payload cap 16 MB | Webhook trigger: GET, POST, PUT; URL carries a secret `key`; `fetchType` FETCH, STORE or NONE; no execution is created if a `when` filter or signature check fails |
-| Verify a signature | No built-in HMAC verification of incoming webhooks in the documented auth methods **[INFERENCE from the documented list]**; the **Crypto** node has an **Hmac** action; a **Code** node can run the check where the instance allows Node's `crypto` module or the `standardwebhooks` library **[INFERENCE]** | `signature:` on the trigger: HMAC-SHA1, -SHA256 or -SHA512 over the **raw body**, hex digest only. It does not match Standard Webhooks (base64 over `id.timestamp.body`), so Kestra's built-in check cannot verify an `ao` callback |
+| Verify a signature | No built-in HMAC verification of incoming webhooks in the documented auth methods **[INFERENCE from the documented list]**; the **Crypto** node has an **Hmac** action; a **Code** node can run the check where the instance allows Node's `crypto` module or the `standardwebhooks` library **[INFERENCE]** | `signature:` on the trigger: HMAC-SHA1, -SHA256 or -SHA512 over the **raw body**, hex digest only. It does not match Standard Webhooks (base64 over `id.timestamp.body`), so Kestra's built-in check cannot verify an `pukumahi` callback |
 | Correlation | n/a | `system.correlationId` is set at execution creation, **Enterprise and Cloud only**; for webhook flows a custom label is the documented workaround, and its duplicate check "is not atomic" |
 
 Consequences for the design:
@@ -659,7 +659,7 @@ Consequences for the design:
 | O3 | Verify the Standard Webhooks signature and timestamp on every callback; keep a permanent record of the highest `result_seq` seen per `(agent, result_id)` and discard a delivery that is not higher; write admitted events to a durable inbox before answering `2xx`. A different `result_id` for a known correlation ID is accepted only under the generation rule of [§4.3](#43-signing-and-verification) |
 | O4 | Process from the inbox. Mark an entry `processed` only after the next-step submission is durable (accepted by the data service) |
 | O5 | On start-up and on a schedule, resume `pending` inbox entries and reconcile with `GET /v1/results?after=<generation>:<seq>`, handling `cursor_generation_stale`. A `2xx` completes a delivery, so these two steps are what find an event that was lost or half-processed |
-| O6 | Never treat a missing callback as failure: `GET` before giving up, and use `cancel` before replacing. Treat `ao.work.blocked` as "waiting on an operator", not as failure |
+| O6 | Never treat a missing callback as failure: `GET` before giving up, and use `cancel` before replacing. Treat `pukumahi.work.blocked` as "waiting on an operator", not as failure |
 | O7 | Forward agent output between agents as ordinary content (a `json`, `text` or `blob` part); it arrives as `external`. Never template it into code or into another model's instruction |
 | O8 | A Work item that ended `erased` is retried at once, under a new correlation ID, unless its Result carries `input_erased` (the item's own payload was erased, so resubmitting it would bring the subject back). The held agent queues the retry, and a later pass of the same erasure may cancel it again, which is another `erased` Result to retry under the same rule |
 
@@ -667,7 +667,7 @@ Consequences for the design:
 
 One small workflow **submits**; one **results router** receives every Result and decides the next step. No execution waits, so nothing holds a resume URL, nothing times out, and the router restarts safely. State lives in the correlation ID and in the router's inbox.
 
-**The inbox.** A durable table with one row per `(agent, result_id)`: `highest_seq`, `state` (`pending` or `processed`) and the event payload. On a callback the router verifies, then applies one atomic upsert that takes effect only when the delivery's `result_seq` is higher than `highest_seq` (otherwise it discards the delivery), sets `pending`, and answers `2xx`. An erased form or `ao.result.erased` event deletes the payload, keeps the row and marks it `processed`; the row is never deleted. The router then processes the entry: it computes the next step from `agent`, `status`, `fields` and the step in the correlation ID, submits the next Trigger under a **deterministic correlation ID** (so a repeated submission is a harmless `200`), and marks the entry `processed`. On start and on a schedule it resumes every `pending` entry and reads the list endpoint from its last cursor, so a crash between any two steps repeats work that is safe to repeat, and an event that never arrived is found. Side effects the router performs itself (a comment on an issue) must be idempotent or keyed the same way.
+**The inbox.** A durable table with one row per `(agent, result_id)`: `highest_seq`, `state` (`pending` or `processed`) and the event payload. On a callback the router verifies, then applies one atomic upsert that takes effect only when the delivery's `result_seq` is higher than `highest_seq` (otherwise it discards the delivery), sets `pending`, and answers `2xx`. An erased form or `pukumahi.result.erased` event deletes the payload, keeps the row and marks it `processed`; the row is never deleted. The router then processes the entry: it computes the next step from `agent`, `status`, `fields` and the step in the correlation ID, submits the next Trigger under a **deterministic correlation ID** (so a repeated submission is a harmless `200`), and marks the entry `processed`. On start and on a schedule it resumes every `pending` entry and reads the list endpoint from its last cursor, so a crash between any two steps repeats work that is safe to repeat, and an event that never arrived is found. Side effects the router performs itself (a comment on an issue) must be idempotent or keyed the same way.
 
 ```mermaid
 sequenceDiagram
@@ -706,9 +706,9 @@ Three agents, each with its own `service` credential, all bound to the one resul
 
 | Workflow | Nodes | Purpose |
 |---|---|---|
-| `ao-submit-code` | GitHub Trigger (issue labelled `ao:build`) → Set (`cid = issue-{n}:code:1`) → HTTP Request `POST /v1/triggers` on the `coder` credential (Header Auth; retry on failure honouring `Retry-After`) | Starts the chain |
-| `ao-results` | Webhook (POST `ao-results`; Header Auth; **Raw Body** on; Respond: *Using Respond to Webhook*) → Code (verify the Standard Webhooks signature over `webhook-id.webhook-timestamp.body` and the 5-minute window) → IF valid → inbox insert-if-absent `(agent, result_id)` → Respond to Webhook `200` → Execute the router step | Receives and records |
-| `ao-router-step` | Read a `pending` inbox entry → Switch → next-step HTTP Requests → mark `processed` | Decides and acts; also run on start and on a schedule over every `pending` entry, with a `GET /v1/results?after=` reconcile |
+| `pukumahi-submit-code` | GitHub Trigger (issue labelled `pukumahi:build`) → Set (`cid = issue-{n}:code:1`) → HTTP Request `POST /v1/triggers` on the `coder` credential (Header Auth; retry on failure honouring `Retry-After`) | Starts the chain |
+| `pukumahi-results` | Webhook (POST `pukumahi-results`; Header Auth; **Raw Body** on; Respond: *Using Respond to Webhook*) → Code (verify the Standard Webhooks signature over `webhook-id.webhook-timestamp.body` and the 5-minute window) → IF valid → inbox insert-if-absent `(agent, result_id)` → Respond to Webhook `200` → Execute the router step | Receives and records |
+| `pukumahi-router-step` | Read a `pending` inbox entry → Switch → next-step HTTP Requests → mark `processed` | Decides and acts; also run on start and on a schedule over every `pending` entry, with a `GET /v1/results?after=` reconcile |
 
 The inbox is any store with an atomic insert-if-absent (n8n's own data store, Redis, a database node). Verifying before answering means a bad signature gets a `401` instead of a silent `200`.
 
@@ -732,7 +732,7 @@ Every branch ends by marking the inbox entry `processed` once its next step is d
 
 ```json
 {
-  "schema": "ao.trigger/1",
+  "schema": "pukumahi.trigger/1",
   "source": "n8n-factory",
   "correlation_id": "issue-482:review:1",
   "inputs": [
@@ -761,22 +761,22 @@ The router copies the coder Result's `fields` and `summary` from the callback in
 
 ### 8.1 Principals and tokens
 
-A **principal** is a person known to the operator API by a short name (`alice`). Principals and their roles are created and changed with the `ao operator` commands, which need the `admin` role ([operations.md §3.6a](operations.md#36a-operator-principals-and-service-credentials)):
+A **principal** is a person known to the operator API by a short name (`alice`). Principals and their roles are created and changed with the `pukumahi operator` commands, which need the `admin` role ([operations.md §3.6a](operations.md#36a-operator-principals-and-service-credentials)):
 
 Operators prove who they are with an **Ed25519 key pair**; no secret that could authenticate an operator is stored on the server. The principal and key records are one schema, in [data-platform.md §4.2](data-platform.md#42-principals-and-credentials).
 
-* **Key pair.** `ao keygen` creates an Ed25519 key pair on the operator's own machine. The private key stays in the OS keychain (else a `0600` file) and is never sent anywhere; the command prints the public key and its key ID.
-* **Registering a key.** An `admin` registers the public key with the principal. `ao operator add --name alice --public-key alice.pub --role approver --agent coder` creates a principal with its key and first grant; `ao operator key add --name alice --public-key FILE` registers a further key for an existing principal; `ao operator grant --name alice --role admin --agent '*'` adds or changes a grant (a role on one agent, several, or all). Every call is audited with the acting principal. A token that does not hold `admin` cannot change roles or keys, its own included, so a stolen non-admin token cannot grant itself rights.
-* **Sign-in (`ao login`).** The CLI obtains each 15-minute operator token by posting one signed assertion; there is no challenge and no round trip before it. The assertion is `{ao-login/1, platform_id, listener, key_id, issued_at, nonce}`, signed with the private key (`POST /v1/operator/login`). The data service accepts it when it names the service's own platform ID and listener, `issued_at` is within ±60 seconds of its clock (*proposal*), and a registered key of an active principal verifies the signature; it answers with the token ([operations.md §3.6](operations.md)). Nothing is stored: no row, no secret and no nonce list. The login route and `GET /v1/operator/platform` (which returns the platform ID and listener name for first-use pinning, and nothing else) are the only operator-listener routes that take no token. A bad, stale or misaddressed assertion is `401`, audited as `auth.denied`; an unknown key and a wrong signature get the same answer. Replay within the window is the documented residual: a captured assertion yields another token until it ages out. It is not a secret that outlives 60 seconds, and TLS, required across host boundaries, keeps it from observers.
-* **Pinning the platform ID.** The CLI pins the platform ID per server. On first use `ao login --server URL` reads the platform ID from the listener, prints it and asks the operator to confirm it against the ID the deployment distributed (or takes it from operator config); it then records the server and the ID. The CLI **refuses to pin a platform ID that is already pinned to another server**, and afterwards signs only an assertion naming the platform ID and listener pinned for that server. Because both are in the signed message, an assertion made for one platform does not verify on another, and a hostile server that relays another platform's ID gets no signature: either that ID is already pinned to the real server, or the operator sees an ID they do not recognise.
+* **Key pair.** `pukumahi keygen` creates an Ed25519 key pair on the operator's own machine. The private key stays in the OS keychain (else a `0600` file) and is never sent anywhere; the command prints the public key and its key ID.
+* **Registering a key.** An `admin` registers the public key with the principal. `pukumahi operator add --name alice --public-key alice.pub --role approver --agent coder` creates a principal with its key and first grant; `pukumahi operator key add --name alice --public-key FILE` registers a further key for an existing principal; `pukumahi operator grant --name alice --role admin --agent '*'` adds or changes a grant (a role on one agent, several, or all). Every call is audited with the acting principal. A token that does not hold `admin` cannot change roles or keys, its own included, so a stolen non-admin token cannot grant itself rights.
+* **Sign-in (`pukumahi login`).** The CLI obtains each 15-minute operator token by posting one signed assertion; there is no challenge and no round trip before it. The assertion is `{pukumahi-login/1, platform_id, listener, key_id, issued_at, nonce}`, signed with the private key (`POST /v1/operator/login`). The data service accepts it when it names the service's own platform ID and listener, `issued_at` is within ±60 seconds of its clock (*proposal*), and a registered key of an active principal verifies the signature; it answers with the token ([operations.md §3.6](operations.md)). Nothing is stored: no row, no secret and no nonce list. The login route and `GET /v1/operator/platform` (which returns the platform ID and listener name for first-use pinning, and nothing else) are the only operator-listener routes that take no token. A bad, stale or misaddressed assertion is `401`, audited as `auth.denied`; an unknown key and a wrong signature get the same answer. Replay within the window is the documented residual: a captured assertion yields another token until it ages out. It is not a secret that outlives 60 seconds, and TLS, required across host boundaries, keeps it from observers.
+* **Pinning the platform ID.** The CLI pins the platform ID per server. On first use `pukumahi login --server URL` reads the platform ID from the listener, prints it and asks the operator to confirm it against the ID the deployment distributed (or takes it from operator config); it then records the server and the ID. The CLI **refuses to pin a platform ID that is already pinned to another server**, and afterwards signs only an assertion naming the platform ID and listener pinned for that server. Because both are in the signed message, an assertion made for one platform does not verify on another, and a hostile server that relays another platform's ID gets no signature: either that ID is already pinned to the real server, or the operator sees an ID they do not recognise.
 * **Operator tokens** last 15 minutes and are not stored: the data service signs a token with the claims `sub` (the principal), `aud`, `jti`, `exp` and `kid` (the key ID it was issued for), the same list as [data-platform.md §4.2](data-platform.md#42-principals-and-credentials), and keeps no credential row. Every request checks the principal's state and roles and that key `kid` is still registered. There is no longer-lived operator token and no token list or revoke command; the CLI signs a new assertion when its token has expired.
-* **Removing access.** `ao operator key remove --name alice --key KEY_ID` removes one key: it can obtain no new token, and every token issued under it is refused on the next request, because each request checks that its `kid` is still registered. `ao operator disable --name alice` is the cut-off for the whole principal: the principal's state is checked on every request, so its outstanding tokens are refused on the next request and no new token is issued. A role change applies on the next request, because grants are evaluated per request. Key additions, role grants, key removal, disabling and role reduction are security records written to the ledger before the database commit; a restore applies them again, the latest record per key and per principal winning ([§10](#10-audit-model)).
-* **Recovery after losing a key.** An `admin` registers a new key for the principal (`ao operator key add`) and removes the lost one. If every admin key is lost, whoever operates the deployment runs `ao deploy --bootstrap-principal NAME --public-key FILE` again with host-level access to the platform; it registers a new key for that admin. There is no password reset and no emailed link.
-* **A key that may be stolen.** Removing the key refuses the tokens signed with it, but not a key or principal the thief registered while holding it. So the order is: an `admin` disables the principal (`ao operator disable`); the admin reviews every key and principal addition and role grant made since the exposure (`ao audit --principal NAME --since …`, [§10](#10-audit-model)) and removes what the principal's key added; only then does the person run `ao keygen` again and an admin registers the new key (`ao operator key add`, or `ao operator add` for a new principal where the old one stays disabled). The same order applies to a principal that was itself compromised. The agent-secret side is operations.md §3.8.
-* **Service credentials** belong to service principals. Each entry of `credentials:` in `grants.yaml` ([§8.3](#83-grantsyaml)) declares one service principal; an `admin` issues its credential (`ao credentials issue`), shown once and valid for 90 days. Credentials rotate at least that often, with overlap (operations.md §3.6): rotation issues a new credential for the same principal, so a rotation across a parked Run or a router restart changes no ownership. The issuing credential ID stays in audit.
-* **Bootstrap.** `ao deploy --bootstrap-principal alice --public-key alice.pub` creates the first principal, an `admin` on all agents, and registers its key; it issues no token, and alice signs in with `ao login`. Every later principal, key and role change is an `ao operator` call by an `admin`. `ao deploy` itself is run by an `admin` principal with their own key; there is no deploy credential, and unattended deploy from CI is [Later](#17-later).
+* **Removing access.** `pukumahi operator key remove --name alice --key KEY_ID` removes one key: it can obtain no new token, and every token issued under it is refused on the next request, because each request checks that its `kid` is still registered. `pukumahi operator disable --name alice` is the cut-off for the whole principal: the principal's state is checked on every request, so its outstanding tokens are refused on the next request and no new token is issued. A role change applies on the next request, because grants are evaluated per request. Key additions, role grants, key removal, disabling and role reduction are security records written to the ledger before the database commit; a restore applies them again, the latest record per key and per principal winning ([§10](#10-audit-model)).
+* **Recovery after losing a key.** An `admin` registers a new key for the principal (`pukumahi operator key add`) and removes the lost one. If every admin key is lost, whoever operates the deployment runs `pukumahi deploy --bootstrap-principal NAME --public-key FILE` again with host-level access to the platform; it registers a new key for that admin. There is no password reset and no emailed link.
+* **A key that may be stolen.** Removing the key refuses the tokens signed with it, but not a key or principal the thief registered while holding it. So the order is: an `admin` disables the principal (`pukumahi operator disable`); the admin reviews every key and principal addition and role grant made since the exposure (`pukumahi audit --principal NAME --since …`, [§10](#10-audit-model)) and removes what the principal's key added; only then does the person run `pukumahi keygen` again and an admin registers the new key (`pukumahi operator key add`, or `pukumahi operator add` for a new principal where the old one stays disabled). The same order applies to a principal that was itself compromised. The agent-secret side is operations.md §3.8.
+* **Service credentials** belong to service principals. Each entry of `credentials:` in `grants.yaml` ([§8.3](#83-grantsyaml)) declares one service principal; an `admin` issues its credential (`pukumahi credentials issue`), shown once and valid for 90 days. Credentials rotate at least that often, with overlap (operations.md §3.6): rotation issues a new credential for the same principal, so a rotation across a parked Run or a router restart changes no ownership. The issuing credential ID stays in audit.
+* **Bootstrap.** `pukumahi deploy --bootstrap-principal alice --public-key alice.pub` creates the first principal, an `admin` on all agents, and registers its key; it issues no token, and alice signs in with `pukumahi login`. Every later principal, key and role change is an `pukumahi operator` call by an `admin`. `pukumahi deploy` itself is run by an `admin` principal with their own key; there is no deploy credential, and unattended deploy from CI is [Later](#17-later).
 * **SSO** is [Later](#17-later): only the sign-in step changes (the signature check is replaced by identity-provider validation, producing the same operator token); roles, audit and everything below do not.
-* **Self-approval.** An operator may approve a request raised by work they submitted (an `ao run` Trigger, for example); the audit records both. There is no setting to forbid it: a second-person rule is the quorum approval of [§17](#17-later).
+* **Self-approval.** An operator may approve a request raised by work they submitted (an `pukumahi run` Trigger, for example); the audit records both. There is no setting to forbid it: a second-person rule is the quorum approval of [§17](#17-later).
 
 ### 8.2 Rights and roles
 
@@ -784,15 +784,15 @@ There are three fixed roles. There are no custom roles and no parameterised righ
 
 | Role | Rights |
 |---|---|
-| `viewer` | Read Work items, Results, artefacts and the data-service-rendered view of requests; the inbox; `ao inspect`, which is the path to Run content for people (telemetry carries references only; [operations.md §6.8](operations.md#68-inspecting-runs)); sign in with `ao login` |
-| `approver` | `viewer`, plus: decide `approval` requests with **allow once or deny**; answer any `question` for the agent (the answer is data and approves nothing); mark an Objective whose `done_when` is `human` complete with `ao objective complete` (M8) |
-| `admin` | `approver`, plus: choose **always allow** (when the request offers it; [trust-and-egress.md §3.9](trust-and-egress.md#39-allow-once-and-always-allow)); submit Triggers with `ao run`; the controls of execution.md §4.5, §6.7 (`cancel`, `unblock`, `retry`, `abandon`, `parked expire`) and `ao recovery review`; replay deliveries and manage callbacks; manage principals, keys and roles (`ao operator add|key|disable|grant`); read the audit log; Memory review and promotion; secrets and budget; erasure (`ao delete --subject`); and the platform rights of [data-platform.md §4.2](data-platform.md#42-principals-and-credentials) (backup, restore, export, recovery open, quotas, retirement, credential issuance), assigned for all agents when platform-wide |
+| `viewer` | Read Work items, Results, artefacts and the data-service-rendered view of requests; the inbox; `pukumahi inspect`, which is the path to Run content for people (telemetry carries references only; [operations.md §6.8](operations.md#68-inspecting-runs)); sign in with `pukumahi login` |
+| `approver` | `viewer`, plus: decide `approval` requests with **allow once or deny**; answer any `question` for the agent (the answer is data and approves nothing); mark an Objective whose `done_when` is `human` complete with `pukumahi objective complete` (M8) |
+| `admin` | `approver`, plus: choose **always allow** (when the request offers it; [trust-and-egress.md §3.9](trust-and-egress.md#39-allow-once-and-always-allow)); submit Triggers with `pukumahi run`; the controls of execution.md §4.5, §6.7 (`cancel`, `unblock`, `retry`, `abandon`, `parked expire`) and `pukumahi recovery review`; replay deliveries and manage callbacks; manage principals, keys and roles (`pukumahi operator add|key|disable|grant`); read the audit log; Memory review and promotion; secrets and budget; erasure (`pukumahi delete --subject`); and the platform rights of [data-platform.md §4.2](data-platform.md#42-principals-and-credentials) (backup, restore, export, recovery open, quotas, retirement, credential issuance), assigned for all agents when platform-wide |
 
 `service` credentials draw from a different, closed list ([§1.2](#12-credential-kinds)): `trigger.submit`, `blobs.upload`, `work.cancel_own`, `results.read:own` or `results.read:agent`, `artefacts.read`. It contains nothing that approves or answers.
 
 ### 8.3 `grants.yaml`
 
-One operator-owned file, mounted where only the operator tooling and the data service can read it (M-1 of technical-decisions.md). The runtime half (what each Harness may reach: Sessions, Memory scopes, blob areas) is owned by [data-platform.md](data-platform.md) and lives under the reserved key `runtime:`. The sections below are this document's. Principals and roles are not in the file: they are managed with `ao operator` ([§8.1](#81-principals-and-tokens)).
+One operator-owned file, mounted where only the operator tooling and the data service can read it (M-1 of technical-decisions.md). The runtime half (what each Harness may reach: Sessions, Memory scopes, blob areas) is owned by [data-platform.md](data-platform.md) and lives under the reserved key `runtime:`. The sections below are this document's. Principals and roles are not in the file: they are managed with `pukumahi operator` ([§8.1](#81-principals-and-tokens)).
 
 ```yaml
 version: 1
@@ -820,9 +820,9 @@ callbacks:                        # M2
   n8n-results:
     kind: results
     agents: [coder, reviewer, security]
-    url: https://n8n.internal.example/webhook/ao-results
+    url: https://n8n.internal.example/webhook/pukumahi-results
     # the URL falls under the agent's `role: outcome_callback` destination in egress.yaml; an in-cluster n8n is a private host the operator declared there
-    secret: { file: /run/secrets/ao_cb_n8n_results }       # whsec_… from `ao callbacks create`
+    secret: { file: /run/secrets/pukumahi_cb_n8n_results }       # whsec_… from `pukumahi callbacks create`
     header_credential: n8n-callback    # a broker record in egress.yaml (Header Auth on the n8n node)
     result_schema: 1
     timeout: 15s
@@ -831,12 +831,12 @@ callbacks:                        # M2
   n8n-events:                     # human-request events and operator alerts; the orchestrator may post a notice
     kind: events
     agents: [coder, reviewer, security]
-    url: https://n8n.internal.example/webhook/ao-events
+    url: https://n8n.internal.example/webhook/pukumahi-events
     events: [human_request.opened, human_request.resolved, alert]
-    secret: { file: /run/secrets/ao_cb_n8n_events }
+    secret: { file: /run/secrets/pukumahi_cb_n8n_events }
 ```
 
-### 8.4 Validation (`ao deploy`, `ao grants check`)
+### 8.4 Validation (`pukumahi deploy`, `pukumahi grants check`)
 
 | # | Rule |
 |---|---|
@@ -844,7 +844,7 @@ callbacks:                        # M2
 | V2 | Every callback is `https` (or an `http` upstream the operator declared in the egress config); its URL falls under an `outcome_callback` destination entry of every agent it lists ([trust-and-egress.md §2.7](trust-and-egress.md#27-result-and-event-deliveries)); callbacks are registered here by operators, never through a `service` credential |
 | V3 | The agents a credential or callback names exist; a credential's `callbacks` all list the credential's agent; `default_callback` is among them |
 | V4 | Secrets named by `secret` exist; `header_credential` names a broker record in the egress config; no two credentials or callbacks share a secret |
-| V5 | `ao deploy --plan` warns when an Effect class that an agent's policy gates (`ask` or `always`) has **no** principal holding `approver` or `admin` for the agent (requests of that class could only expire) |
+| V5 | `pukumahi deploy --plan` warns when an Effect class that an agent's policy gates (`ask` or `always`) has **no** principal holding `approver` or `admin` for the agent (requests of that class could only expire) |
 | V6 | An agent that can ask questions has at least one principal holding `approver` or `admin` for it (a question could otherwise only expire) |
 | V7 | The deploy records the file's hash and the diff in the audit log (`grants.deployed`) |
 
@@ -883,7 +883,7 @@ The glossary says a **Human request** is "a question or approval". They are two 
 |---|---|---|
 | Purpose | Gates one tool call whose Effect class policy says `ask` or `always`, or whose destination has no matching `auto_effects` entry | Clarification the agent needs to continue ("which environment?") |
 | Created by | The policy engine, in the park transaction (execution.md §6.2); one per gated call | The agent's `ask_user` tool, in a park transaction |
-| Answered by | A principal, with `ao approve` (allow once or deny; always allow for an `admin`) | Any principal holding `approver` or `admin` for the agent, with `ao answer` |
+| Answered by | A principal, with `pukumahi approve` (allow once or deny; always allow for an `admin`) | Any principal holding `approver` or `admin` for the agent, with `pukumahi answer` |
 | Endpoint | `POST …/requests/{id}/decision` with `decision: allow_once`, `always_allow` (admin) or `deny` | `POST …/requests/{id}/answer` (a choice or text, or decline) |
 | What it unlocks | The one tool call it is bound to, once | Nothing but information |
 | Content bound | `args_hash` and `view_digest`; the canonical operation digest and deployment identities per trust-and-egress.md | none |
@@ -891,7 +891,7 @@ The glossary says a **Human request** is "a question or approval". They are two 
 | Default on expiry | deny (`human_requests.on_timeout`) | `no_answer` (a result "no answer was given") or `cancel_run` |
 | Counts toward `max_parked_runs` etc. | yes | yes, plus `questions.max_open` |
 
-Operator reviews of blocked items (a crash-limit item, an unknown effect, a workspace or area mismatch, a restore, an unreadable Session) are not Human requests: the blocked item is the review, resolved with `ao work unblock`, `retry` or `abandon` and `ao recovery review` (execution.md §3.2, §4.5), and the block reason stays an item reason. Installing a skill and proposing an Objective (M8) are tool calls like any other: approving one is an ordinary `approval` with an `args_hash`, an effect class and the decision `allow_once` or `deny`; neither tool is ever allowed implicitly, so `always_allow` is never offered for them ([trust-and-egress.md §7.7](trust-and-egress.md#77-objective-checklists-and-objective-creation)). Memory promotion and rejection are not Human requests either: they are operator actions in the `ao memory review` queue ([memory.md MEM-8.2](memory.md)).
+Operator reviews of blocked items (a crash-limit item, an unknown effect, a workspace or area mismatch, a restore, an unreadable Session) are not Human requests: the blocked item is the review, resolved with `pukumahi work unblock`, `retry` or `abandon` and `pukumahi recovery review` (execution.md §3.2, §4.5), and the block reason stays an item reason. Installing a skill and proposing an Objective (M8) are tool calls like any other: approving one is an ordinary `approval` with an `args_hash`, an effect class and the decision `allow_once` or `deny`; neither tool is ever allowed implicitly, so `always_allow` is never offered for them ([trust-and-egress.md §7.7](trust-and-egress.md#77-objective-checklists-and-objective-creation)). Memory promotion and rejection are not Human requests either: they are operator actions in the `pukumahi memory review` queue ([memory.md MEM-8.2](memory.md)).
 
 ### 9.2 Data model and the structural guarantees
 
@@ -950,12 +950,12 @@ The `view` (approvals):
 **At the CLI.** The approver finds the request in the inbox, reads the rendered view, decides.
 
 ```text
-$ ao inbox
+$ pukumahi inbox
 AGENT     REQUEST  KIND      WAITING  EXPIRES  SUMMARY
 coder     hr_8F2K  approval  4m       23h56m   external: git_push agent/issue-482 (github.com/acme/shop)
 security  hr_3Q7M  question  1m       3h59m    "Which environment should the scan target?"
 
-$ ao approve hr_8F2K --agent coder
+$ pukumahi approve hr_8F2K --agent coder
 Request hr_8F2K   approval   effect class: external   egress: yes
 Agent coder   run_5G1   work item wi_9KD2   correlation issue-482:code:1
 Triggered by  n8n-factory via n8n-coder   ingress trust external
@@ -971,9 +971,9 @@ Allow once, always allow, or deny? [o/a/N] o
 Allowed once by alice. The Run will resume.
 ```
 
-**Inspect.** `ao requests show <id>` prints the request's rendered view, and `ao inspect <run_id>` shows what the Run was sent and returned ([operations.md §6.8](operations.md#68-inspecting-runs)); both are read-only and need only the `viewer` role. Neither has an approve or answer control: a decision or answer is made only with `ao approve` or `ao answer`.
+**Inspect.** `pukumahi requests show <id>` prints the request's rendered view, and `pukumahi inspect <run_id>` shows what the Run was sent and returned ([operations.md §6.8](operations.md#68-inspecting-runs)); both are read-only and need only the `viewer` role. Neither has an approve or answer control: a decision or answer is made only with `pukumahi approve` or `pukumahi answer`.
 
-**Notice to the orchestrator.** When a request opens, the data service writes an `ao.human_request.opened` event to the agent's `events` callbacks, delivered like any other event ([§4](#4-delivery-protocol)). The event carries the request ID, kind, agent, expiry, the Run ID as an inspect reference and the command to run (`ao approve <id>` for an approval, `ao answer <id>` for a question). The orchestrator may post a notice (a chat message, an email) with that ID and command; the person reads the request with `ao requests show <id>` (and the Run with `ao inspect <run_id>`) and decides with `ao approve` or `ao answer` as themselves. The event is information: it carries no decision, and nothing the orchestrator sends can approve (R7).
+**Notice to the orchestrator.** When a request opens, the data service writes an `pukumahi.human_request.opened` event to the agent's `events` callbacks, delivered like any other event ([§4](#4-delivery-protocol)). The event carries the request ID, kind, agent, expiry, the Run ID as an inspect reference and the command to run (`pukumahi approve <id>` for an approval, `pukumahi answer <id>` for a question). The orchestrator may post a notice (a chat message, an email) with that ID and command; the person reads the request with `pukumahi requests show <id>` (and the Run with `pukumahi inspect <run_id>`) and decides with `pukumahi approve` or `pukumahi answer` as themselves. The event is information: it carries no decision, and nothing the orchestrator sends can approve (R7).
 
 * **Race.** Two principals deciding at once: the compare-and-set on `state='open'` leaves one winner; the other gets `409 request-closed` naming the winner.
 * **After the decision.** An approval resumes the parked Run when every request of the park is resolved (execution.md §6.2). A denial appends a `tool_result` `{is_error: true, "denied by an operator"}`; the principal ID stays in the audit row, not in the Session. The optional comment is not in the result; the approver's free-text comment, if any, reaches the Context after the results as a data block stamped at the approver's credential ceiling (`operator`), as for a question answer (R8; execution.md §6.4).
@@ -982,7 +982,7 @@ Allowed once by alice. The Run will resume.
 
 A question exists so a person can reply with information, not authority. Any principal holding `approver` or `admin` for the agent may answer it.
 
-**What the person sees** (`ao answer`; `ao requests show` prints the same text):
+**What the person sees** (`pukumahi answer`; `pukumahi requests show` prints the same text):
 
 ```text
 coder (run run_5G1) asks:
@@ -991,7 +991,7 @@ coder (run run_5G1) asks:
 This answer is information for the agent. It cannot approve anything.
 ```
 
-The question text is agent-written and untrusted. It is rendered by the CLI as plain text in a quoted block under that fixed framing line, with links shown but not followed, and truncated at `max_prompt_chars`. The person picks an option or types free text (up to `max_answer_chars`), or **declines**, which gives the agent "declined": `ao answer hr_3Q7M --text "staging"`. The orchestrator learns of the question through the same `ao.human_request.opened` event as for an approval.
+The question text is agent-written and untrusted. It is rendered by the CLI as plain text in a quoted block under that fixed framing line, with links shown but not followed, and truncated at `max_prompt_chars`. The person picks an option or types free text (up to `max_answer_chars`), or **declines**, which gives the agent "declined": `pukumahi answer hr_3Q7M --text "staging"`. The orchestrator learns of the question through the same `pukumahi.human_request.opened` event as for an approval.
 
 **What the system does with the answer.** `POST …/requests/{id}/answer`, in one transaction:
 
@@ -1029,8 +1029,8 @@ The exits of a request, who writes each result entry, and the question rows (ans
 
 ### 9.6 Events and inbox
 
-* **Events** go to the agent's `events` callbacks as `ao.human_request.opened` and `…resolved`, built in the park and answer transactions (outbox pattern). They carry the request ID, kind, agent, expiry, the Run ID as an inspect reference and the command to run; the person reads the request with `ao requests show` and `ao inspect`. They are never digested or suppressed.
-* **Common inbox.** `ao inbox` and `GET /v1/operator/requests?state=open` return open requests across every agent the caller may act on, with kind, age and expiry.
+* **Events** go to the agent's `events` callbacks as `pukumahi.human_request.opened` and `…resolved`, built in the park and answer transactions (outbox pattern). They carry the request ID, kind, agent, expiry, the Run ID as an inspect reference and the command to run; the person reads the request with `pukumahi requests show` and `pukumahi inspect`. They are never digested or suppressed.
+* **Common inbox.** `pukumahi inbox` and `GET /v1/operator/requests?state=open` return open requests across every agent the caller may act on, with kind, age and expiry.
 * **Expiry** raises the operations.md alert (`AoHumanRequestExpiredDeny`) for approvals through the `events` callbacks.
 
 ### 9.7 Abuse cases
@@ -1049,7 +1049,7 @@ The exits of a request, who writes each result entry, and the question rows (ans
 
 ## 10. Audit model
 
-Every action in this document is an audit event. Events are append-only rows in the per-agent audit log ([operations.md §3.6](operations.md)); the operator listener also writes cross-agent events to a fleet table for `ao audit`. Only the ledger outside the databases is hash-chained ([data-platform.md §5.4](data-platform.md#54-the-ledger)).
+Every action in this document is an audit event. Events are append-only rows in the per-agent audit log ([operations.md §3.6](operations.md)); the operator listener also writes cross-agent events to a fleet table for `pukumahi audit`. Only the ledger outside the databases is hash-chained ([data-platform.md §5.4](data-platform.md#54-the-ledger)).
 
 ```text
 audit_events(seq, at, agent, action, subject_type, subject_id,
@@ -1081,48 +1081,48 @@ A service credential's actor has `person: null` and a `credential` naming it (`{
 | Controls | `work.cancelled`, `work.unblocked`, `work.abandoned`, `parked.expired` | as execution.md §4.5 |
 
 * **What the approver saw is recoverable.** An approval row stores the `view_digest` and the request keeps its immutable `view`; the audit event references both, so a review can show the exact rendering that was decided on and by whom.
-* **Content is not copied into audit.** Prompts, answers and arguments live in the Session and the request row, where redaction reaches them; audit keeps hashes, lengths and IDs. A correlation ID is stored only as its keyed hash (`correlation_hash`), so an erasure has nothing in audit to rewrite for it; `ao audit --correlation` hashes the ID it is given. The only personal data in an audit row is the opaque principal ID and `network.source`: erasing an operator subject pseudonymises the control-plane principal record and clears `source` on that principal's rows ([data-platform.md §6.1](data-platform.md#61-reach)), so audit is rewritten for that one field and for no content.
+* **Content is not copied into audit.** Prompts, answers and arguments live in the Session and the request row, where redaction reaches them; audit keeps hashes, lengths and IDs. A correlation ID is stored only as its keyed hash (`correlation_hash`), so an erasure has nothing in audit to rewrite for it; `pukumahi audit --correlation` hashes the ID it is given. The only personal data in an audit row is the opaque principal ID and `network.source`: erasing an operator subject pseudonymises the control-plane principal record and clears `source` on that principal's rows ([data-platform.md §6.1](data-platform.md#61-reach)), so audit is rewritten for that one field and for no content.
 * **Ledger.** Key additions, role grants, key removals, principal disables, role reductions and erasures are security records written to the ledger before the database commit once it exists (M5; [data-platform.md §5.4](data-platform.md#54-the-ledger)). Approvals are not ledgered: after any restore every open or answered approval is invalidated and open questions are held ([data-platform.md §5.3](data-platform.md#53-restore-procedure-fleet-to-a-point-in-time)). Correlation bindings and Results are not ledgered ([data-platform.md §5.5](data-platform.md#55-what-a-restore-can-repeat)).
-* **Queries.** `ao audit --request hr_8F2K`, `--principal prn_4K9X --since 7d`, `--correlation issue-482:code:1`, `--credential n8n-coder`. Role `admin`.
+* **Queries.** `pukumahi audit --request hr_8F2K`, `--principal prn_4K9X --since 7d`, `--correlation issue-482:code:1`, `--credential n8n-coder`. Role `admin`.
 
 ---
 
 ## 11. CLI
 
-Authentication: `ao keygen` creates the operator's Ed25519 key pair once (private key in the OS keychain where available, else a `0600` file); `ao login --server https://ao.example.internal` reads the server's platform ID, prints it for confirmation and pins it (the CLI refuses an ID already pinned to another server), then signs in to check it ([§8.1](#81-principals-and-tokens)). Every command signs a fresh login assertion for a 15-minute token when it has none that is still valid, so no long-lived token is stored. `AO_AGENT` or `--agent` selects the agent where the command needs one. Machine-readable output with `--json`.
+Authentication: `pukumahi keygen` creates the operator's Ed25519 key pair once (private key in the OS keychain where available, else a `0600` file); `pukumahi login --server https://pukumahi.example.internal` reads the server's platform ID, prints it for confirmation and pins it (the CLI refuses an ID already pinned to another server), then signs in to check it ([§8.1](#81-principals-and-tokens)). Every command signs a fresh login assertion for a 15-minute token when it has none that is still valid, so no long-lived token is stored. `PUKUMAHI_AGENT` or `--agent` selects the agent where the command needs one. Machine-readable output with `--json`.
 
-### 11.1 `ao run`
+### 11.1 `pukumahi run`
 
 ```text
-ao run --agent A [--source S] [--correlation-id C] [--callback ID] [--file PATH] [--wait [--timeout 30m]] TEXT
+pukumahi run --agent A [--source S] [--correlation-id C] [--callback ID] [--file PATH] [--wait [--timeout 30m]] TEXT
 ```
 
-Submits a Trigger as an operator principal: `POST /v1/operator/agents/{a}/triggers` on the operator listener with the caller's operator token (role `admin`). The Trigger is stamped `operator` trust ([§6](#6-trust-across-agents)); `TEXT` (or `--file`) becomes a `text` part named `task`. `--source` names a Trigger source declared in `agent.yaml` (default `cli`, in the starting shape of §13). `ao run` always sets a correlation ID (`--correlation-id`, else it mints `run-<ulid>`), so the Result is readable with `ao results get` and `--wait` can poll it. `--callback` names a registered results callback of the agent (M2). `--wait` behaves as `ao results get --wait` (§11.4) and has the same exit codes. `ao run` is the operator's way to start work for testing, for the M1 acceptance scenarios, and for one-off tasks; it is a Trigger path like any other: intake, the correlation binding and limits apply.
+Submits a Trigger as an operator principal: `POST /v1/operator/agents/{a}/triggers` on the operator listener with the caller's operator token (role `admin`). The Trigger is stamped `operator` trust ([§6](#6-trust-across-agents)); `TEXT` (or `--file`) becomes a `text` part named `task`. `--source` names a Trigger source declared in `agent.yaml` (default `cli`, in the starting shape of §13). `pukumahi run` always sets a correlation ID (`--correlation-id`, else it mints `run-<ulid>`), so the Result is readable with `pukumahi results get` and `--wait` can poll it. `--callback` names a registered results callback of the agent (M2). `--wait` behaves as `pukumahi results get --wait` (§11.4) and has the same exit codes. `pukumahi run` is the operator's way to start work for testing, for the M1 acceptance scenarios, and for one-off tasks; it is a Trigger path like any other: intake, the correlation binding and limits apply.
 
-### 11.2 `ao approve`
+### 11.2 `pukumahi approve`
 
 ```text
-ao approve <request-id> [--agent A] [--deny] [--always-allow] [--comment TEXT] [--yes] [--args-hash PREFIX]
+pukumahi approve <request-id> [--agent A] [--deny] [--always-allow] [--comment TEXT] [--yes] [--args-hash PREFIX]
 ```
 
-Shows the data-service-rendered view of an `approval` request ([§9.3](#93-approval-lifecycle-the-operators-view)) and asks for confirmation. The default decision is allow once. `--always-allow` is accepted only from an `admin` and only when the view offers it; the view prints what it would add to the destination entry. `--deny` denies. In non-interactive use, `--yes` requires `--args-hash` (at least 8 hex characters) so a script cannot approve something other than what it was shown; the command fetches the view, compares, and refuses on a mismatch. Calls `POST …/decision`. Exit codes: 0 decided, 1 refused (`403`, `409`), 2 usage. Calling it on a `question` fails with `wrong-kind` and points to `ao answer`.
+Shows the data-service-rendered view of an `approval` request ([§9.3](#93-approval-lifecycle-the-operators-view)) and asks for confirmation. The default decision is allow once. `--always-allow` is accepted only from an `admin` and only when the view offers it; the view prints what it would add to the destination entry. `--deny` denies. In non-interactive use, `--yes` requires `--args-hash` (at least 8 hex characters) so a script cannot approve something other than what it was shown; the command fetches the view, compares, and refuses on a mismatch. Calls `POST …/decision`. Exit codes: 0 decided, 1 refused (`403`, `409`), 2 usage. Calling it on a `question` fails with `wrong-kind` and points to `pukumahi answer`.
 
-### 11.3 `ao answer`
+### 11.3 `pukumahi answer`
 
 ```text
-ao answer <request-id> [--agent A] (--choice VALUE | --text TEXT | --file PATH | --decline)
+pukumahi answer <request-id> [--agent A] (--choice VALUE | --text TEXT | --file PATH | --decline)
 ```
 
 For any `question` of an agent for which the caller holds `approver` or `admin`. Shows the question and the fixed framing ("your answer is information for the agent; it cannot approve anything"). Calls `POST …/answer`.
 
-### 11.4 `ao results`
+### 11.4 `pukumahi results`
 
 ```text
-ao results get <correlation-id> [--agent A] [--wait [--timeout 30m]] [--json]
-ao results get --work-item <id>
-ao results list [--agent A] [--state pending|final|undelivered|exhausted] [--since TIME] [--after GENERATION:SEQ]
-ao results replay <correlation-id> [--callback ID]            |  ao results replay --state exhausted --since TIME
-ao results artefacts <correlation-id> [--download DIR]
+pukumahi results get <correlation-id> [--agent A] [--wait [--timeout 30m]] [--json]
+pukumahi results get --work-item <id>
+pukumahi results list [--agent A] [--state pending|final|undelivered|exhausted] [--since TIME] [--after GENERATION:SEQ]
+pukumahi results replay <correlation-id> [--callback ID]            |  pukumahi results replay --state exhausted --since TIME
+pukumahi results artefacts <correlation-id> [--download DIR]
 ```
 
 `get --wait` polls with the `Retry-After` the service gives and exits when the Result is final; exit codes: 0 `succeeded`, 10 `failed`, 11 `cancelled`, 12 `expired`, 20 timed out, 30 not found or retired. `artefacts --download` uses the caller's credential and verifies each file's SHA-256. `replay`, and the `delivery` and `--state` filters, exist from M2.
@@ -1131,16 +1131,16 @@ ao results artefacts <correlation-id> [--download DIR]
 
 | Command | Purpose |
 |---|---|
-| `ao inbox [--kind approval or question] [--agent A]` | Open requests across agents |
-| `ao requests show <id>` | The immutable view and the request's history |
-| `ao inspect <run_id or request_id>` | Read-only content of a Run's model calls and of a request ([operations.md §6.8](operations.md#68-inspecting-runs)); role `viewer`; audited |
-| `ao objective complete <id>` | A person marks an Objective whose `done_when` is `human` complete (M8); `approver` or `admin` |
-| `ao callbacks list, create, test, rotate, pause, resume <id>` | Callback operations (M2); `test` sends a signed `ao.ping` |
-| `ao keygen`, `ao login` | Create the key pair; pin the server's platform ID on first use and check the sign-in; every command signs its own login assertion for a 15-minute token when it has none ([§8.1](#81-principals-and-tokens)) |
-| `ao operator add, key add, key remove, grant, disable, list` | Principals, keys and roles; `admin` only ([§8.1](#81-principals-and-tokens)) |
-| `ao audit …` | [§10](#10-audit-model) |
-| `ao work cancel`, `unblock`, `retry`, `abandon`; `ao recovery review`; `ao parked …` | execution.md §4.5, §6.7 |
-| `ao grants check` | The validation of [§8.4](#84-validation-ao-deploy-ao-grants-check) without deploying |
+| `pukumahi inbox [--kind approval or question] [--agent A]` | Open requests across agents |
+| `pukumahi requests show <id>` | The immutable view and the request's history |
+| `pukumahi inspect <run_id or request_id>` | Read-only content of a Run's model calls and of a request ([operations.md §6.8](operations.md#68-inspecting-runs)); role `viewer`; audited |
+| `pukumahi objective complete <id>` | A person marks an Objective whose `done_when` is `human` complete (M8); `approver` or `admin` |
+| `pukumahi callbacks list, create, test, rotate, pause, resume <id>` | Callback operations (M2); `test` sends a signed `pukumahi.ping` |
+| `pukumahi keygen`, `pukumahi login` | Create the key pair; pin the server's platform ID on first use and check the sign-in; every command signs its own login assertion for a 15-minute token when it has none ([§8.1](#81-principals-and-tokens)) |
+| `pukumahi operator add, key add, key remove, grant, disable, list` | Principals, keys and roles; `admin` only ([§8.1](#81-principals-and-tokens)) |
+| `pukumahi audit …` | [§10](#10-audit-model) |
+| `pukumahi work cancel`, `unblock`, `retry`, `abandon`; `pukumahi recovery review`; `pukumahi parked …` | execution.md §4.5, §6.7 |
+| `pukumahi grants check` | The validation of [§8.4](#84-validation-pukumahi-deploy-pukumahi-grants-check) without deploying |
 
 ---
 
@@ -1155,8 +1155,8 @@ ao results artefacts <correlation-id> [--download DIR]
 | `GET /v1/results?after=&limit=` | intake | service | Reconcile in commit order; cursors are `generation:seq` |
 | `GET /v1/artefacts/{id}` | intake | service | Artefact download under the caller's bearer token and grant |
 | `GET /v1/result-schema` | intake | service | The declared fields schema and versions |
-| `POST /v1/operator/agents/{a}/triggers` | operator | operator (`admin`) | Submit a Trigger as an operator (`ao run`) |
-| `GET /v1/operator/agents/{a}/results/{cid}`, `…/results?after=`, `…/artefacts/{id}` | operator | operator (`viewer`) | The operator forms of the Result and artefact reads (`ao results`) |
+| `POST /v1/operator/agents/{a}/triggers` | operator | operator (`admin`) | Submit a Trigger as an operator (`pukumahi run`) |
+| `GET /v1/operator/agents/{a}/results/{cid}`, `…/results?after=`, `…/artefacts/{id}` | operator | operator (`viewer`) | The operator forms of the Result and artefact reads (`pukumahi results`) |
 | `GET /v1/operator/requests` | operator | operator | Inbox across agents |
 | `GET /v1/operator/agents/{a}/requests/{id}` | operator | operator | The immutable view |
 | `POST /v1/operator/agents/{a}/requests/{id}/decision` | operator | operator | Approve or deny an `approval` |
@@ -1165,7 +1165,7 @@ ao results artefacts <correlation-id> [--download DIR]
 | `…/callbacks/{id}/test`, `…/pause`, `…/resume`, `…/rotate` | operator | operator (`admin`) | Callback management (M2) |
 | `GET /v1/operator/audit` | operator | operator (`admin`) | Audit queries |
 | `POST /v1/operator/login`, `GET /v1/operator/platform` | operator | none: login is a signature by a registered key; the platform route returns the platform ID and listener name | Key-pair sign-in by one signed assertion; the only operator routes that take no token ([§8.1](#81-principals-and-tokens)) |
-| `POST /v1/operator/principals`, `PATCH …/{name}`, `POST …/{name}/keys`, `DELETE …/{name}/keys/{key_id}` | operator | operator (`admin`) | `ao operator add`, `disable`, `grant`, `key add`, `key remove` ([§8.1](#81-principals-and-tokens)) |
+| `POST /v1/operator/principals`, `PATCH …/{name}`, `POST …/{name}/keys`, `DELETE …/{name}/keys/{key_id}` | operator | operator (`admin`) | `pukumahi operator add`, `disable`, `grant`, `key add`, `key remove` ([§8.1](#81-principals-and-tokens)) |
 
 Writes accept `Idempotency-Key` (TD-6), except Trigger submission (`POST /v1/triggers` and `POST /v1/operator/agents/{a}/triggers`), whose idempotency is the permanent correlation binding of [§2.5](#25-correlation-and-dedup). `…/decision` and `…/answer` are also idempotent through the compare-and-set, and repeating a call that already won returns the same response. The `Idempotency-Key` header is an IETF Internet-Draft (draft-ietf-httpapi-idempotency-key-header-09, not an RFC) that TD-6 already follows by convention.
 
@@ -1243,19 +1243,19 @@ Run against the real data service and Postgres with the faux provider and a reco
 | C2 | M1 | Ten concurrent Triggers with one correlation ID and one fingerprint yield one Work item and one Result; nine get `200` |
 | C3a | M1 | Same ID, different fingerprint: `409`. Same ID, same fingerprint: `200`, the original handle |
 | C3b | M2 | Same ID, same fingerprint, different `callback`: `200`, stored callback unchanged |
-| C3c | M1 | A Trigger with no `correlation_id` is `422 correlation-required`; `ao run` without `--correlation-id` mints one |
+| C3c | M1 | A Trigger with no `correlation_id` is `422 correlation-required`; `pukumahi run` without `--correlation-id` mints one |
 | C4 | M1 | A Trigger carrying `delivery`, `dedup_key` or `coalesce` is rejected as an unknown field; no Trigger is merged into a queued Work item or steered into a running Run |
 | C5a | M1 | A quiet success (`nothing_to_report`) creates a Result readable by `GET` |
 | C5b | M2 | The same quiet success is delivered to the `results` callback |
 | C6 | M2 | Kill the data service between the terminal commit and the first attempt: the delivery happens after restart; no second `results` row (R1) |
 | C7 | M2 | A receiver failing five attempts then succeeding: one effective processing; `delivery_id` constant; each attempt validly signed (Standard Webhooks, no other signature header); timestamps rise; no two attempts in flight at once |
 | C8 | M2 | A receiver answers `2xx` and then loses the event before processing: the delivery is complete and is not redelivered; the router's start-up resume of `pending` inbox entries, or a list read from its last cursor, finds the Result and processes it once |
-| C9 | M2 | Receiver down 80 h: `exhausted`, alert, `GET` works throughout, `ao results replay` delivers with a new `delivery_id` and the same `result_id`; the receiver's inbox makes it a no-op |
+| C9 | M2 | Receiver down 80 h: `exhausted`, alert, `GET` works throughout, `pukumahi results replay` delivers with a new `delivery_id` and the same `result_id`; the receiver's inbox makes it a no-op |
 | C10 | M2 | A resubmitted correlation ID after Work-item purge returns `410`, never new work (R4) |
 | C11 | M2 | Cancel racing completion, many iterations: exactly one terminal Result |
 | C12 | M1 | An agent submits schema-invalid fields: repaired within two turns, else `failed/result_invalid`; no delivery carries invalid fields; a forged stored entry cannot bypass the second validation |
-| C14a | M1 | Trust stamping: a Trigger on a `service` credential is stamped `external`; an `ao run` Trigger is stamped `operator`; a Trigger carrying a `declared_trust` field is rejected as an unknown field |
-| C14b | M4 | Result trust: every Result is `external`, including that of a Run started by `ao run`, and the Result carries no trust field |
+| C14a | M1 | Trust stamping: a Trigger on a `service` credential is stamped `external`; an `pukumahi run` Trigger is stamped `operator`; a Trigger carrying a `declared_trust` field is rejected as an unknown field |
+| C14b | M4 | Result trust: every Result is `external`, including that of a Run started by `pukumahi run`, and the Result carries no trust field |
 | C15 | M1 | Artefact read: a credential holding `artefacts.read` that may see the Result reads it, range requests included; a request with no bearer token is `401`; a credential without `artefacts.read`, or another agent's credential, is refused; after retention the reference reads `expired: true` |
 | C16 | M4 | A `service` credential calls `…/decision`: `403`, and no row can record an approval without a person (CHECK). A `question` ID sent to `…/decision`: `wrong-kind`. Inserting a journal `start` that cites a `question` request fails the foreign key |
 | C18 | M4 | Two decisions racing (two principals): one winner, one `409 request-closed` naming it; an expiry racing an answer: one winner |
@@ -1264,19 +1264,19 @@ Run against the real data service and Postgres with the faux provider and a reco
 | C21 | M2 | An n8n Code node verifies the Standard Webhooks signature of a real delivery from the raw body and rejects a tampered body and a timestamp outside the window **(settles the [INFERENCE] of §7.1)** |
 | C22 | M1 | Listener separation: a `runtime` token on the intake or operator listener, an `operator` token on the intake or agent listener, a `service` token on the operator listener: all `401` |
 | C23 | M4 | Revoke a `service` or `runtime` credential: the next request fails with no cache delay |
-| C24 | M4 | The slice: n8n submits to `coder`; the router receives the Result and hands the coder's `fields` and `summary` (a `json` part) and the patch (a `blob` part) to `reviewer`, both stamped `external`; an approval request raised by `coder` mid-chain for `git_push`, the one approvable effect tool delivered in M4, reaches n8n as an `ao.human_request.opened` event and is approved with `ao approve` by an `approver`; the correlation IDs make every step restartable; killing n8n mid-chain and restarting it loses nothing |
+| C24 | M4 | The slice: n8n submits to `coder`; the router receives the Result and hands the coder's `fields` and `summary` (a `json` part) and the patch (a `blob` part) to `reviewer`, both stamped `external`; an approval request raised by `coder` mid-chain for `git_push`, the one approvable effect tool delivered in M4, reaches n8n as an `pukumahi.human_request.opened` event and is approved with `pukumahi approve` by an `approver`; the correlation IDs make every step restartable; killing n8n mid-chain and restarting it loses nothing |
 | C25 | M7 | After a restore or a per-agent import the generation is a new opaque token: a cursor of the old generation gets `409 cursor_generation_stale`; re-reading from the start and deduplicating by `result_id` yields every surviving Result once. A receiver holding `result_id` R1 for a correlation ID accepts R2 for it when R2's `generation` differs from R1's, and alerts, without processing R2, when the generation is the same. After a Postgres major upgrade the generation and every cursor are unchanged: a cursor taken before the upgrade still reads, with no `409` |
-| C26 | M3 | A `grants.yaml` that breaks V1 to V7 is refused by `ao deploy` with the rule number; V5 warns when a gated class has no approver |
+| C26 | M3 | A `grants.yaml` that breaks V1 to V7 is refused by `pukumahi deploy` with the rule number; V5 warns when a gated class has no approver |
 | C27 | M4 | Always allow: an `admin` chooses it and the destination entry gains exactly the effect the view showed (audited as `egress.always_allowed`); the next call of that effect needs no approval; an `approver` gets `403`; a request whose view does not offer `always_allow` (a destructive effect, a skill install) refuses the decision; approvals given earlier stay valid |
-| C28a | M3 | Callbacks: a `service` credential cannot register one; a callback whose URL falls under no `outcome_callback` entry is refused by `ao deploy` (V2); a Trigger cannot name a URL; the delivery module holds no database credential and its only route out is the broker |
-| C30 | M7 | Erasure of a Result: lookup, list and replay serve the erased form (`result_id`, `correlation_hash`, `status`, `erased_at` and no content, no plain correlation ID); the correlation binding stays; the erased row takes a new `result_seq`, so a list from an earlier cursor returns it, and its ETag changes; each bound `results` callback receives one `ao.result.erased` event with its own event ID; erasure requires `admin` |
-| C31 | M2 | A correlated item blocked past `blocked_result_timeout`: exactly one `ao.work.blocked` event reaches the `results` callback and the operators are alerted; the item stays blocked and no Result exists; abandoning it creates `failed/operator_abandoned` |
+| C28a | M3 | Callbacks: a `service` credential cannot register one; a callback whose URL falls under no `outcome_callback` entry is refused by `pukumahi deploy` (V2); a Trigger cannot name a URL; the delivery module holds no database credential and its only route out is the broker |
+| C30 | M7 | Erasure of a Result: lookup, list and replay serve the erased form (`result_id`, `correlation_hash`, `status`, `erased_at` and no content, no plain correlation ID); the correlation binding stays; the erased row takes a new `result_seq`, so a list from an earlier cursor returns it, and its ETag changes; each bound `results` callback receives one `pukumahi.result.erased` event with its own event ID; erasure requires `admin` |
+| C31 | M2 | A correlated item blocked past `blocked_result_timeout`: exactly one `pukumahi.work.blocked` event reaches the `results` callback and the operators are alerted; the item stays blocked and no Result exists; abandoning it creates `failed/operator_abandoned` |
 | C32 | M2 | Router crash: kill it between the next-step submission and marking the entry `processed`; on restart the `pending` entry is resumed, the repeated submission is `200`, one next-step Work item exists, and the entry is marked `processed` once |
-| C33a | M1 | `ao run`: stamps `operator` trust; `--wait` exits with the Result's code; the Result is readable with `ao results get`; a `service` token on the operator route is `401` |
-| C33b | M4 | Role matrix: a `viewer` cannot decide; an `approver` cannot run or choose always allow, and a non-admin token cannot change roles (`ao operator grant` is refused) while an `admin` token can |
-| C34 | M7 | Tombstone dominance: an `ao.result.erased` delivery reaches a receiver before a delayed full `ao.result.final` of the same `result_id`: the receiver's per-`result_id` record holds the higher `result_seq`, so the delayed delivery is discarded and creates no inbox entry or content; a replay of the full Result after erasure is discarded the same way |
-| C35a | M1 | Sign-in: `ao login` posts one signed assertion `{ao-login/1, platform_id, listener, key_id, issued_at, nonce}` made with the bootstrap admin's key and receives a 15-minute token; an assertion whose `issued_at` is more than 60 s from the server's clock, one naming another platform or listener, an unregistered key and a wrong signature each get `401`, indistinguishably, and are audited; on first use the CLI prints the platform ID for confirmation and refuses to pin an ID already pinned to another server, so a hostile server that relays another platform's ID gets no signature; an assertion presented again within its window is accepted (the documented residual) |
-| C35b | M4 | `ao operator add` registers a second principal with its key; `ao operator key remove` stops new tokens for that key, a token issued under it is refused on the next request (its `kid` is no longer registered) and a ledger record is written; a non-admin token cannot register a key; after a lost key an `admin` registers a new one and the principal signs in again |
+| C33a | M1 | `pukumahi run`: stamps `operator` trust; `--wait` exits with the Result's code; the Result is readable with `pukumahi results get`; a `service` token on the operator route is `401` |
+| C33b | M4 | Role matrix: a `viewer` cannot decide; an `approver` cannot run or choose always allow, and a non-admin token cannot change roles (`pukumahi operator grant` is refused) while an `admin` token can |
+| C34 | M7 | Tombstone dominance: an `pukumahi.result.erased` delivery reaches a receiver before a delayed full `pukumahi.result.final` of the same `result_id`: the receiver's per-`result_id` record holds the higher `result_seq`, so the delayed delivery is discarded and creates no inbox entry or content; a replay of the full Result after erasure is discarded the same way |
+| C35a | M1 | Sign-in: `pukumahi login` posts one signed assertion `{pukumahi-login/1, platform_id, listener, key_id, issued_at, nonce}` made with the bootstrap admin's key and receives a 15-minute token; an assertion whose `issued_at` is more than 60 s from the server's clock, one naming another platform or listener, an unregistered key and a wrong signature each get `401`, indistinguishably, and are audited; on first use the CLI prints the platform ID for confirmation and refuses to pin an ID already pinned to another server, so a hostile server that relays another platform's ID gets no signature; an assertion presented again within its window is accepted (the documented residual) |
+| C35b | M4 | `pukumahi operator add` registers a second principal with its key; `pukumahi operator key remove` stops new tokens for that key, a token issued under it is refused on the next request (its `kid` is no longer registered) and a ledger record is written; a non-admin token cannot register a key; after a lost key an `admin` registers a new one and the principal signs in again |
 | C36 | M4 | Service principal ownership: credential A of a service principal submits a Trigger whose Run parks for approval; the credential is rotated (B active, A revoked) and the router restarts; with B the same correlation ID returns `200` (not `403`), `results.read:own` reads its Result (not `404`) and `work.cancel_own` cancels it; a second service principal of the same agent gets `403` and `404` for those IDs; the audit rows name the issuing credential |
 
 ---
@@ -1304,7 +1304,7 @@ Not verified against a primary source (**[INFERENCE]**): that n8n has no documen
 
 | Item | What is open | Milestone | Written to work either way |
 |---|---|---|---|
-| Erasure outside the platform | Orchestrator-side copies of Results and artefacts are outside the guarantee; whether n8n or Kestra integrations that honour the `ao.result.erased` event and the erased form are shipped | M7 | The platform side is complete (§3.7); `ao delete` reports which callbacks received `ao.result.erased` |
+| Erasure outside the platform | Orchestrator-side copies of Results and artefacts are outside the guarantee; whether n8n or Kestra integrations that honour the `pukumahi.result.erased` event and the erased form are shipped | M7 | The platform side is complete (§3.7); `pukumahi delete` reports which callbacks received `pukumahi.result.erased` |
 | Capacity model | The numbers of §13 and execution.md's `Q_cap` for 10 Triggers a second | M0.5 | Mechanisms independent of values |
 | Unverified details | The n8n [INFERENCE] items at the end of §15 | M2 (C21) | Test C21; the Kestra items stay untested in v1 |
 
@@ -1320,7 +1320,7 @@ Designed out of the current scope; each is built when a concrete need arrives.
 * **SSO** for operators: OIDC token validation, claim mapping, session lifetime; the sign-in step of §8.1 is the only seam.
 * **Quorum approvals**: a two-person rule for `destructive`; the compare-and-set of execution.md §6.3 assumes one decision per request.
 * **Direct human delivery**: Results and events delivered to a person's Channel (chat, email) as an additive `deliveries` kind with its own policy. v1 tells people only through the orchestrator, from the Result and event deliveries it already receives.
-* **Web viewer and approval page**: a browser view of Runs and requests (login, cookie session, content-security policy, HTML rendering) with approving and answering and a CSRF design. v1 has `ao inspect`, `ao requests show`, `ao approve` and `ao answer` only.
-* **Approving from Slack**: an additive `via: relay` approval path. v1 has none: approvers use `ao approve` and `ao answer` ([§9.3](#93-approval-lifecycle-the-operators-view)).
-* **Unattended deploy from CI**: `ao deploy` is run by an `admin` principal with their own key in v1; a deploy credential for CI is built when asked for.
+* **Web viewer and approval page**: a browser view of Runs and requests (login, cookie session, content-security policy, HTML rendering) with approving and answering and a CSRF design. v1 has `pukumahi inspect`, `pukumahi requests show`, `pukumahi approve` and `pukumahi answer` only.
+* **Approving from Slack**: an additive `via: relay` approval path. v1 has none: approvers use `pukumahi approve` and `pukumahi answer` ([§9.3](#93-approval-lifecycle-the-operators-view)).
+* **Unattended deploy from CI**: `pukumahi deploy` is run by an `admin` principal with their own key in v1; a deploy credential for CI is built when asked for.
 * **Steering**: merging a Trigger into a running Run through keyed Session threads. Keyed threads land in M8; v1 never merges or steers ([§2.5](#25-correlation-and-dedup)).

@@ -1,4 +1,4 @@
-# ao-agent-runtime
+# Pukumahi
 
 A foundational template for building **always-on AI agents** in Python.
 
@@ -13,9 +13,9 @@ Agent harnesses such as [Pi](https://github.com/earendil-works/pi) are built aro
 | Layer | Provided by | Location |
 |---|---|---|
 | Application: purpose, instructions, objectives, skills, extensions, tools | You | `agent/` |
-| Harness: agent loop, providers, sessions, recovery, scheduling client, human requests, memory, observability | This template | `src/ao_harness/` |
-| Tool runner: one offline container per slot, no credentials; the only place tools run | This template | `src/ao_runner/` |
-| Platform, one per factory: data service, egress broker (with the delivery module), one Postgres with a database per agent | This template | `src/ao_data/`, `deploy/` |
+| Harness: agent loop, providers, sessions, recovery, scheduling client, human requests, memory, observability | This template | `src/pukumahi.harness/` |
+| Tool runner: one offline container per slot, no credentials; the only place tools run | This template | `src/pukumahi.runner/` |
+| Platform, one per factory: data service, egress broker (with the delivery module), one Postgres with a database per agent | This template | `src/pukumahi.data/`, `deploy/` |
 
 An orchestrator such as n8n (the tested one in v1) moves work between agents through the Trigger API and receives signed Results. Tools run in Docker on every host, and the only network route out is the credential broker. See [architecture](docs/architecture.md), [glossary](GLOSSARY.md) and [decisions](docs/adr/).
 
@@ -23,9 +23,9 @@ An orchestrator such as n8n (the tested one in v1) moves work between agents thr
 
 ```text
 agent/            application layer: agent.yaml, skills, extensions, prompts (yours)
-src/ao_harness/   the always-on harness
-src/ao_runner/    the tool-runner supervisor
-src/ao_data/      the platform: data service, broker
+src/pukumahi.harness/   the always-on harness
+src/pukumahi.runner/    the tool-runner supervisor
+src/pukumahi.data/      the platform: data service, broker
 examples/         reference agents
 deploy/docker/    container deployment (agent stacks and the platform)
 docs/             vision, architecture, design specs, roadmap, ADRs

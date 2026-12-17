@@ -12,7 +12,7 @@ Details: `docs/design/execution.md`.
 - **A runner that is optional in dev.** Rejected: two behaviours to keep in sync.
 - **Shared persistent areas behind permission gates** (gate groups, double mounts, attachment locks, area-blocked selection, pinning). Replaced by private areas per slot: one copy per slot costs disk and an extra clone, and removes every lock and the selection constraints they caused.
 - **Borrowed slots** (a Run lending its slot to controls or resumptions). Removed: controls bypass slots and resumptions take priority at the next free ordinary slot, so the borrowing state machine is unnecessary.
-- **Trust labels on areas** (a label, a trusted-writer rule and an `ao area relabel` command). Dropped: every area is `external`, which removes a path to raise trust.
+- **Trust labels on areas** (a label, a trusted-writer rule and an `pukumahi area relabel` command). Dropped: every area is `external`, which removes a path to raise trust.
 - **Subject-index and scan erasure of area files, with per-slot review.** Replaced by resetting the area copies of every agent: areas are rebuilt from their sources, so nothing in them needs searching.
 - **Scratch retention by tar export, then by a rename inside the slot volume with 24-hour retention.** Both dropped: scratch is deleted when the Run ends, which removes the retained-scratch inventory, its eviction and its place in erasure. Later: opt-in debug retention.
 - **Blocking a Run when an area is over quota.** Replaced by resetting the area copy: areas are rebuilt from their sources, so there is no blocked state to operate.

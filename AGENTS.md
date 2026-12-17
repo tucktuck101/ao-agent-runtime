@@ -4,13 +4,13 @@ Guidance for coding agents working **on this repository**. It is not instruction
 
 ## What this repo is
 
-A reusable template for always-on AI agents: a Python agent **Harness** (`src/ao_harness/`) with the always-on capabilities built in. Pi is its reference architecture, not a dependency. Start with `GLOSSARY.md`, `docs/architecture.md` and `docs/adr/`; the detailed designs are the six specs in `docs/design/`, indexed by `docs/design/technical-decisions.md`. Where a doc and a spec differ, the spec wins; report it.
+A reusable template for always-on AI agents: a Python agent **Harness** (`src/pukumahi.harness/`) with the always-on capabilities built in. Pi is its reference architecture, not a dependency. Start with `GLOSSARY.md`, `docs/architecture.md` and `docs/adr/`; the detailed designs are the six specs in `docs/design/`, indexed by `docs/design/technical-decisions.md`. Where a doc and a spec differ, the spec wins; report it.
 
 ## Layout
 
-- `src/ao_harness/`: the Harness. Must stay project-agnostic; no domain concepts. Never imports `ao_data`. Holds no effect credentials.
-- `src/ao_runner/`: the tool-runner supervisor. Contains no `ao_harness` code and no secrets.
-- `src/ao_data/`: the platform. The data service talks to Postgres and never calls a model; the egress broker (with its delivery module) is a separate subpackage that holds no database credentials and never imports the database code.
+- `src/pukumahi.harness/`: the Harness. Must stay project-agnostic; no domain concepts. Never imports `pukumahi.data`. Holds no effect credentials.
+- `src/pukumahi.runner/`: the tool-runner supervisor. Contains no `pukumahi.harness` code and no secrets.
+- `src/pukumahi.data/`: the platform. The data service talks to Postgres and never calls a model; the egress broker (with its delivery module) is a separate subpackage that holds no database credentials and never imports the database code.
 - `docs/design/`: the six specs (execution, memory, operations, data-platform, trust-and-egress, orchestration-and-operators) and `technical-decisions.md`, the numbered implementation decisions (`TD-n`); cite them in code and reviews.
 - `agent/`: application layer owned by projects created from the template.
 - `examples/`, `deploy/docker/`: reference agents and deployment. A deployed agent repository starts no Postgres or data service; it attaches to the platform.
@@ -35,7 +35,7 @@ A reusable template for always-on AI agents: a Python agent **Harness** (`src/ao
 
 ### Issue tracker
 
-GitHub Issues on tucktuck101/ao-agent-runtime, via the `gh` CLI. See `docs/agents/issue-tracker.md`.
+GitHub Issues on tucktuck101/pukumahi, via the `gh` CLI. See `docs/agents/issue-tracker.md`.
 
 ### Triage labels
 

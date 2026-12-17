@@ -264,7 +264,7 @@ Not recommended as requirements: exactly-once delivery for external effects (no 
 
 ## SQLite fit notes
 
-*Analysis, not sourced claims, except where a link or quote is given.* Context: the architecture has one top-level **Run** at a time per agent, one Harness process (HTTP **Channel** in-process), and an `ao` CLI client.
+*Analysis, not sourced claims, except where a link or quote is given.* Context: the architecture has one top-level **Run** at a time per agent, one Harness process (HTTP **Channel** in-process), and an `pukumahi` CLI client.
 
 **Where single-file SQLite meets the requirements**
 

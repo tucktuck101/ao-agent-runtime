@@ -1,4 +1,4 @@
-# Always-on AI agents: a primer for the ao-agent-runtime harness
+# Always-on AI agents: a primer for the pukumahi harness
 
 Research date: 2026-12-14. Every link below was opened and read during this research (vendor pages, docs, arXiv abstract pages). Claims that are my own reasoning, not a source's, are marked **[Inference]** or sit under a section labelled analysis. Terms in **bold** that match [GLOSSARY.md](../../GLOSSARY.md) (Trigger, Work item, Run, Session, Objective, Human request, Parked run) refer to this repo's vocabulary; [docs/architecture.md](../architecture.md) is the design being compared against.
 
@@ -298,7 +298,7 @@ Venues were not verified (I opened arXiv records); "arXiv" below means first-pos
 
 Independent non-academic sources used: [Willison, lethal trifecta](https://simonwillison.net/2025/Jun/16/the-lethal-trifecta/), [LangChain, ambient agents](https://www.langchain.com/blog/introducing-ambient-agents), [OpenClaw automation docs](https://docs.openclaw.ai/automation) (a third-party always-on agent; its docs describe the scheduler/webhook/hooks/standing-orders model).
 
-## 6. Implications for ao-agent-runtime (analysis)
+## 6. Implications for pukumahi (analysis)
 
 *This section is my analysis of how the sources map to the design in [architecture.md](../architecture.md) and [GLOSSARY.md](../../GLOSSARY.md). It is not sourced from the repo owner's intent.*
 

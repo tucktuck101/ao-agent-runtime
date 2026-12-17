@@ -23,7 +23,7 @@ A unit of work the runtime hands to the agent because of a **Trigger**. It has a
 _Avoid_: Task, job, request
 
 **Correlation ID**:
-The name every **Trigger** submitted to the intake or operator API carries for one logical operation across retries: chosen by the caller, or minted by `ao run`. Schedule firings have none. It binds to exactly one **Work item** and one **Result**. A repeat with the same content returns the existing **Work item**; the same ID with different content is refused (`409`). **Triggers** are never merged or coalesced.
+The name every **Trigger** submitted to the intake or operator API carries for one logical operation across retries: chosen by the caller, or minted by `pukumahi run`. Schedule firings have none. It binds to exactly one **Work item** and one **Result**. A repeat with the same content returns the existing **Work item**; the same ID with different content is refused (`409`). **Triggers** are never merged or coalesced.
 _Avoid_: Request ID, idempotency key
 
 **Run**:
@@ -51,7 +51,7 @@ A unit of **Application** code that registers tools and hooks with the **Harness
 _Avoid_: Plugin, module, add-on
 
 **Human request**:
-A request the agent needs a person to resolve before it can continue, of exactly two kinds: an `approval` of one tool call (`allow_once`, `always_allow` or `deny`; `always_allow` only for an `admin`, and never for a skill install, an **Objective** approval or a destructive effect), answerable only by an **Operator principal** whose role is `approver` or `admin` through `ao approve`, or a `question`, answered through `ao answer` by any `approver` or `admin` (it has no addressee; one per-agent cap bounds the open questions), whose answer is information and never authority (it is stamped at the answering credential's ceiling, `operator`). It falls back to a default when it expires. A blocked **Work item** is not a **Human request**: an operator resolves it with `ao work` or `ao recovery review`, and an **Erasure hold** also ends it.
+A request the agent needs a person to resolve before it can continue, of exactly two kinds: an `approval` of one tool call (`allow_once`, `always_allow` or `deny`; `always_allow` only for an `admin`, and never for a skill install, an **Objective** approval or a destructive effect), answerable only by an **Operator principal** whose role is `approver` or `admin` through `pukumahi approve`, or a `question`, answered through `pukumahi answer` by any `approver` or `admin` (it has no addressee; one per-agent cap bounds the open questions), whose answer is information and never authority (it is stamped at the answering credential's ceiling, `operator`). It falls back to a default when it expires. A blocked **Work item** is not a **Human request**: an operator resolves it with `pukumahi work` or `pukumahi recovery review`, and an **Erasure hold** also ends it.
 _Avoid_: Prompt, ask, interrupt, HITL request
 
 **Parked run**:
@@ -113,7 +113,7 @@ The per-**Run** workspace: empty at the start of the **Run** and deleted when th
 ### Trust and egress
 
 **Trust level**:
-How far a piece of content or its origin is trusted: `operator` or `external`. It does not limit which tools a **Run** may use; it feeds **Memory** labelling and the rule across agents. Everything a **Run** writes is `external`; `operator` trust comes only from the operator surface (`ao memory add`, and the input parts of an operator **Trigger** as stamped at intake).
+How far a piece of content or its origin is trusted: `operator` or `external`. It does not limit which tools a **Run** may use; it feeds **Memory** labelling and the rule across agents. Everything a **Run** writes is `external`; `operator` trust comes only from the operator surface (`pukumahi memory add`, and the input parts of an operator **Trigger** as stamped at intake).
 _Avoid_: Trust label, privilege, clearance
 
 **Effect class**:
@@ -147,7 +147,7 @@ The highest **Trust level** a credential may stamp on a **Trigger**. A **Trigger
 ### Memory
 
 **Memory**:
-What the agent has learned across **Sessions**: curated, revisable knowledge, each piece traceable to the **Session** entries it came from and tagged with its **Trust level**. Everything a **Run** writes to **Memory** is `external`, and a **Run** may supersede or forget only `external` items; `operator` **Memory** comes only from `ao memory add`. **Memory** derived from external content is kept and shown quoted as data. **Sessions** are the evidence; **Memory** can be re-derived from them.
+What the agent has learned across **Sessions**: curated, revisable knowledge, each piece traceable to the **Session** entries it came from and tagged with its **Trust level**. Everything a **Run** writes to **Memory** is `external`, and a **Run** may supersede or forget only `external` items; `operator` **Memory** comes only from `pukumahi memory add`. **Memory** derived from external content is kept and shown quoted as data. **Sessions** are the evidence; **Memory** can be re-derived from them.
 _Avoid_: Knowledge base, context, history, recall
 
 **Run note**:
@@ -197,7 +197,7 @@ _Avoid_: Webhook (on its own)
 The `generation` half of a **Result** cursor `(generation, seq)`. It is an opaque random token per agent, minted when a restore is detected and on every per-agent import; clients compare it only for equality. A client presenting a cursor whose generation differs from the current one gets `409 cursor_generation_stale`, re-reads from the start and dedupes by `result_id`.
 
 **Operator principal**:
-A named person known to the **Platform**, identified by an Ed25519 key pair (`ao keygen`; an `admin` registers the public key; the CLI obtains each 15-minute token by sending one signed login assertion naming the pinned platform ID, with no challenge round trip, and pins the platform ID per server), with one of three fixed roles per agent: `viewer` (read-only, through `ao inspect`), `approver` or `admin`. A token carries its key ID and every request checks that the key is still registered, so removing a key cuts access at once; disabling the principal is the full cut-off. Approvals, erasures, `always_allow` answers and role changes (the last three need `admin`) and config changes are recorded against an **Operator principal**.
+A named person known to the **Platform**, identified by an Ed25519 key pair (`pukumahi keygen`; an `admin` registers the public key; the CLI obtains each 15-minute token by sending one signed login assertion naming the pinned platform ID, with no challenge round trip, and pins the platform ID per server), with one of three fixed roles per agent: `viewer` (read-only, through `pukumahi inspect`), `approver` or `admin`. A token carries its key ID and every request checks that the key is still registered, so removing a key cuts access at once; disabling the principal is the full cut-off. Approvals, erasures, `always_allow` answers and role changes (the last three need `admin`) and config changes are recorded against an **Operator principal**.
 _Avoid_: Admin, operator account
 
 **Service credential**:
@@ -209,7 +209,7 @@ The stable identity of one agent's orchestrator integration, distinct from any s
 _Avoid_: Service account, bot user
 
 **Recovery mode**:
-The fail-closed state an agent is in after a restore or import until an operator opens it. Every **Work item** that had started is blocked, queued items stay queued, no claim is made (the claim transaction refuses while the mode is set), every open or answered approval is invalidated, open questions are held and **Private areas** are reset. It is the value `agent_state.mode = 'recovery'`, the only recovery flag; only `ao recovery open` ends it, and the Harness start-up does not. While the restore flag `restore_pending` is set (set when a restore is detected, cleared once the restore steps have completed; `ao upgrade finish` is refused while any agent has it set), the agent cannot be opened. After a fleet restore it is refused until policy has been re-applied with `ao deploy`.
+The fail-closed state an agent is in after a restore or import until an operator opens it. Every **Work item** that had started is blocked, queued items stay queued, no claim is made (the claim transaction refuses while the mode is set), every open or answered approval is invalidated, open questions are held and **Private areas** are reset. It is the value `agent_state.mode = 'recovery'`, the only recovery flag; only `pukumahi recovery open` ends it, and the Harness start-up does not. While the restore flag `restore_pending` is set (set when a restore is detected, cleared once the restore steps have completed; `pukumahi upgrade finish` is refused while any agent has it set), the agent cannot be opened. After a fleet restore it is refused until policy has been re-applied with `pukumahi deploy`.
 
 **Ledger**:
 The append-only, hash-chained record of erasures and security events, kept outside the databases so that erasures and security events (key and role changes, disabled principals, revocations) are re-applied after a restore or import. Built in M5 with the erasure foundation. It is the only hash-chained record.

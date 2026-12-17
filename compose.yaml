@@ -1,0 +1,36 @@
+# The Agent on Colima: `docker compose up -d`. See README "Run the Agent".
+#
+# On the Mac (PUKUMAHI_HOME, default ~/pukumahi):
+#   workspace/   mounted at /workspace, shared with the Agent
+#   config/      mounted at /config: agent.yaml and permissions.yaml (a directory, not single
+#                files, so editors that replace a file on save keep working)
+#   .env         TZ (the container cannot see the Mac's /etc/localtime; init-home.sh writes it,
+#                else UTC) and credentials (OPENROUTER_API_KEY, GITHUB_TOKEN, ...), loaded into the
+#                container environment; never baked into the image
+# SQLite lives on the named volume `data`.
+name: ${COMPOSE_PROJECT_NAME:-pukumahi}
+
+services:
+  agent:
+    build: .
+    init: true
+    restart: unless-stopped
+    env_file:
+      - path: ${PUKUMAHI_HOME:-${HOME}/pukumahi}/.env
+        required: false
+    ports:
+      # Localhost only: the Agent has no authentication in M1.
+      - "127.0.0.1:${PUKUMAHI_PORT:-8765}:8765"
+    volumes:
+      - data:/data
+      - ${PUKUMAHI_HOME:-${HOME}/pukumahi}/workspace:/workspace
+      - ${PUKUMAHI_HOME:-${HOME}/pukumahi}/config:/config
+    healthcheck:
+      test: ["CMD", "python", "-c", "import socket; socket.create_connection(('127.0.0.1', 8765), 2)"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 5s
+
+volumes:
+  data:

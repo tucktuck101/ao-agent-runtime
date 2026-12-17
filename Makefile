@@ -1,4 +1,4 @@
-.PHONY: setup lint format typecheck check test
+.PHONY: setup lint format typecheck check test container-init container-up container-down container-smoke
 
 ## Install Python dependencies from the lockfile.
 setup:
@@ -20,3 +20,18 @@ check: lint typecheck
 ## Run the test suite (no network, no real model).
 test:
 	uv run pytest
+
+## Create ~/pukumahi/{workspace,config,.env} (the folders the container mounts).
+container-init:
+	scripts/init-home.sh
+
+## Start the Agent on Colima (needs `colima start`), stop it, or smoke-test the container.
+container-up: container-init
+	docker compose up --detach --build --wait
+
+container-down:
+	docker compose down
+
+## Not part of `make test`: builds the image and needs Colima running (fake provider).
+container-smoke:
+	scripts/container-smoke.sh

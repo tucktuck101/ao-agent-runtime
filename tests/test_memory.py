@@ -197,6 +197,7 @@ async def test_the_memory_folder_must_not_be_inside_the_workspace(tmp_path: Path
                 workspace=tmp_path / "ws",
                 memory_dir=tmp_path / "ws" / "memory",
                 config=AgentConfig,
+                permissions_path=tmp_path / "permissions.yaml",
                 timezone=ZoneInfo("UTC"),
             )
     finally:

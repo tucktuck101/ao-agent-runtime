@@ -71,6 +71,8 @@ compose up --detach --wait
 step "config dir is mounted and the env file is loaded"
 cmp -s "$repo/agent.yaml" "$PUKUMAHI_HOME/config/agent.yaml" || fail "agent.yaml was not seeded"
 compose exec -T agent cmp /config/agent.yaml - < "$repo/agent.yaml" || fail "agent.yaml not mounted"
+cmp -s "$repo/permissions.yaml" "$PUKUMAHI_HOME/config/permissions.yaml" || fail "permissions.yaml was not seeded"
+compose exec -T agent cmp /config/permissions.yaml - < "$repo/permissions.yaml" || fail "permissions.yaml not mounted"
 echo 'SMOKE_CREDENTIAL=from-env-file' >> "$PUKUMAHI_HOME/.env"
 compose up --detach --wait   # recreates the container so it rereads the env file
 [ "$(compose exec -T agent printenv SMOKE_CREDENTIAL)" = "from-env-file" ] || fail "env file not loaded"

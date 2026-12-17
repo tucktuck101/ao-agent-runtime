@@ -1,0 +1,317 @@
+"""Permissions: what the person has allowed the Agent to do without asking.
+
+`permissions.yaml` is a top-level YAML list of rules, one **Tool** plus a pattern each:
+
+    - tool: bash
+      pattern: "git status"
+    - tool: read
+      pattern: "docs/**"
+
+The file is reread on every check, so an edit applies to the next action. It is the person's:
+the Agent process appends a rule when the person answers an Approval with "always allow"
+(`Permissions.append`), and nothing a Tool or the model does can reach it: `read` and `write`
+are confined to the workspace and refuse this file even if it sits inside it, and a `bash`
+command that mentions it is never auto-allowed. (`bash` is not sandboxed, so an *approved*
+command can still change the file; the person sees the command before approving.)
+
+Patterns (a missing or unreadable file, bad YAML, or a bad entry means "no rule": ask):
+
+- `bash`: a glob over the whole command. `*` matches any text, `?` one character, `\\` makes
+  the next character literal. A pattern with no wildcard matches only that exact command. A
+  command with shell control syntax (`;`, `&`, `|`, redirects, `$(...)`, backticks, newlines)
+  is never matched by a pattern with a wildcard, so `git log *` does not allow `git log; rm x`.
+- `read`, `write`: a glob over the path relative to the workspace, in `/` form. `*` and `?`
+  stay within one folder, `**` crosses folders, `\\` makes the next character literal.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import os
+import re
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+import yaml
+
+from pukumahi.harness.messages import ToolCall
+from pukumahi.harness.tools import ToolError
+from pukumahi.runner.tools import confine
+
+log = logging.getLogger(__name__)
+
+PERMITTED_TOOLS = ("bash", "read", "write")
+
+
+class PermissionsError(Exception):
+    """A rule cannot be added to the file without breaking it."""
+
+
+@dataclass(frozen=True)
+class Rule:
+    tool: str
+    pattern: str
+
+    def to_dict(self) -> dict[str, str]:
+        return {"tool": self.tool, "pattern": self.pattern}
+
+
+@dataclass(frozen=True)
+class Allowed:
+    """A Permission covers the call."""
+
+
+@dataclass(frozen=True)
+class Ask:
+    """No Permission covers the call: the person must approve it. `summary` is one line for
+    the person; `always` is the rule "always allow" would add (None: it cannot be allowed
+    for good)."""
+
+    summary: str
+    always: Rule | None
+
+
+@dataclass(frozen=True)
+class Refused:
+    """The call must not run, with or without an Approval; `reason` goes to the model."""
+
+    reason: str
+
+
+Verdict = Allowed | Ask | Refused
+
+
+class Permissions:
+    def __init__(self, path: Path, workspace: Path) -> None:
+        self.path = path
+        self._workspace = workspace
+        self._text: str | None = None
+        self._parsed: list[_Compiled] = []
+        self._reported: set[str] = set()
+
+    # Checking
+
+    def check(self, call: ToolCall) -> Verdict:
+        """Is the Tool call allowed by a Permission, to be asked about, or refused?"""
+        arguments = call.arguments
+        match call.name:
+            case "read" | "write" if isinstance(arguments.get("path"), str):
+                return self._check_path(call.name, arguments["path"])
+            case "bash" if isinstance(arguments.get("command"), str):
+                return self._check_command(arguments["command"])
+            case "read" | "write" | "bash":
+                return Allowed()  # bad arguments: the Tool reports it, nothing to approve
+            case _:
+                return Ask(f"{call.name} {arguments}", None)
+
+    def _check_path(self, tool: str, raw: str) -> Verdict:
+        try:
+            path = confine(self._workspace, raw)
+        except ToolError as exc:
+            return Refused(str(exc))
+        except ValueError:
+            return Refused(f"invalid path: {raw!r}")
+        if path == self.path.resolve():
+            return Refused("permissions.yaml is the operator's: Tools cannot read or change it")
+        relative = path.relative_to(self._workspace.resolve()).as_posix()
+        if any(r.rule.tool == tool and r.matches_path(relative) for r in self._load()):
+            return Allowed()
+        return Ask(f"{tool} {relative}", Rule(tool, _escape(relative)))
+
+    def _check_command(self, command: str) -> Verdict:
+        summary = _first_line(f"bash: {command}")
+        if self._mentions_the_file(command):
+            return Ask(summary, None)
+        if any(r.rule.tool == "bash" and r.matches_command(command) for r in self._load()):
+            return Allowed()
+        return Ask(summary, Rule("bash", _escape(command)))
+
+    def _mentions_the_file(self, command: str) -> bool:
+        resolved = self.path.resolve()
+        markers = {self.path.name, str(self.path), str(resolved), str(resolved.parent)}
+        return any(marker in command for marker in markers)
+
+    # The file
+
+    def rules(self) -> list[Rule]:
+        """The valid rules in the file right now."""
+        return [c.rule for c in self._load()]
+
+    def _load(self) -> list[_Compiled]:
+        try:
+            text = self.path.read_text(encoding="utf-8")
+        except FileNotFoundError:
+            text = ""
+        except (OSError, UnicodeDecodeError) as exc:
+            self._report(f"{self.path}: cannot read: {exc}")
+            self._text, self._parsed = None, []
+            return self._parsed
+        if text != self._text:
+            self._parsed = self._parse(text)
+            self._text = text
+        return self._parsed
+
+    def _parse(self, text: str) -> list[_Compiled]:
+        try:
+            data: Any = yaml.safe_load(text)
+        except yaml.YAMLError as exc:
+            self._report(f"{self.path}: not valid YAML: {exc}")
+            return []
+        if data is None:
+            return []
+        if not isinstance(data, list):
+            self._report(f"{self.path}: expected a list of rules, got {type(data).__name__}")
+            return []
+        compiled: list[_Compiled] = []
+        for index, entry in enumerate(data, start=1):
+            try:
+                compiled.append(_compile(entry))
+            except ValueError as exc:
+                self._report(f"{self.path}: rule {index} ignored: {exc}")
+        return compiled
+
+    def _report(self, problem: str) -> None:
+        """Log a problem once, not on every check."""
+        if problem not in self._reported:
+            self._reported.add(problem)
+            log.warning("%s; those rules are not applied", problem)
+
+    def append(self, rule: Rule) -> bool:
+        """Add the rule to the end of the file, keeping everything already in it. Returns
+        False if the file already has this rule. Raises `PermissionsError` rather than
+        leaving the file invalid. Only the Agent process calls this, on the person's answer."""
+        if rule in self.rules():
+            return False
+        try:
+            _compile(rule.to_dict())
+        except ValueError as exc:
+            raise PermissionsError(str(exc)) from exc
+        block = f"- tool: {rule.tool}\n  pattern: {_yaml_string(rule.pattern)}\n"
+        try:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            fd = os.open(self.path, os.O_RDWR | os.O_APPEND | os.O_CREAT, 0o644)
+        except OSError as exc:
+            raise PermissionsError(f"cannot write {self.path}: {exc.strerror}") from exc
+        try:
+            size = os.fstat(fd).st_size
+            existing = os.pread(fd, size, 0).decode("utf-8")
+            lead = "\n" if existing and not existing.endswith("\n") else ""
+            try:
+                written: Any = yaml.safe_load(existing + lead + block)
+            except yaml.YAMLError as exc:
+                raise PermissionsError(f"{self.path} is not valid YAML; fix it first") from exc
+            if not isinstance(written, list) or written[-1] != rule.to_dict():
+                raise PermissionsError(f"{self.path} is not a list of rules; fix it first")
+            os.write(fd, (lead + block).encode())  # one write: appends never interleave
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        return True
+
+
+# Patterns
+
+
+@dataclass(frozen=True)
+class _Compiled:
+    rule: Rule
+    regex: re.Pattern[str]
+    wildcard: bool  # the pattern has an unescaped `*` or `?`
+
+    def matches_path(self, relative: str) -> bool:
+        return self.regex.fullmatch(relative) is not None
+
+    def matches_command(self, command: str) -> bool:
+        if self.regex.fullmatch(command) is None:
+            return False
+        return not self.wildcard or not has_shell_control(command)
+
+
+def _compile(entry: Any) -> _Compiled:
+    if not isinstance(entry, dict) or set(entry) != {"tool", "pattern"}:
+        raise ValueError("each rule needs exactly `tool` and `pattern`")
+    tool, pattern = entry["tool"], entry["pattern"]
+    if tool not in PERMITTED_TOOLS:
+        raise ValueError(f"tool must be one of {', '.join(PERMITTED_TOOLS)}, got {tool!r}")
+    if not isinstance(pattern, str) or not pattern.strip():
+        raise ValueError("pattern must be a non-empty string")
+    is_path = tool != "bash"
+    if is_path and (pattern.startswith("/") or ".." in pattern.split("/")):
+        raise ValueError(f"path pattern must stay inside the workspace: {pattern!r}")
+    regex, wildcard = _glob(pattern, is_path=is_path)
+    return _Compiled(Rule(tool, pattern), regex, wildcard)
+
+
+def _glob(pattern: str, *, is_path: bool) -> tuple[re.Pattern[str], bool]:
+    out: list[str] = []
+    wildcard = False
+    i = 0
+    while i < len(pattern):
+        c = pattern[i]
+        if c == "\\" and i + 1 < len(pattern):
+            out.append(re.escape(pattern[i + 1]))
+            i += 2
+        elif is_path and pattern.startswith("**/", i):
+            out.append("(?:.*/)?")
+            wildcard = True
+            i += 3
+        elif is_path and pattern.startswith("**", i):
+            out.append(".*")
+            wildcard = True
+            i += 2
+        elif c == "*":
+            out.append("[^/]*" if is_path else ".*")
+            wildcard = True
+            i += 1
+        elif c == "?":
+            out.append("[^/]" if is_path else ".")
+            wildcard = True
+            i += 1
+        else:
+            out.append(re.escape(c))
+            i += 1
+    return re.compile("".join(out), re.DOTALL), wildcard
+
+
+def _escape(text: str) -> str:
+    """A pattern that matches exactly `text`."""
+    return re.sub(r"([*?\\])", r"\\\1", text)
+
+
+def _yaml_string(text: str) -> str:
+    """A YAML double-quoted scalar (JSON strings are valid YAML)."""
+    return json.dumps(text, ensure_ascii=False)
+
+
+def _first_line(text: str) -> str:
+    first, *more = text.splitlines() or [""]
+    return first + (" ..." if more else "")
+
+
+def has_shell_control(command: str) -> bool:
+    """Does the command use shell syntax that chains, redirects or substitutes (outside quotes
+    where quoting makes it literal), or have an unterminated quote?"""
+    quote = ""
+    i = 0
+    while i < len(command):
+        c = command[i]
+        if quote == "'":
+            if c == "'":
+                quote = ""
+        elif quote == '"':
+            if c == "\\":
+                i += 1
+            elif c == '"':
+                quote = ""
+            elif c == "`" or command.startswith(("$(", "${"), i):
+                return True
+        elif c == "\\":
+            i += 1
+        elif c in "'\"":
+            quote = c
+        elif c in ";&|<>()`\n\r" or command.startswith(("$(", "${"), i):
+            return True
+        i += 1
+    return bool(quote)

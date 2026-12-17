@@ -1,0 +1,31 @@
+# What the Agent may do without asking you. Zero trust: with this file empty, every Tool action
+# (read, write and bash alike) shows you an Approval first. Answer it with approve once, always
+# allow (the Agent adds a rule below for you) or deny (which ends the Run).
+#
+# Edit this file while the Agent runs: the next action uses your edit. Delete a rule to revoke it.
+# If the file is not valid YAML, or a rule is wrong, the Agent logs it and ignores those rules,
+# so it asks instead of guessing. Tools cannot read or change this file.
+#
+# A rule is one Tool plus a pattern. Keep the rules as one list in this file.
+#
+# bash: the pattern is matched against the whole command. `*` matches any text, `?` one
+# character, `\` makes the next character literal. A pattern without `*` or `?` allows exactly
+# that command. A command that chains or redirects (`;`, `&&`, `|`, `>`, `$(...)`, backticks,
+# newlines) is never allowed by a pattern with `*` or `?`: `git log *` allows `git log --oneline`
+# but not `git log; rm -rf x`.
+#
+# read and write: the pattern is matched against the path relative to the workspace folder.
+# `*` and `?` stay inside one folder, `**` crosses folders.
+#
+# Examples (remove the leading `# ` to use one):
+#
+# - tool: bash
+#   pattern: "git status"
+# - tool: bash
+#   pattern: "git log *"
+# - tool: bash
+#   pattern: "gh issue list *"
+# - tool: read
+#   pattern: "**"
+# - tool: write
+#   pattern: "notes/**"

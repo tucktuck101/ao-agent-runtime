@@ -9,6 +9,8 @@ repo="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 mkdir -p "$home/workspace" "$home/memory" "$home/config"
 # The Agent will not start without an agent.yaml; seed the example (never overwrite yours).
 [ -e "$home/config/agent.yaml" ] || cp "$repo/agent.yaml" "$home/config/agent.yaml"
+# permissions.yaml ships empty (examples are comments): every Tool action asks you first.
+[ -e "$home/config/permissions.yaml" ] || cp "$repo/permissions.yaml" "$home/config/permissions.yaml"
 if [ ! -e "$home/.env" ]; then
     cp "$repo/.env.example" "$home/.env"
     chmod 600 "$home/.env"

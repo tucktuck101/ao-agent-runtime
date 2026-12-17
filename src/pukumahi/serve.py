@@ -40,6 +40,7 @@ async def run(settings: Settings) -> None:
             timezone=settings.timezone,
             memory_dir=settings.memory_dir,
             config=config,
+            permissions_path=settings.permissions_path,
             host=settings.host,
             port=settings.port,
         )

@@ -21,6 +21,21 @@ class ThreadNotFound(Exception):
         self.thread_id = thread_id
 
 
+class ApprovalNotFound(Exception):
+    def __init__(self, approval_id: int) -> None:
+        super().__init__(f"no such approval: {approval_id}")
+        self.approval_id = approval_id
+
+
+class ApprovalNotPending(Exception):
+    """The Approval was already answered (or dropped)."""
+
+    def __init__(self, approval_id: int, state: str) -> None:
+        super().__init__(f"approval {approval_id} was already answered ({state})")
+        self.approval_id = approval_id
+        self.state = state
+
+
 class ThreadNotFailed(Exception):
     def __init__(self, thread_id: str) -> None:
         super().__init__(f"thread {thread_id} has not failed")
@@ -68,6 +83,35 @@ class OutMessage:
     created_at: datetime
 
 
+ApprovalState = Literal["pending", "approved", "denied", "dropped"]
+ApprovalAnswer = Literal["once", "always", "deny"]
+
+
+@dataclass(frozen=True)
+class Approval:
+    """A request in a Thread for the person to approve or deny a step before the Agent goes on.
+
+    `kind` says what is being asked: `tool` (a Tool call; `call_id` names it) or, for
+    "ask before each run" (#11), `run` (a Run that has not started yet). `subject` is JSON
+    describing the step for the person; a `tool` subject is `{tool, arguments, summary,
+    always_rule}`. While `pending` the step is parked. Answering `once` or `always` makes it
+    `approved`, `deny` makes it `denied`; either queues the Run's resumption as Work in.
+    `dropped` is a pending Approval that was replaced before it was answered.
+    `message_id` is the person's message (or Task prompt) the Run answers.
+    """
+
+    id: int
+    thread_id: str
+    kind: str
+    state: ApprovalState
+    answer: ApprovalAnswer | None
+    message_id: int
+    call_id: str | None
+    subject: dict[str, Any]
+    created_at: datetime
+    answered_at: datetime | None
+
+
 # A Task is a standing instruction the Agent carries out on its own (`schedule`: recurring,
 # `timer`: once; #10 adds `watch`). `trigger` is the kind's JSON settings, always with the
 # `tz` name the times are shown in; `next_due_at` is when the Scheduler must look at it next
@@ -112,18 +156,20 @@ class Firing:
 
 # `chat`: answer a person's message. `run`: carry out a Task's firing; the Thread holds the
 # Task's prompt as its first message and the item is handled exactly like a chat.
-WorkKind = Literal["chat", "run"]
+WorkKind = Literal["chat", "run", "approval"]
 
 
 @dataclass(frozen=True)
 class WorkItem:
-    """One entry of Work in. `chat`: answer the Thread (the person's message is already stored)."""
+    """One entry of Work in. `chat`: answer the Thread (the person's message is already stored).
+    `approval`: an Approval was answered (`approval_id`); resume the Run that was parked on it."""
 
     id: int
     kind: WorkKind
     thread_id: str
     message_id: int  # the person's message to answer
     attempts: int
+    approval_id: int | None = None
 
 
 class Storage(Protocol):
@@ -173,6 +219,46 @@ class Storage(Protocol):
 
     async def ack_out(self, ids: Sequence[int], now: datetime) -> None:
         """Mark Messages out delivered. Unknown or already delivered ids are ignored."""
+        ...
+
+    # Approvals
+    async def create_approval(
+        self,
+        thread_id: str,
+        kind: str,
+        message_id: int,
+        call_id: str | None,
+        subject: dict[str, Any],
+        now: datetime,
+    ) -> Approval:
+        """Record a pending Approval. Raises `ThreadNotFound`."""
+        ...
+
+    async def get_approval(self, approval_id: int) -> Approval | None: ...
+
+    async def find_tool_approval(
+        self, thread_id: str, message_id: int, call_id: str
+    ) -> Approval | None:
+        """The latest Approval asked for this Tool call of the Run answering `message_id`, in
+        any state."""
+        ...
+
+    async def list_approvals(
+        self, thread_id: str | None = None, *, pending_only: bool = True
+    ) -> list[Approval]:
+        """Approvals in the order they were asked (of one Thread, or all)."""
+        ...
+
+    async def answer_approval(
+        self, approval_id: int, answer: ApprovalAnswer, now: datetime
+    ) -> Approval:
+        """Atomically record the answer and queue an `approval` work item that resumes the
+        Run. Raises `ApprovalNotFound`, `ApprovalNotPending`."""
+        ...
+
+    async def drop_approval(self, approval_id: int, now: datetime) -> Approval:
+        """Mark a pending Approval dropped; nothing resumes. Raises `ApprovalNotFound`,
+        `ApprovalNotPending`."""
         ...
 
     # Tasks and Runs
@@ -251,15 +337,5 @@ class Storage(Protocol):
 
     async def requeue_interrupted(self, now: datetime) -> list[WorkItem]:
         """Startup: work left `running` by a stopped Agent goes back to the front of the queue
-        (the stopped attempt does not count as a failure). Returns those items. Parked work
-        is not interrupted: it is waiting for an Approval."""
-        ...
-
-    async def park_work(self, work_id: int, now: datetime) -> None:
-        """Take a running item out of the queue until `unpark_work` (waiting for an Approval).
-        Parking is not an attempt and not a failure."""
-        ...
-
-    async def unpark_work(self, work_id: int, now: datetime) -> None:
-        """Make a parked item pending again, in its original place in the queue."""
+        (the stopped attempt does not count as a failure). Returns those items."""
         ...

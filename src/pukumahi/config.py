@@ -123,6 +123,7 @@ class Settings:
     openrouter_api_key: str | None
     agent_config_path: Path  # agent.yaml: name, system prompt, model (live-reloaded)
     timezone: ZoneInfo  # the local time zone Schedules are read in
+    permissions_path: Path  # permissions.yaml: what Tools may do without an Approval
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] | None = None) -> Settings:
@@ -137,4 +138,5 @@ class Settings:
             openrouter_api_key=e.get("OPENROUTER_API_KEY"),
             agent_config_path=Path(e.get("PUKUMAHI_AGENT_CONFIG", "agent.yaml")).expanduser(),
             timezone=local_timezone(e),
+            permissions_path=Path(e.get("PUKUMAHI_PERMISSIONS", "permissions.yaml")).expanduser(),
         )

@@ -16,6 +16,7 @@ from pukumahi.harness.messages import AssistantMessage, TextBlock
 from pukumahi.harness.provider import Context, Done, ProviderEvent, TextDelta
 from pukumahi.harness.providers.fake import CallTool, Fail, Reply
 from pukumahi.tui import PukumahiApp
+from pukumahi.tui.approval import ApprovalPrompt
 from pukumahi.tui.thread import ThreadScreen
 from tests.support import AgentHarness, eventually, take
 
@@ -285,6 +286,105 @@ class StallingProvider:
         yield Done(AssistantMessage((TextBlock("Hello world"),)))
 
 
+# Approvals (#7)
+
+
+def approval_prompts(app: PukumahiApp) -> list[str]:
+    return [str(p.content) for p in app.screen.query(ApprovalPrompt)]
+
+
+async def test_an_approval_shows_inline_and_y_approves_once(harness: AgentHarness) -> None:
+    harness.require_approvals()
+    (harness.workspace).mkdir(parents=True, exist_ok=True)
+    (harness.workspace / "notes.txt").write_text("remember the milk")
+    harness.provider.add(CallTool("read", {"path": "notes.txt"}), "It says: milk")
+    async with open_cli(harness) as (app, pilot):
+        await inbox_shows(app, 0)
+        await pilot.press("n")
+        await pilot.press(*"what do my notes say?", "enter")
+
+        await eventually(lambda: len(approval_prompts(app)) == 1)
+        [prompt] = approval_prompts(app)
+        assert "read notes.txt" in prompt
+        assert "[y] approve once   [a] always allow   [n] deny" in prompt
+        assert isinstance(app.focused, ApprovalPrompt)  # keys are not typed into the reply box
+        assert app.screen.query_one(Input).value == ""
+
+        await pilot.press("y")
+        await eventually(lambda: reply_texts(app) == ["It says: milk"])
+        assert approval_prompts(app) == []
+        assert isinstance(app.focused, Input)
+    assert await harness.client.list_approvals() == []
+    assert not harness.permissions_path.exists()
+
+
+async def test_a_key_adds_the_permission_and_n_denies(harness: AgentHarness) -> None:
+    harness.require_approvals()
+    harness.provider.add(
+        CallTool("bash", {"command": "echo one"}, id="1"),
+        "first done",
+        CallTool("bash", {"command": "echo two"}, id="2"),
+    )
+    async with open_cli(harness) as (app, pilot):
+        await inbox_shows(app, 0)
+        await pilot.press("n")
+        await pilot.press(*"go", "enter")
+        await eventually(lambda: len(approval_prompts(app)) == 1)
+        await pilot.press("a")
+        await eventually(lambda: reply_texts(app) == ["first done"])
+        assert "echo one" in harness.permissions_path.read_text()
+
+        await pilot.press(*"again", "enter")
+        await eventually(lambda: len(approval_prompts(app)) == 1)
+        assert "echo two" in approval_prompts(app)[0]
+        await pilot.press("n")
+        await eventually(
+            lambda: any(
+                "echo two" in str(s.content) and "Denied" in str(s.content)
+                for s in app.screen.query(Static)
+                if s.has_class("error")
+            )
+        )
+        assert approval_prompts(app) == []
+    assert await harness.client.list_approvals() == []
+    assert "echo two" not in harness.permissions_path.read_text()
+
+
+async def test_a_background_approval_notifies_and_waits_in_the_thread(
+    harness: AgentHarness,
+) -> None:
+    harness.require_approvals()
+    harness.provider.add(CallTool("bash", {"command": "gh issue list"}), "3 issues are open")
+    async with open_cli(harness) as (app, pilot):
+        await inbox_shows(app, 0)
+        await harness.client.send_message("how many issues?")  # not from this CLI
+
+        await eventually(lambda: ("Approval needed", "bash: gh issue list") in toasts(app))
+        await inbox_shows(app, 1)
+        assert inbox(app)[0][0] is True  # unread
+
+        await pilot.press("enter")
+        await eventually(lambda: len(approval_prompts(app)) == 1)
+        await pilot.press("y")
+        await eventually(lambda: reply_texts(app) == ["3 issues are open"])
+        await eventually(lambda: all_delivered(harness))
+
+
+async def test_an_approval_answered_elsewhere_leaves_the_screen(harness: AgentHarness) -> None:
+    harness.require_approvals()
+    harness.provider.add(CallTool("bash", {"command": "echo hi"}), "ok")
+    async with open_cli(harness) as (app, pilot):
+        await inbox_shows(app, 0)
+        await pilot.press("n")
+        await pilot.press(*"go", "enter")
+        await eventually(lambda: len(approval_prompts(app)) == 1)
+
+        [approval] = await harness.client.list_approvals()
+        await harness.client.answer_approval(approval.id, "deny")  # another CLI
+
+        await eventually(lambda: approval_prompts(app) == [])
+
+
 async def test_a_run_started_by_a_task_appears_in_the_open_inbox_with_a_notification(
     harness: AgentHarness,
 ) -> None:
@@ -337,3 +437,22 @@ async def test_typing_slash_retry_in_a_failed_thread_runs_it_again(harness: Agen
         await eventually(lambda: reply_texts(app) == ["all fixed"])
 
     assert not (await harness.client.get_thread(failed.thread_id)).thread.failed
+
+
+async def test_deleting_the_thread_under_an_approval_prompt_leaves_it_without_error(
+    harness: AgentHarness,
+) -> None:
+    harness.require_approvals()
+    harness.provider.add(CallTool("read", {"path": "notes.txt"}), "done")
+    async with open_cli(harness) as (app, pilot):
+        await inbox_shows(app, 0)
+        await pilot.press("n")
+        await pilot.press(*"read it", "enter")
+        await eventually(lambda: len(approval_prompts(app)) == 1)
+        [approval] = await harness.client.list_approvals()
+
+        await harness.client.delete_thread(approval.thread_id)
+
+        await eventually(lambda: app.open_thread is None)
+        await inbox_shows(app, 0)
+    assert await harness.client.list_approvals() == []

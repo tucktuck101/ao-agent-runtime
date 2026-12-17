@@ -35,6 +35,12 @@ TOOL_FINISHED = "tool.finished"  # data: call_id, name, text, is_error
 # A Thread left the Inbox (archived) or no longer exists (deleted). Lets other CLIs refresh.
 THREAD_ARCHIVED = "thread.archived"
 THREAD_DELETED = "thread.deleted"
+# Approvals (#7): a Run is parked on a question for the person, and the question was answered
+# (or dropped). `data.approval` is the Approval as `wire.approval_to_dict` shows it;
+# `in_reply_to` is its `message_id`, so a `send` waiting for that reply sees them. An Approval
+# is also a Message out of kind `approval` (for the Inbox and its Notification).
+APPROVAL_REQUESTED = "approval.requested"
+APPROVAL_RESOLVED = "approval.resolved"
 # A Task fired: a Run started a new Thread (`thread_id`) and queued it. The Inbox has a new
 # Thread; the Run's result arrives later as a `message.out`. data: task_id, run_id
 TASK_FIRED = "task.fired"

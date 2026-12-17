@@ -14,6 +14,8 @@
     GET  /events[?replay=1]  text/event-stream of `Event`s (first one is `hello`); with
                           `replay`, undelivered Messages out follow `hello` in order
     POST /messages-out/ack {"ids": [int]}                    mark Messages out delivered
+    GET  /approvals[?thread_id=ID]  -> {"approvals": [Approval]}   the pending ones
+    POST /approvals/{id}/answer {"answer": "once"|"always"|"deny"} -> Approval
     GET  /tasks           -> {"tasks": [Task]}              the active Tasks
     POST /tasks           {"kind": "schedule", "prompt": str, "cron": str}
                           {"kind": "timer", "prompt": str, "in_seconds": number | "at": str}
@@ -32,13 +34,22 @@ from typing import Any
 
 from aiohttp import web
 
-from pukumahi.agent import Agent
+from pukumahi.agent import Agent, AlwaysAllowUnavailable, ApprovalPending
 from pukumahi.data.memory import MemoryRejected
-from pukumahi.data.storage import TaskNotActive, TaskNotFound, ThreadNotFailed, ThreadNotFound
+from pukumahi.data.storage import (
+    ApprovalNotFound,
+    ApprovalNotPending,
+    TaskNotActive,
+    TaskNotFound,
+    ThreadNotFailed,
+    ThreadNotFound,
+)
 from pukumahi.events import HELLO, MESSAGE_OUT, Event
+from pukumahi.permissions import PermissionsError
 from pukumahi.scheduler import TaskError
 from pukumahi.wire import (
     SentMessage,
+    approval_to_dict,
     memory_to_dict,
     out_message_event,
     summary_to_dict,
@@ -59,6 +70,8 @@ def build_app(agent: Agent) -> web.Application:
     app.router.add_post("/threads/{thread_id}/archive", archive_thread)
     app.router.add_delete("/threads/{thread_id}", delete_thread)
     app.router.add_post("/messages-out/ack", ack_messages_out)
+    app.router.add_get("/approvals", list_approvals)
+    app.router.add_post("/approvals/{approval_id}/answer", answer_approval)
     app.router.add_get("/tasks", list_tasks)
     app.router.add_post("/tasks", create_task)
     app.router.add_post("/tasks/{task_id}/cancel", cancel_task)
@@ -89,6 +102,8 @@ async def post_message(request: web.Request) -> web.Response:
         stored = await agent.send_message(thread_id, text)
     except ThreadNotFound as exc:
         return _error(404, str(exc))
+    except ApprovalPending as exc:
+        return _error(409, str(exc))
     return web.json_response(SentMessage(stored.thread_id, stored.id).to_dict())
 
 
@@ -148,6 +163,30 @@ async def ack_messages_out(request: web.Request) -> web.Response:
         return _error(400, 'body must be {"ids": [integer]}')
     await request.app[AGENT].acknowledge(ids)
     return web.json_response({})
+
+
+async def list_approvals(request: web.Request) -> web.Response:
+    approvals = await request.app[AGENT].list_approvals(request.query.get("thread_id"))
+    return web.json_response({"approvals": [approval_to_dict(a) for a in approvals]})
+
+
+async def answer_approval(request: web.Request) -> web.Response:
+    try:
+        approval_id = int(request.match_info["approval_id"])
+        answer = (await request.json())["answer"]
+        if answer not in ("once", "always", "deny"):
+            raise ValueError
+    except (ValueError, KeyError, TypeError):
+        return _error(400, 'body must be {"answer": "once" | "always" | "deny"}')
+    try:
+        approval = await request.app[AGENT].answer_approval(approval_id, answer)
+    except ApprovalNotFound as exc:
+        return _error(404, str(exc))
+    except (ApprovalNotPending, PermissionsError) as exc:
+        return _error(409, str(exc))
+    except AlwaysAllowUnavailable as exc:
+        return _error(400, str(exc))
+    return web.json_response(approval_to_dict(approval))
 
 
 async def list_tasks(request: web.Request) -> web.Response:

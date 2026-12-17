@@ -73,7 +73,8 @@ def _root(workspace: Path) -> Path:
     return workspace.resolve()
 
 
-def _confine(workspace: Path, raw: str) -> Path:
+def confine(workspace: Path, raw: str) -> Path:
+    """The real path `raw` names, if it is inside the workspace; else `ToolError`."""
     root = _root(workspace)
     path = (root / raw).resolve()  # an absolute `raw` replaces the root
     if not path.is_relative_to(root):
@@ -83,7 +84,7 @@ def _confine(workspace: Path, raw: str) -> Path:
 
 async def _read(workspace: Path, arguments: dict[str, Any]) -> ToolOutput:
     raw = _string(arguments, "path")
-    path = _confine(workspace, raw)
+    path = confine(workspace, raw)
 
     def read() -> str:
         try:
@@ -105,7 +106,7 @@ async def _read(workspace: Path, arguments: dict[str, Any]) -> ToolOutput:
 async def _write(workspace: Path, arguments: dict[str, Any]) -> ToolOutput:
     raw = _string(arguments, "path")
     content = _string(arguments, "content")
-    path = _confine(workspace, raw)
+    path = confine(workspace, raw)
 
     def write() -> int:
         try:

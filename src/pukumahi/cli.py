@@ -11,7 +11,14 @@ from collections.abc import Sequence
 from typing import Any
 
 from pukumahi.client import AgentClient, AgentError
-from pukumahi.events import REPLY_DELTA, REPLY_FAILED, TOOL_FINISHED, TOOL_STARTED
+from pukumahi.data.storage import ApprovalAnswer
+from pukumahi.events import (
+    APPROVAL_REQUESTED,
+    REPLY_DELTA,
+    REPLY_FAILED,
+    TOOL_FINISHED,
+    TOOL_STARTED,
+)
 from pukumahi.slash import SlashCommand, SlashContext, SlashError, parse_slash, run_slash
 
 DEFAULT_URL = "http://127.0.0.1:8765"
@@ -91,12 +98,54 @@ async def _send(url: str, text: str, thread_id: str | None, no_wait: bool) -> in
                     write(("" if at_line_start else "\n") + describe_call(event.data) + "\n")
                 elif event.type == TOOL_FINISHED:
                     write(describe_result(event.data))
+                elif event.type == APPROVAL_REQUESTED:
+                    write("" if at_line_start else "\n")
+                    await _answer_approval(client, event.data["approval"])
                 elif event.type == REPLY_FAILED:
                     write("" if at_line_start else "\n")
                     print(f"error: {event.data['error']}", file=sys.stderr)
                     return 1
             write("" if at_line_start else "\n")
         return 0
+
+
+KEY_ANSWERS: dict[str, ApprovalAnswer] = {
+    "y": "once",
+    "yes": "once",
+    "a": "always",
+    "always": "always",
+    "n": "deny",
+    "no": "deny",
+    "deny": "deny",
+}
+
+
+async def _answer_approval(client: AgentClient, approval: dict[str, Any]) -> None:
+    """Show an Approval on the terminal and send the person's answer. No answer (end of input)
+    is a denial: nothing runs without a yes."""
+    print(describe_approval(approval["subject"]), file=sys.stderr)
+    can_always = approval["subject"].get("always_rule") is not None
+    options = (
+        "[y] approve once  [a] always allow  [n] deny"
+        if can_always
+        else ("[y] approve once  [n] deny")
+    )
+    answer: ApprovalAnswer | None = None
+    while answer is None:
+        print(f"{options}: ", end="", file=sys.stderr, flush=True)
+        line = await asyncio.to_thread(sys.stdin.readline)
+        if not line:
+            print("(no answer: denied)", file=sys.stderr)
+            answer = "deny"
+            break
+        answer = KEY_ANSWERS.get(line.strip().lower())
+        if answer == "always" and not can_always:
+            print("this action cannot be always allowed", file=sys.stderr)
+            answer = None
+    try:
+        await client.answer_approval(approval["id"], answer)
+    except AgentError as exc:  # e.g. answered meanwhile from another CLI
+        print(f"error: {exc}", file=sys.stderr)
 
 
 RESULT_LINES_SHOWN = 8
@@ -112,6 +161,16 @@ def describe_call(data: dict[str, Any]) -> str:
         first, *more = arguments["command"].splitlines() or [""]
         return f"[tool] bash: {first}{' ...' if more else ''}"
     return f"[tool] {name} {json.dumps(arguments)}"
+
+
+def describe_approval(subject: dict[str, Any]) -> str:
+    """What the person is asked to approve: a line, and the whole command for a multi-line
+    `bash` command, which the summary line cuts short."""
+    text = f"approval needed: {subject['summary']}"
+    command = subject.get("arguments", {}).get("command")
+    if subject.get("tool") == "bash" and isinstance(command, str) and "\n" in command.strip():
+        text += "\n" + "".join(f"  {line}\n" for line in command.strip().splitlines()).rstrip()
+    return text
 
 
 def describe_result(data: dict[str, Any]) -> str:

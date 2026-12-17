@@ -5,7 +5,7 @@
 Everything the Agent sends arrives through one worker (`listen`) that subscribes to the event
 stream with replay, hands each event to `handle_event`, and acknowledges Messages out once
 handled. `handle_event` is the single place that decides what an event does to the screens;
-later tickets add their event types there (Approvals, #7).
+later tickets add their event types there.
 """
 
 from __future__ import annotations
@@ -133,6 +133,7 @@ class PukumahiApp(App[None]):
         thread = self.open_thread
         if thread is not None:
             await thread.sync()
+            await thread.refresh_approvals()
 
     async def handle_event(self, event: Event) -> None:
         thread = self.open_thread
@@ -162,8 +163,11 @@ class PukumahiApp(App[None]):
             await self.client.ack([event.data["id"]])  # handled: any CLI's ack delivers it
 
     def _announce(self, event: Event) -> None:
-        """A Notification: the Agent has a new message in a Thread that is not on screen."""
+        """A Notification: the Agent has a new message, or needs an Approval, in a Thread that
+        is not on screen."""
         match event.data["kind"]:
+            case "approval":
+                self.notify(event.data["summary"], title="Approval needed", markup=False)
             case "failed":
                 self.notify(
                     f"Failed after {event.data['attempts']} attempts: {event.data['error']}",

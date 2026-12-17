@@ -2,8 +2,8 @@
 box to reply in.
 
 Seams for later tickets:
-- `handle_event` is where Thread-scoped events are turned into widgets (#7 adds Approval
-  prompts here, with their keys as bindings on this screen).
+- `handle_event` is where Thread-scoped events are turned into widgets (Approval prompts,
+  #7: `ApprovalPrompt` takes the focus and carries the answer keys).
 - `submit` is where typed text goes; `/commands` are handed to `PukumahiApp.run_command` first.
 """
 
@@ -20,7 +20,10 @@ from textual.screen import Screen
 from textual.widgets import Footer, Input, Markdown, Static
 
 from pukumahi.client import AgentError, NotFound
+from pukumahi.data.storage import Approval, ApprovalAnswer
 from pukumahi.events import (
+    APPROVAL_REQUESTED,
+    APPROVAL_RESOLVED,
     MESSAGE_OUT,
     MESSAGE_RECEIVED,
     REPLY_DELTA,
@@ -31,7 +34,9 @@ from pukumahi.events import (
     Event,
 )
 from pukumahi.harness.messages import ToolResultMessage, UserMessage
+from pukumahi.tui.approval import ApprovalPrompt
 from pukumahi.tui.render import ToolCallView, message_widgets
+from pukumahi.wire import approval_from_dict
 
 if TYPE_CHECKING:
     from pukumahi.tui.app import PukumahiApp
@@ -58,6 +63,8 @@ class ThreadScreen(Screen[None]):
         self._early: list[Event] = []  # events for a Thread we are still creating
         self._rendered: set[int] = set()  # ids of stored messages already on screen
         self._streamed = ""  # reply text received so far
+        self._prompts: dict[int, ApprovalPrompt] = {}  # pending Approvals on screen, by id
+        self._resolved: set[int] = set()  # answered before their prompt could be shown
         self._syncing = asyncio.Lock()
         self._composed = asyncio.Event()  # the widgets exist; events may arrive before that
 
@@ -79,6 +86,7 @@ class ThreadScreen(Screen[None]):
         self.query_one(Input).focus()
         if self.thread_id is not None:
             await self.sync()
+            await self.refresh_approvals()
             await self.mark_read()
 
     # Events
@@ -111,6 +119,16 @@ class ThreadScreen(Screen[None]):
             await self._add(Static(f"error: {event.data['error']}", markup=False, classes="error"))
         elif event.type == MESSAGE_RECEIVED:
             await self.sync()
+        elif event.type == APPROVAL_REQUESTED:
+            await self._clear_live()  # the Run is parked: the prompt says what it waits for
+            await self.show_approval(approval_from_dict(event.data["approval"]))
+        elif event.type == APPROVAL_RESOLVED:
+            approval = approval_from_dict(event.data["approval"])
+            await self.hide_approval(approval.id)
+            if approval.state == "dropped":
+                await self.sync()  # the Thread notes why
+        elif event.type == MESSAGE_OUT and event.data["kind"] == "approval":
+            await self.mark_read()  # the prompt is on screen
         elif event.type == MESSAGE_OUT:
             await self.sync()
             await self._clear_live()  # the reply is complete (late deltas may have re-shown it)
@@ -157,6 +175,39 @@ class ThreadScreen(Screen[None]):
         """Show text that is not part of the Thread (a command's output)."""
         await self._composed.wait()
         await self._add(Static(text, markup=False, classes="note"))
+
+    # Approvals
+
+    async def refresh_approvals(self) -> None:
+        """Show the Approvals this Thread is waiting on (asked while the screen was not open)."""
+        if self.thread_id is not None:
+            for approval in await self.pukumahi.client.list_approvals(self.thread_id):
+                await self.show_approval(approval)
+
+    async def show_approval(self, approval: Approval) -> None:
+        if approval.id in self._prompts or approval.id in self._resolved:
+            return
+        prompt = ApprovalPrompt(approval)
+        self._prompts[approval.id] = prompt
+        await self._add(prompt)
+        prompt.focus()
+
+    async def hide_approval(self, approval_id: int) -> None:
+        self._resolved.add(approval_id)
+        prompt = self._prompts.pop(approval_id, None)
+        if prompt is not None:
+            await prompt.remove()
+        if not self._prompts:
+            self.query_one(Input).focus()
+
+    async def answer_approval(self, approval: Approval, answer: ApprovalAnswer) -> None:
+        """The person pressed a key on a prompt."""
+        try:
+            await self.pukumahi.client.answer_approval(approval.id, answer)
+        except AgentError as exc:
+            self.notify(str(exc), title="Not answered", severity="error", markup=False)
+            return
+        await self.hide_approval(approval.id)
 
     async def _add(self, widget: Static | Markdown | ToolCallView) -> None:
         history = self.query_one("#history", VerticalScroll)

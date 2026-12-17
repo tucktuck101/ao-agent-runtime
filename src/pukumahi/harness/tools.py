@@ -62,12 +62,36 @@ class Allow:
 
 @dataclass(frozen=True)
 class Block:
-    """Do not run the call; the model gets `reason` as an error result."""
+    """Do not run the call; the model gets `reason` as an error result. With `end_run`, the
+    Run stops after the result is recorded (the person denied it)."""
 
     reason: str
+    end_run: bool = False
 
 
-Decision = Allow | Block
+@dataclass(frozen=True)
+class Park:
+    """Not yet: the call waits for the Approval `approval_id`. The loop stops without recording
+    a result; running it again over the same history asks the gate again."""
+
+    approval_id: int
+
+
+Decision = Allow | Block | Park
+
+
+class RunParked(Exception):
+    """Raised by the loop when the gate parked a call: the Run waits for an Approval."""
+
+    def __init__(self, approval_id: int) -> None:
+        super().__init__(f"waiting for Approval {approval_id}")
+        self.approval_id = approval_id
+
+
+class RunEnded(Exception):
+    """Raised by the loop when the gate ended the Run (the person denied a call). The call's
+    error result is already recorded."""
+
 
 # Asked before every call to a gated Tool.
 ToolGate = Callable[[ToolCall, Tool], Awaitable[Decision]]

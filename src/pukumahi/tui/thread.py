@@ -1,0 +1,194 @@
+"""A Thread on screen: history (Tool calls collapsed inline), a live streamed reply, and the
+box to reply in.
+
+Seams for later tickets:
+- `handle_event` is where Thread-scoped events are turned into widgets (#7 adds Approval
+  prompts here, with their keys as bindings on this screen).
+- `submit` is where typed text goes (#13 intercepts `/commands` before it is sent).
+"""
+
+from __future__ import annotations
+
+import asyncio
+from typing import TYPE_CHECKING, ClassVar
+
+from textual import on
+from textual.app import ComposeResult
+from textual.binding import Binding, BindingType
+from textual.containers import VerticalScroll
+from textual.screen import Screen
+from textual.widgets import Footer, Input, Markdown, Static
+
+from pukumahi.client import AgentError
+from pukumahi.events import (
+    MESSAGE_OUT,
+    MESSAGE_RECEIVED,
+    REPLY_DELTA,
+    REPLY_FAILED,
+    REPLY_STARTED,
+    TOOL_FINISHED,
+    TOOL_STARTED,
+    Event,
+)
+from pukumahi.harness.messages import ToolResultMessage, UserMessage
+from pukumahi.tui.render import ToolCallView, message_widgets
+
+if TYPE_CHECKING:
+    from pukumahi.tui.app import PukumahiApp
+
+LIVE = "live-reply"
+
+
+class ThreadScreen(Screen[None]):
+    DEFAULT_CSS = """
+    ThreadScreen #history { padding: 0 1; }
+    ThreadScreen .message { margin: 1 0 0 0; }
+    ThreadScreen .user { color: $accent; }
+    ThreadScreen .error { color: $error; margin: 1 0 0 0; }
+    ThreadScreen #live-reply { margin: 1 0 0 0; color: $text-muted; }
+    """
+    BINDINGS: ClassVar[list[BindingType]] = [Binding("escape", "back", "Inbox")]
+
+    def __init__(self, thread_id: str | None) -> None:
+        super().__init__()
+        self.thread_id = thread_id  # None: a new Thread, created by the first message
+        self._sending = False
+        self._early: list[Event] = []  # events for a Thread we are still creating
+        self._rendered: set[int] = set()  # ids of stored messages already on screen
+        self._streamed = ""  # reply text received so far
+        self._syncing = asyncio.Lock()
+        self._composed = asyncio.Event()  # the widgets exist; events may arrive before that
+
+    @property
+    def pukumahi(self) -> PukumahiApp:
+        from pukumahi.tui.app import PukumahiApp
+
+        assert isinstance(self.app, PukumahiApp)
+        return self.app
+
+    def compose(self) -> ComposeResult:
+        yield Static(f"Thread {self.thread_id or '(new)'}", id="title")
+        yield VerticalScroll(id="history")
+        yield Input(placeholder="Reply…  (escape: back to the Inbox)", id="reply")
+        yield Footer()
+
+    async def on_mount(self) -> None:
+        self._composed.set()
+        self.query_one(Input).focus()
+        if self.thread_id is not None:
+            await self.sync()
+            await self.mark_read()
+
+    # Events
+
+    def claims(self, event: Event) -> bool:
+        """Is the event about the Thread on screen (or the one being created)?"""
+        if self.thread_id is None:
+            return self._sending and event.thread_id is not None
+        return event.thread_id == self.thread_id
+
+    async def handle_event(self, event: Event) -> None:
+        await self._composed.wait()
+        if self.thread_id is None:
+            self._early.append(event)  # replayed once the first message has named the Thread
+            return
+        if event.type == REPLY_STARTED:
+            self._streamed = ""
+            await self._show_live("…")
+        elif event.type == REPLY_DELTA:
+            self._streamed += event.data["text"]
+            await self._show_live(self._streamed)
+        elif event.type == TOOL_STARTED:
+            await self._show_live(f"running {event.data['name']}…")
+        elif event.type == TOOL_FINISHED:
+            await self.sync()  # the Tool call and its result are stored now
+        elif event.type == REPLY_FAILED:
+            await self._clear_live()
+            await self._add(Static(f"error: {event.data['error']}", markup=False, classes="error"))
+        elif event.type == MESSAGE_RECEIVED:
+            await self.sync()
+        elif event.type == MESSAGE_OUT:
+            await self.sync()
+            await self._clear_live()  # the reply is complete (late deltas may have re-shown it)
+            await self.mark_read()  # it is on screen, so it is read
+
+    async def _show_live(self, text: str) -> None:
+        live = self.query(f"#{LIVE}")
+        if live:
+            live.first(Static).update(text)
+        else:
+            await self._add(Static(text, markup=False, id=LIVE))
+
+    async def _clear_live(self) -> None:
+        self._streamed = ""
+        await self.query(f"#{LIVE}").remove()
+
+    # History
+
+    async def sync(self) -> None:
+        """Show stored messages not on screen yet."""
+        if self.thread_id is None:
+            return
+        await self._composed.wait()
+        async with self._syncing:
+            view = await self.pukumahi.client.get_thread(self.thread_id)
+            results = {
+                m.message.tool_call_id: m.message
+                for m in view.messages
+                if isinstance(m.message, ToolResultMessage)
+            }
+            for stored in view.messages:
+                if stored.id in self._rendered:
+                    continue
+                self._rendered.add(stored.id)
+                if not isinstance(stored.message, UserMessage):
+                    await self._clear_live()  # the stored reply replaces the streamed text
+                for widget in message_widgets(stored.message, results):
+                    await self._add(widget)
+
+    async def _add(self, widget: Static | Markdown | ToolCallView) -> None:
+        history = self.query_one("#history", VerticalScroll)
+        live = self.query(f"#{LIVE}")
+        # Stored messages always go above the live reply.
+        if live and widget.id != LIVE:
+            await history.mount(widget, before=live.first())
+        else:
+            await history.mount(widget)
+        history.scroll_end(animate=False)
+
+    async def mark_read(self) -> None:
+        if self.thread_id is not None:
+            await self.pukumahi.client.mark_read(self.thread_id)
+            await self.pukumahi.inbox.refresh_threads()
+
+    # Replying
+
+    @on(Input.Submitted)
+    async def on_submitted(self, event: Input.Submitted) -> None:
+        text = event.value.strip()
+        if text:
+            event.input.value = ""
+            await self.submit(text)
+
+    async def submit(self, text: str) -> None:
+        """Send the person's message to this Thread (starting it if new)."""
+        self._sending = self.thread_id is None
+        try:
+            sent = await self.pukumahi.client.send_message(text, self.thread_id)
+        except AgentError as exc:
+            self._sending = False
+            self.notify(str(exc), title="Not sent", severity="error", markup=False)
+            return
+        if self.thread_id is None:
+            self.thread_id = sent.thread_id
+            self.query_one("#title", Static).update(f"Thread {self.thread_id}")
+            early, self._early, self._sending = self._early, [], False
+            await self.sync()
+            for event in early:
+                if event.thread_id == self.thread_id:
+                    await self.handle_event(event)
+        else:
+            await self.sync()
+
+    async def action_back(self) -> None:
+        self.app.pop_screen()

@@ -2,10 +2,14 @@
 
     POST /messages        {"thread_id": str | null, "text": str} -> SentMessage
     GET  /threads/{id}    -> ThreadView
-    GET  /events          text/event-stream of `Event`s (first one is `hello`)
     GET  /memory          -> {"index": str, "topics": {name: str}}
     POST /memory/remember {"fact": str, "topic": str | null} -> {"text": str}
     POST /memory/forget   {"fact": str} -> {"text": str}
+    GET  /threads         -> {"threads": [ThreadSummary]}   (the Inbox)
+    POST /threads/{id}/read                                  mark the Thread read
+    GET  /events[?replay=1]  text/event-stream of `Event`s (first one is `hello`); with
+                          `replay`, undelivered Messages out follow `hello` in order
+    POST /messages-out/ack {"ids": [int]}                    mark Messages out delivered
 
 Errors are `{"error": str}` with a 4xx status. Handlers only translate HTTP to `Agent`
 operations; behaviour lives in `Agent`.
@@ -22,8 +26,8 @@ from aiohttp import web
 from pukumahi.agent import Agent
 from pukumahi.data.memory import MemoryRejected
 from pukumahi.data.storage import ThreadNotFound
-from pukumahi.events import HELLO, Event
-from pukumahi.wire import SentMessage, memory_to_dict
+from pukumahi.events import HELLO, MESSAGE_OUT, Event
+from pukumahi.wire import SentMessage, memory_to_dict, out_message_event, summary_to_dict
 
 AGENT = web.AppKey("agent", Agent)
 
@@ -32,7 +36,10 @@ def build_app(agent: Agent) -> web.Application:
     app = web.Application()
     app[AGENT] = agent
     app.router.add_post("/messages", post_message)
+    app.router.add_get("/threads", list_threads)
     app.router.add_get("/threads/{thread_id}", get_thread)
+    app.router.add_post("/threads/{thread_id}/read", mark_read)
+    app.router.add_post("/messages-out/ack", ack_messages_out)
     app.router.add_get("/events", get_events)
     app.router.add_get("/memory", get_memory)
     app.router.add_post("/memory/remember", post_remember)
@@ -69,6 +76,30 @@ async def get_thread(request: web.Request) -> web.Response:
     except ThreadNotFound as exc:
         return _error(404, str(exc))
     return web.json_response(view.to_dict())
+
+
+async def list_threads(request: web.Request) -> web.Response:
+    summaries = await request.app[AGENT].list_threads()
+    return web.json_response({"threads": [summary_to_dict(s) for s in summaries]})
+
+
+async def mark_read(request: web.Request) -> web.Response:
+    try:
+        await request.app[AGENT].mark_read(request.match_info["thread_id"])
+    except ThreadNotFound as exc:
+        return _error(404, str(exc))
+    return web.json_response({})
+
+
+async def ack_messages_out(request: web.Request) -> web.Response:
+    try:
+        ids = (await request.json())["ids"]
+        if not isinstance(ids, list) or not all(type(i) is int for i in ids):
+            raise ValueError
+    except (ValueError, KeyError, TypeError):
+        return _error(400, 'body must be {"ids": [integer]}')
+    await request.app[AGENT].acknowledge(ids)
+    return web.json_response({})
 
 
 async def get_memory(request: web.Request) -> web.Response:
@@ -113,13 +144,23 @@ async def post_forget(request: web.Request) -> web.Response:
 
 
 async def get_events(request: web.Request) -> web.StreamResponse:
+    agent = request.app[AGENT]
     response = web.StreamResponse(
         headers={"Content-Type": "text/event-stream", "Cache-Control": "no-cache"}
     )
     await response.prepare(request)
-    with request.app[AGENT].events.subscribe() as events, contextlib.suppress(ConnectionResetError):
+    with agent.events.subscribe() as events, contextlib.suppress(ConnectionResetError):
         await _send(response, Event(HELLO))
+        # Subscribed before reading the backlog, so nothing produced meanwhile is missed; a
+        # Message out can then arrive both ways, and `replayed_through` drops the second copy.
+        replayed_through = 0
+        if request.query.get("replay") == "1":
+            for out in await agent.undelivered_out():
+                await _send(response, out_message_event(out))
+                replayed_through = out.id
         async for event in events:
+            if event.type == MESSAGE_OUT and event.data["id"] <= replayed_through:
+                continue
             await _send(response, event)  # raises when the client has gone away
     return response
 

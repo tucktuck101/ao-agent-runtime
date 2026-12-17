@@ -18,13 +18,16 @@ DEFAULT_URL = "http://127.0.0.1:8765"
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(prog="pukumahi", description="Talk to the Pukumahi Agent.")
+    parser = argparse.ArgumentParser(
+        prog="pukumahi",
+        description="Talk to the Pukumahi Agent. Without a command, opens the Inbox.",
+    )
     parser.add_argument(
         "--url",
         default=os.environ.get("PUKUMAHI_URL", DEFAULT_URL),
         help=f"Agent address (default: $PUKUMAHI_URL or {DEFAULT_URL})",
     )
-    commands = parser.add_subparsers(dest="command", required=True)
+    commands = parser.add_subparsers(dest="command", metavar="command")
     send = commands.add_parser(
         "send",
         help="send a message and print the reply",
@@ -37,6 +40,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         "--no-wait", action="store_true", help="print the Thread ID and return without the reply"
     )
     args = parser.parse_args(argv)
+    if args.command is None:
+        from pukumahi.tui import run  # Textual is only loaded for the full-screen interface
+
+        return run(args.url)
     try:
         command = parse_slash(args.text)
         if command is not None:

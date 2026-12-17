@@ -7,9 +7,10 @@ outside the implementation (`data/sqlite.py`) may import `sqlite3`; ruff enforce
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Literal, Protocol
+from typing import Any, Literal, Protocol
 
 from pukumahi.harness.messages import Message
 
@@ -32,6 +33,31 @@ class StoredMessage:
     id: int  # increasing in the order messages were stored
     thread_id: str
     message: Message
+    created_at: datetime
+
+
+@dataclass(frozen=True)
+class ThreadSummary:
+    """A Thread as the Inbox lists it."""
+
+    thread: Thread
+    unread: bool  # the Agent produced something here that has not been marked read
+    last_message: StoredMessage
+
+
+@dataclass(frozen=True)
+class OutMessage:
+    """One entry of Messages out: something the Agent produced for the person.
+
+    `id` increases in production order. `kind` says what it is (`message`: the Agent replied;
+    later tickets add Approvals, interruptions, ...); `payload` is JSON describing it
+    (`message`: `{"message_id": id of the stored reply}`).
+    """
+
+    id: int
+    thread_id: str
+    kind: str
+    payload: dict[str, Any]
     created_at: datetime
 
 
@@ -62,6 +88,30 @@ class Storage(Protocol):
     async def append_message(
         self, thread_id: str, message: Message, now: datetime
     ) -> StoredMessage: ...
+
+    async def list_threads(self) -> list[ThreadSummary]:
+        """Every Thread, newest activity first (ties: the one with the later message first)."""
+        ...
+
+    async def mark_thread_read(self, thread_id: str) -> None:
+        """Mark everything produced so far in the Thread as read. Raises `ThreadNotFound`."""
+        ...
+
+    # Messages out
+    async def enqueue_out(
+        self, thread_id: str, kind: str, payload: dict[str, Any], now: datetime
+    ) -> OutMessage:
+        """Append to Messages out (undelivered) and make the Thread unread.
+        Raises `ThreadNotFound`."""
+        ...
+
+    async def list_undelivered_out(self) -> list[OutMessage]:
+        """Undelivered Messages out in production order."""
+        ...
+
+    async def ack_out(self, ids: Sequence[int], now: datetime) -> None:
+        """Mark Messages out delivered. Unknown or already delivered ids are ignored."""
+        ...
 
     # Work in
     async def submit_chat(self, thread_id: str | None, text: str, now: datetime) -> StoredMessage:

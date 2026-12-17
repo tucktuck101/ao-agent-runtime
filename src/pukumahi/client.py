@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from types import TracebackType
@@ -12,8 +12,9 @@ from typing import Any, Self
 import aiohttp
 
 from pukumahi.data.memory import MemoryView
+from pukumahi.data.storage import ThreadSummary
 from pukumahi.events import HELLO, REPLY_DELTA, REPLY_DONE, REPLY_FAILED, TOOL_STARTED, Event
-from pukumahi.wire import SentMessage, ThreadView, memory_from_dict
+from pukumahi.wire import SentMessage, ThreadView, memory_from_dict, summary_from_dict
 
 
 class AgentError(Exception):
@@ -85,6 +86,18 @@ class AgentClient:
     async def get_thread(self, thread_id: str) -> ThreadView:
         return ThreadView.from_dict(await self._request("GET", f"/threads/{thread_id}"))
 
+    async def list_threads(self) -> list[ThreadSummary]:
+        """The Inbox: Threads by latest activity, with unread marks."""
+        body = await self._request("GET", "/threads")
+        return [summary_from_dict(raw) for raw in body["threads"]]
+
+    async def mark_read(self, thread_id: str) -> None:
+        await self._request("POST", f"/threads/{thread_id}/read")
+
+    async def ack(self, ids: Sequence[int]) -> None:
+        """Confirm Messages out (their `id`s) were received; they stop being replayed."""
+        await self._request("POST", "/messages-out/ack", {"ids": list(ids)})
+
     async def get_memory(self) -> MemoryView:
         return memory_from_dict(await self._request("GET", "/memory"))
 
@@ -100,10 +113,16 @@ class AgentClient:
         return str(body["text"])
 
     @asynccontextmanager
-    async def events(self) -> AsyncIterator[AsyncIterator[Event]]:
-        """Subscribe to the live event stream. The subscription is active on entry."""
+    async def events(self, *, replay: bool = False) -> AsyncIterator[AsyncIterator[Event]]:
+        """Subscribe to the live event stream. The subscription is active on entry.
+
+        With `replay`, Messages out no CLI has acknowledged yet are sent first (right after
+        the subscription is live), in production order, then live events follow. Acknowledge
+        them with `ack` once handled."""
         try:
-            async with self._session.get(f"{self._url}/events") as response:
+            async with self._session.get(
+                f"{self._url}/events", params={"replay": "1"} if replay else None
+            ) as response:
                 if response.status != 200:
                     raise AgentError(f"events stream failed: HTTP {response.status}")
                 stream = _parse_events(response)

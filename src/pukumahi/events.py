@@ -15,6 +15,12 @@ REPLY_STARTED = "reply.started"
 REPLY_DELTA = "reply.delta"  # data: in_reply_to, text
 REPLY_DONE = "reply.done"  # data: in_reply_to, message_id
 REPLY_FAILED = "reply.failed"  # data: in_reply_to, error
+MESSAGE_RECEIVED = "message.received"  # a person's message was stored. data: message_id
+# The Agent produced something for the person (an entry of Messages out). Delivered live to
+# every open CLI, and replayed to a CLI that connects asking for it until some CLI
+# acknowledges it. data: id (production order), kind, plus the kind's payload
+# (`message`: message_id).
+MESSAGE_OUT = "message.out"
 # Tool activity inside a reply, between `reply.started` and the terminal event; carries
 # `in_reply_to` and the model's `call_id`.
 TOOL_STARTED = "tool.started"  # data: call_id, name, arguments

@@ -10,7 +10,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import io
-from collections.abc import Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -21,6 +21,7 @@ from pukumahi.agent import Agent
 from pukumahi.client import AgentClient
 from pukumahi.config import AgentConfigFile
 from pukumahi.data.sqlite import SqliteStorage
+from pukumahi.events import Event
 from pukumahi.harness.clock import ManualClock
 from pukumahi.harness.providers.fake import ScriptedProvider
 
@@ -43,7 +44,9 @@ class AgentHarness:
         self._agent_fields: dict[str, str] = {}
         self.write_agent_yaml(name="Testy", system_prompt="You are a test agent.", model="m1")
         self._agent: Agent | None = None
+        self._port = 0  # fixed after the first start, so a restarted Agent keeps its address
         self._client: AgentClient | None = None
+        self._extra_clients: list[AgentClient] = []
 
     @property
     def agent(self) -> Agent:
@@ -69,11 +72,22 @@ class AgentHarness:
             workspace=self.workspace,
             memory_dir=self.memory_dir,
             config=AgentConfigFile.load(self.agent_yaml),
+            port=self._port,
         )
         await self._agent.start()
+        self._port = self._agent.port
         self._client = AgentClient(self._agent.url)
 
+    def connect(self) -> AgentClient:
+        """Another client of the running Agent: a second open CLI."""
+        client = AgentClient(self.agent.url)
+        self._extra_clients.append(client)
+        return client
+
     async def stop(self) -> None:
+        for extra in self._extra_clients:
+            await extra.close()
+        self._extra_clients.clear()
         if self._client is not None:
             await self._client.close()
             self._client = None
@@ -98,7 +112,43 @@ class AgentHarness:
         return CliResult(code, out.getvalue(), err.getvalue())
 
 
-async def eventually(check: Callable[[], bool]) -> None:
-    """Wait until `check()` is true (the per-test timeout bounds the wait)."""
-    while not check():  # noqa: ASYNC110 - polling real subprocess/file state, no event to await
-        await asyncio.sleep(0.01)
+async def take(
+    events: AsyncIterator[Event],
+    count: int,
+    *,
+    types: set[str] | None = None,
+    within: float = 5,
+) -> list[Event]:
+    """The next `count` events (of the given `types`) from a stream; fails rather than hangs."""
+
+    async def collect() -> list[Event]:
+        taken: list[Event] = []
+        while len(taken) < count:
+            event = await anext(events)
+            if types is None or event.type in types:
+                taken.append(event)
+        return taken
+
+    return await asyncio.wait_for(collect(), within)
+
+
+def configured_prompt(system_prompt: str) -> str:
+    """The `agent.yaml` part of a system prompt the model received (the Agent appends its
+    Memory section after it)."""
+    return system_prompt.split("\n\n# Memory\n", 1)[0]
+
+
+async def eventually(condition: Callable[[], bool | Awaitable[bool]], *, within: float = 5) -> None:
+    """Wait (in real time) until `condition()` holds, e.g. for a live event to be handled."""
+
+    async def poll() -> None:
+        while True:
+            holds = condition()
+            if (await holds) if isinstance(holds, Awaitable) else holds:
+                return
+            await asyncio.sleep(0.01)
+
+    try:
+        await asyncio.wait_for(poll(), within)
+    except TimeoutError:
+        raise AssertionError("condition not met in time") from None

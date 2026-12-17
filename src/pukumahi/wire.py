@@ -10,7 +10,8 @@ from datetime import datetime
 from typing import Any
 
 from pukumahi.data.memory import MemoryView
-from pukumahi.data.storage import StoredMessage, Thread
+from pukumahi.data.storage import OutMessage, StoredMessage, Thread, ThreadSummary
+from pukumahi.events import MESSAGE_OUT, Event
 from pukumahi.harness.messages import message_from_dict, message_to_dict
 
 
@@ -39,14 +40,7 @@ class ThreadView:
             "id": self.thread.id,
             "created_at": self.thread.created_at.isoformat(),
             "updated_at": self.thread.updated_at.isoformat(),
-            "messages": [
-                {
-                    "id": m.id,
-                    "message": message_to_dict(m.message),
-                    "created_at": m.created_at.isoformat(),
-                }
-                for m in self.messages
-            ],
+            "messages": [_stored_to_dict(m) for m in self.messages],
         }
 
     @classmethod
@@ -56,16 +50,50 @@ class ThreadView:
             created_at=datetime.fromisoformat(raw["created_at"]),
             updated_at=datetime.fromisoformat(raw["updated_at"]),
         )
-        messages = [
-            StoredMessage(
-                id=m["id"],
-                thread_id=thread.id,
-                message=message_from_dict(m["message"]),
-                created_at=datetime.fromisoformat(m["created_at"]),
-            )
-            for m in raw["messages"]
-        ]
+        messages = [_stored_from_dict(thread.id, m) for m in raw["messages"]]
         return cls(thread=thread, messages=messages)
+
+
+def summary_to_dict(summary: ThreadSummary) -> dict[str, Any]:
+    thread = summary.thread
+    return {
+        "id": thread.id,
+        "created_at": thread.created_at.isoformat(),
+        "updated_at": thread.updated_at.isoformat(),
+        "unread": summary.unread,
+        "last_message": _stored_to_dict(summary.last_message),
+    }
+
+
+def summary_from_dict(raw: dict[str, Any]) -> ThreadSummary:
+    thread = Thread(
+        id=raw["id"],
+        created_at=datetime.fromisoformat(raw["created_at"]),
+        updated_at=datetime.fromisoformat(raw["updated_at"]),
+    )
+    return ThreadSummary(thread, raw["unread"], _stored_from_dict(thread.id, raw["last_message"]))
+
+
+def out_message_event(out: OutMessage) -> Event:
+    """How a Message out travels on the event stream."""
+    return Event(MESSAGE_OUT, out.thread_id, {"id": out.id, "kind": out.kind, **out.payload})
+
+
+def _stored_to_dict(m: StoredMessage) -> dict[str, Any]:
+    return {
+        "id": m.id,
+        "message": message_to_dict(m.message),
+        "created_at": m.created_at.isoformat(),
+    }
+
+
+def _stored_from_dict(thread_id: str, raw: dict[str, Any]) -> StoredMessage:
+    return StoredMessage(
+        id=raw["id"],
+        thread_id=thread_id,
+        message=message_from_dict(raw["message"]),
+        created_at=datetime.fromisoformat(raw["created_at"]),
+    )
 
 
 def memory_to_dict(view: MemoryView) -> dict[str, Any]:

@@ -6,7 +6,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -14,8 +14,16 @@ from aiohttp import web
 
 from pukumahi.config import AgentConfig
 from pukumahi.data.memory import Memory, MemoryView
-from pukumahi.data.storage import Storage, StoredMessage, ThreadNotFound, WorkItem
+from pukumahi.data.storage import (
+    OutMessage,
+    Storage,
+    StoredMessage,
+    ThreadNotFound,
+    ThreadSummary,
+    WorkItem,
+)
 from pukumahi.events import (
+    MESSAGE_RECEIVED,
     REPLY_DELTA,
     REPLY_DONE,
     REPLY_FAILED,
@@ -32,7 +40,7 @@ from pukumahi.harness.provider import Provider, TextDelta
 from pukumahi.harness.tools import Allow, Decision, Tool, ToolRegistry
 from pukumahi.runner.memory_tools import memory_tools
 from pukumahi.runner.tools import workspace_tools
-from pukumahi.wire import ThreadView
+from pukumahi.wire import ThreadView, out_message_event
 
 log = logging.getLogger(__name__)
 
@@ -96,6 +104,10 @@ class Agent:
         await self.storage.close()
 
     @property
+    def port(self) -> int:
+        return self._port
+
+    @property
     def url(self) -> str:
         return f"http://{self._host}:{self._port}"
 
@@ -106,7 +118,32 @@ class Agent:
         Raises `ThreadNotFound`."""
         stored = await self.storage.submit_chat(thread_id, text, self.clock.now())
         self._wake.set()
+        self.events.publish(Event(MESSAGE_RECEIVED, stored.thread_id, {"message_id": stored.id}))
         return stored
+
+    async def list_threads(self) -> list[ThreadSummary]:
+        """The Inbox: Threads by latest activity, with unread marks."""
+        return await self.storage.list_threads()
+
+    async def mark_read(self, thread_id: str) -> None:
+        """Raises `ThreadNotFound`."""
+        await self.storage.mark_thread_read(thread_id)
+
+    async def undelivered_out(self) -> list[OutMessage]:
+        """Messages out no CLI has acknowledged yet, in production order."""
+        return await self.storage.list_undelivered_out()
+
+    async def acknowledge(self, ids: Sequence[int]) -> None:
+        """A CLI confirms it received these Messages out; they are delivered for everyone."""
+        await self.storage.ack_out(ids, self.clock.now())
+
+    async def send_out(self, thread_id: str, kind: str, payload: dict[str, Any]) -> OutMessage:
+        """Produce a Message out: queue it for delivery, make the Thread unread, and push it
+        to every open CLI. Every way the Agent reaches the person goes through here.
+        Raises `ThreadNotFound`."""
+        out = await self.storage.enqueue_out(thread_id, kind, payload, self.clock.now())
+        self.events.publish(out_message_event(out))
+        return out
 
     async def get_thread(self, thread_id: str) -> ThreadView:
         """Raises `ThreadNotFound`."""
@@ -152,6 +189,7 @@ class Agent:
             )
             return
         await self.storage.complete_work(item.id, self.clock.now())
+        await self.send_out(item.thread_id, "message", {"message_id": reply.id})
         self.events.publish(
             Event(
                 REPLY_DONE,

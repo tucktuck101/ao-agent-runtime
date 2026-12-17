@@ -89,6 +89,22 @@ async def inbox_state(scene: Scene, run: Run) -> object:
     )
 
 
+async def tasks_state(scene: Scene, run: Run) -> object:
+    tasks = await scene.harness.client.list_tasks()
+    return ([(t.id, t.kind, t.prompt, t.status, t.trigger, t.next_due_at) for t in tasks], run.ok)
+
+
+async def one_schedule(scene: Scene) -> None:
+    await scene.harness.client.create_schedule("0 8 * * 1-5", "check X")
+
+
+def last_tool_result(context: Context) -> str:
+    """The text of the Tool result the model has just been given."""
+    result = context.messages[-1]
+    assert isinstance(result, ToolResultMessage)
+    return result.text
+
+
 async def two_facts(scene: Scene) -> None:
     await scene.harness.client.remember(CAT)
     await scene.harness.client.remember(TEA)
@@ -136,6 +152,60 @@ CASES = [
         request="what do you remember?",
         steps=lambda s: [memory_index],
         observe=shown_text,
+    ),
+    Case(
+        "schedule",
+        slash=lambda s: ["send", "/schedule 0 8 * * 1-5 check X"],
+        request="every weekday at 8, check X",
+        steps=lambda s: [
+            CallTool("create_schedule", {"cron": "0 8 * * 1-5", "prompt": "check X"}),
+            "Created.",
+        ],
+        observe=tasks_state,
+    ),
+    Case(
+        "schedule-with-a-bad-cron",
+        slash=lambda s: ["send", '/schedule "61 * * * *" check X'],
+        request="at minute 61 of every hour, check X",
+        steps=lambda s: [
+            CallTool("create_schedule", {"cron": "61 * * * *", "prompt": "check X"}),
+            "That is not a valid time.",
+        ],
+        observe=tasks_state,
+    ),
+    Case(
+        "timer",
+        slash=lambda s: ["send", "/timer 30m do Y"],
+        request="in half an hour, do Y",
+        steps=lambda s: [
+            CallTool("create_timer", {"prompt": "do Y", "in_seconds": 1800}),
+            "Created.",
+        ],
+        observe=tasks_state,
+    ),
+    Case(
+        "list",
+        prepare=one_schedule,
+        slash=lambda s: ["send", "/list"],
+        request="what is scheduled?",
+        steps=lambda s: [CallTool("list_tasks", {}), last_tool_result],
+        observe=shown_text,
+    ),
+    Case(
+        "cancel",
+        prepare=one_schedule,
+        slash=lambda s: ["send", "/cancel 1"],
+        request="cancel the weekday check",
+        steps=lambda s: [CallTool("cancel_task", {"id": 1}), "Cancelled."],
+        observe=tasks_state,
+    ),
+    Case(
+        "cancel-unknown-task",
+        prepare=one_schedule,
+        slash=lambda s: ["send", "/cancel 99"],
+        request="cancel task 99",
+        steps=lambda s: [CallTool("cancel_task", {"id": 99}), "There is no such task."],
+        observe=tasks_state,
     ),
     Case(
         "archive",

@@ -29,6 +29,9 @@ TOOL_FINISHED = "tool.finished"  # data: call_id, name, text, is_error
 # A Thread left the Inbox (archived) or no longer exists (deleted). Lets other CLIs refresh.
 THREAD_ARCHIVED = "thread.archived"
 THREAD_DELETED = "thread.deleted"
+# A Task fired: a Run started a new Thread (`thread_id`) and queued it. The Inbox has a new
+# Thread; the Run's result arrives later as a `message.out`. data: task_id, run_id
+TASK_FIRED = "task.fired"
 HELLO = "hello"  # first event on every stream: the subscription is live
 
 

@@ -21,6 +21,7 @@ from dataclasses import dataclass
 from pukumahi.client import AgentClient
 from pukumahi.data.memory import MemoryView
 from pukumahi.harness.messages import AssistantMessage, Message, ToolCall, UserMessage
+from pukumahi.tasks import format_task, parse_duration
 from pukumahi.wire import ThreadView
 
 
@@ -115,6 +116,57 @@ def format_memory(view: MemoryView) -> str:
     return "\n\n".join(parts)
 
 
+# Tasks
+
+_SCHEDULE_USAGE = "/schedule <cron expression> <what to do>   e.g. /schedule 0 8 * * 1-5 check X"
+_TIMER_USAGE = "/timer <when> <what to do>   when: 90s, 30m, 2h, 1h30m, 1d or 2026-01-31T09:30"
+
+
+def split_schedule(argument: str) -> tuple[str, str]:
+    """`/schedule` argument -> (cron, prompt): the cron expression is the first five words, or
+    whatever is inside leading quotes."""
+    if argument[0] in "\"'":
+        cron, _, prompt = argument[1:].partition(argument[0])
+    else:
+        words = argument.split(None, 5)
+        cron, prompt = " ".join(words[:5]), " ".join(words[5:])
+    if not prompt.strip():
+        raise SlashError(f"usage: {_SCHEDULE_USAGE}")
+    return cron, prompt.strip()
+
+
+async def _schedule(context: SlashContext, argument: str) -> SlashOutcome:
+    cron, prompt = split_schedule(argument)
+    task = await context.client.create_schedule(cron, prompt)
+    return SlashOutcome("Created " + format_task(task))
+
+
+async def _timer(context: SlashContext, argument: str) -> SlashOutcome:
+    when, _, prompt = argument.partition(" ")
+    if not prompt.strip():
+        raise SlashError(f"usage: {_TIMER_USAGE}")
+    seconds = parse_duration(when)
+    client = context.client
+    task = (
+        await client.create_timer(prompt.strip(), in_seconds=seconds)
+        if seconds
+        else await client.create_timer(prompt.strip(), at=when)
+    )
+    return SlashOutcome("Created " + format_task(task))
+
+
+async def _list(context: SlashContext, _: str) -> SlashOutcome:
+    tasks = await context.client.list_tasks()
+    return SlashOutcome("\n".join(map(format_task, tasks)) if tasks else "No active Tasks.")
+
+
+async def _cancel(context: SlashContext, argument: str) -> SlashOutcome:
+    task_id = argument.removeprefix("#")
+    if not task_id.isdecimal():
+        raise SlashError("usage: /cancel <task id>   (see /list)")
+    return SlashOutcome("Cancelled " + format_task(await context.client.cancel_task(int(task_id))))
+
+
 # Threads
 
 
@@ -178,8 +230,7 @@ def _call_line(call: ToolCall) -> str:
 
 
 def format_help() -> str:
-    width = max(len(spec.usage) for spec in COMMANDS.values())
-    return "\n".join(f"{spec.usage.ljust(width)}  {spec.summary}" for spec in COMMANDS.values())
+    return "\n".join(f"{spec.usage}  {spec.summary}" for spec in COMMANDS.values())
 
 
 COMMANDS: dict[str, SlashSpec] = {
@@ -189,6 +240,10 @@ COMMANDS: dict[str, SlashSpec] = {
         "/archive", "Archive this Thread (hide it from the Inbox)", False, _archive
     ),
     "delete": SlashSpec("/delete", "Delete this Thread", False, _delete),
+    "schedule": SlashSpec(_SCHEDULE_USAGE, "Create a recurring Task", True, _schedule),
+    "timer": SlashSpec(_TIMER_USAGE, "Create a one-off Task", True, _timer),
+    "list": SlashSpec("/list", "List active Tasks", False, _list),
+    "cancel": SlashSpec("/cancel <task id>", "Cancel a Task", True, _cancel),
     "remember": SlashSpec("/remember <fact>", "Save a fact to Memory", True, _remember),
     "forget": SlashSpec("/forget <fact>", "Remove a fact from Memory", True, _forget),
     "memory": SlashSpec("/memory", "Show what Memory holds", False, _memory),

@@ -10,7 +10,7 @@ from datetime import datetime
 from typing import Any
 
 from pukumahi.data.memory import MemoryView
-from pukumahi.data.storage import OutMessage, StoredMessage, Thread, ThreadSummary
+from pukumahi.data.storage import OutMessage, StoredMessage, Task, Thread, ThreadSummary
 from pukumahi.events import MESSAGE_OUT, Event
 from pukumahi.harness.messages import message_from_dict, message_to_dict
 
@@ -72,6 +72,39 @@ def summary_from_dict(raw: dict[str, Any]) -> ThreadSummary:
         updated_at=datetime.fromisoformat(raw["updated_at"]),
     )
     return ThreadSummary(thread, raw["unread"], _stored_from_dict(thread.id, raw["last_message"]))
+
+
+def task_to_dict(task: Task) -> dict[str, Any]:
+    return {
+        "id": task.id,
+        "kind": task.kind,
+        "prompt": task.prompt,
+        "status": task.status,
+        "trigger": task.trigger,
+        "next_due_at": task.next_due_at.isoformat() if task.next_due_at else None,
+        "created_at": task.created_at.isoformat(),
+        "last_run_at": task.last_run_at.isoformat() if task.last_run_at else None,
+        "run_count": task.run_count,
+    }
+
+
+def task_from_dict(raw: dict[str, Any]) -> Task:
+    def moment(key: str) -> datetime | None:
+        return datetime.fromisoformat(raw[key]) if raw[key] else None
+
+    created_at = moment("created_at")
+    assert created_at is not None
+    return Task(
+        id=raw["id"],
+        kind=raw["kind"],
+        prompt=raw["prompt"],
+        status=raw["status"],
+        trigger=raw["trigger"],
+        next_due_at=moment("next_due_at"),
+        created_at=created_at,
+        last_run_at=moment("last_run_at"),
+        run_count=raw["run_count"],
+    )
 
 
 def out_message_event(out: OutMessage) -> Event:

@@ -13,13 +13,20 @@ import secrets
 import sqlite3
 from collections.abc import Callable, Sequence
 from contextlib import contextmanager
+from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
 from pukumahi.data.storage import (
+    Firing,
     OutMessage,
     StoredMessage,
+    Task,
+    TaskKind,
+    TaskNotActive,
+    TaskNotFound,
+    TaskStatus,
     Thread,
     ThreadNotFound,
     ThreadSummary,
@@ -73,6 +80,27 @@ MIGRATIONS: list[str] = [
     CREATE INDEX messages_out_undelivered ON messages_out(id) WHERE delivered_at IS NULL;
     CREATE INDEX messages_out_by_thread ON messages_out(thread_id, id);
     ALTER TABLE threads ADD COLUMN last_read_out_id INTEGER NOT NULL DEFAULT 0;
+    """,
+    # Tasks and Runs (#9). `next_due_at` is NULL once a Task has nothing left to do.
+    """
+    CREATE TABLE tasks (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        kind TEXT NOT NULL,
+        prompt TEXT NOT NULL,
+        status TEXT NOT NULL CHECK (status IN ('active', 'done', 'cancelled')),
+        trigger TEXT NOT NULL,
+        next_due_at TEXT,
+        created_at TEXT NOT NULL,
+        last_run_at TEXT,
+        run_count INTEGER NOT NULL DEFAULT 0
+    );
+    CREATE INDEX tasks_due ON tasks(next_due_at) WHERE status = 'active';
+    CREATE TABLE runs (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        task_id INTEGER NOT NULL REFERENCES tasks(id),
+        thread_id TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+        fired_at TEXT NOT NULL
+    );
     """,
     # Archive (#13): an archived Thread is hidden from the Inbox until the person writes in it.
     """
@@ -237,25 +265,123 @@ class SqliteStorage:
 
         await self._run(op)
 
+    # Tasks and Runs
+
+    async def create_task(
+        self,
+        kind: TaskKind,
+        prompt: str,
+        trigger: dict[str, Any],
+        next_due_at: datetime,
+        now: datetime,
+    ) -> Task:
+        def op(conn: sqlite3.Connection) -> Task:
+            cursor = conn.execute(
+                "INSERT INTO tasks (kind, prompt, status, trigger, next_due_at, created_at)"
+                " VALUES (?, ?, 'active', ?, ?, ?)",
+                (kind, prompt, json.dumps(trigger), _ts(next_due_at), _ts(now)),
+            )
+            assert cursor.lastrowid is not None
+            return Task(
+                cursor.lastrowid, kind, prompt, "active", trigger, next_due_at, now, None, 0
+            )
+
+        return await self._run(op)
+
+    async def get_task(self, task_id: int) -> Task | None:
+        def op(conn: sqlite3.Connection) -> Task | None:
+            return _get_task(conn, task_id)
+
+        return await self._run(op)
+
+    async def list_tasks(self) -> list[Task]:
+        def op(conn: sqlite3.Connection) -> list[Task]:
+            rows = conn.execute(
+                f"SELECT {_TASK_COLUMNS} FROM tasks WHERE status = 'active' ORDER BY id"
+            ).fetchall()
+            return [_task(r) for r in rows]
+
+        return await self._run(op)
+
+    async def cancel_task(self, task_id: int) -> Task:
+        def op(conn: sqlite3.Connection) -> Task:
+            with _transaction(conn):
+                task = _get_task(conn, task_id)
+                if task is None:
+                    raise TaskNotFound(task_id)
+                if task.status != "active":
+                    raise TaskNotActive(task_id, task.status)
+                conn.execute(
+                    "UPDATE tasks SET status = 'cancelled', next_due_at = NULL WHERE id = ?",
+                    (task_id,),
+                )
+                return replace(task, status="cancelled", next_due_at=None)
+
+        return await self._run(op)
+
+    async def due_tasks(self, now: datetime) -> list[Task]:
+        def op(conn: sqlite3.Connection) -> list[Task]:
+            rows = conn.execute(
+                f"SELECT {_TASK_COLUMNS} FROM tasks WHERE status = 'active'"
+                " AND next_due_at <= ? ORDER BY next_due_at, id",
+                (_ts(now),),
+            ).fetchall()
+            return [_task(r) for r in rows]
+
+        return await self._run(op)
+
+    async def next_due_at(self) -> datetime | None:
+        def op(conn: sqlite3.Connection) -> datetime | None:
+            row = conn.execute(
+                "SELECT MIN(next_due_at) FROM tasks WHERE status = 'active'"
+            ).fetchone()
+            return _dt(row[0]) if row[0] else None
+
+        return await self._run(op)
+
+    async def fire_task(
+        self, task: Task, now: datetime, next_due_at: datetime | None
+    ) -> Firing | None:
+        def op(conn: sqlite3.Connection) -> Firing | None:
+            with _transaction(conn):
+                current = _get_task(conn, task.id)
+                if (
+                    current is None
+                    or current.status != "active"
+                    or (current.next_due_at != task.next_due_at)
+                ):
+                    return None
+                thread_id = _insert_thread(conn, now)
+                stored = _insert_message(conn, thread_id, UserMessage(task.prompt), now)
+                _insert_work(conn, "run", thread_id, stored.id, now)
+                run_id = conn.execute(
+                    "INSERT INTO runs (task_id, thread_id, fired_at) VALUES (?, ?, ?)",
+                    (task.id, thread_id, _ts(now)),
+                ).lastrowid
+                assert run_id is not None
+                conn.execute(
+                    "UPDATE tasks SET status = ?, next_due_at = ?, last_run_at = ?,"
+                    " run_count = run_count + 1 WHERE id = ?",
+                    (
+                        "active" if next_due_at else "done",
+                        _ts(next_due_at) if next_due_at else None,
+                        _ts(now),
+                        task.id,
+                    ),
+                )
+                return Firing(run_id, task.id, thread_id)
+
+        return await self._run(op)
+
     # Work in
 
     async def submit_chat(self, thread_id: str | None, text: str, now: datetime) -> StoredMessage:
         def op(conn: sqlite3.Connection) -> StoredMessage:
             with _transaction(conn):
-                tid = thread_id
-                if tid is None:
-                    tid = secrets.token_hex(6)
-                    conn.execute(
-                        "INSERT INTO threads (id, created_at, updated_at) VALUES (?, ?, ?)",
-                        (tid, _ts(now), _ts(now)),
-                    )
+                tid = thread_id if thread_id is not None else _insert_thread(conn, now)
                 stored = _insert_message(conn, tid, UserMessage(text), now)
                 conn.execute("UPDATE threads SET archived = 0 WHERE id = ?", (tid,))
-                conn.execute(
-                    "INSERT INTO work_in (kind, thread_id, message_id, status, created_at,"
-                    " updated_at) VALUES ('chat', ?, ?, 'pending', ?, ?)",
-                    (tid, stored.id, _ts(now), _ts(now)),
-                )
+                _insert_work(conn, "chat", tid, stored.id, now)
                 return stored
 
         return await self._run(op)
@@ -317,6 +443,47 @@ def _transaction(conn: sqlite3.Connection) -> Iterator[None]:
         conn.execute("ROLLBACK")
         raise
     conn.execute("COMMIT")
+
+
+def _insert_thread(conn: sqlite3.Connection, now: datetime) -> str:
+    thread_id = secrets.token_hex(6)
+    conn.execute(
+        "INSERT INTO threads (id, created_at, updated_at) VALUES (?, ?, ?)",
+        (thread_id, _ts(now), _ts(now)),
+    )
+    return thread_id
+
+
+def _insert_work(
+    conn: sqlite3.Connection, kind: WorkKind, thread_id: str, message_id: int, now: datetime
+) -> None:
+    conn.execute(
+        "INSERT INTO work_in (kind, thread_id, message_id, status, created_at, updated_at)"
+        " VALUES (?, ?, ?, 'pending', ?, ?)",
+        (kind, thread_id, message_id, _ts(now), _ts(now)),
+    )
+
+
+_TASK_COLUMNS = "id, kind, prompt, status, trigger, next_due_at, created_at, last_run_at, run_count"
+
+
+def _get_task(conn: sqlite3.Connection, task_id: int) -> Task | None:
+    row = conn.execute(f"SELECT {_TASK_COLUMNS} FROM tasks WHERE id = ?", (task_id,)).fetchone()
+    return _task(row) if row else None
+
+
+def _task(row: Any) -> Task:
+    return Task(
+        id=row[0],
+        kind=cast(TaskKind, row[1]),
+        prompt=row[2],
+        status=cast(TaskStatus, row[3]),
+        trigger=json.loads(row[4]),
+        next_due_at=_dt(row[5]) if row[5] else None,
+        created_at=_dt(row[6]),
+        last_run_at=_dt(row[7]) if row[7] else None,
+        run_count=row[8],
+    )
 
 
 def _insert_message(

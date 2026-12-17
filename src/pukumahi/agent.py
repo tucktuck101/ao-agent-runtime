@@ -9,15 +9,18 @@ import logging
 from collections.abc import Awaitable, Callable, Sequence
 from pathlib import Path
 from typing import Any
+from zoneinfo import ZoneInfo
 
 from aiohttp import web
 
 from pukumahi.config import AgentConfig
 from pukumahi.data.memory import Memory, MemoryView
 from pukumahi.data.storage import (
+    Firing,
     OutMessage,
     Storage,
     StoredMessage,
+    Task,
     ThreadNotFound,
     ThreadSummary,
     WorkItem,
@@ -28,6 +31,7 @@ from pukumahi.events import (
     REPLY_DONE,
     REPLY_FAILED,
     REPLY_STARTED,
+    TASK_FIRED,
     THREAD_ARCHIVED,
     THREAD_DELETED,
     TOOL_FINISHED,
@@ -41,8 +45,10 @@ from pukumahi.harness.messages import Message, ToolCall, ToolResultMessage
 from pukumahi.harness.provider import Provider, TextDelta
 from pukumahi.harness.tools import Allow, Decision, Tool, ToolRegistry
 from pukumahi.runner.memory_tools import memory_tools
+from pukumahi.runner.task_tools import task_tools
 from pukumahi.runner.thread_tools import thread_tools
 from pukumahi.runner.tools import workspace_tools
+from pukumahi.scheduler import Scheduler
 from pukumahi.wire import ThreadView, out_message_event
 
 log = logging.getLogger(__name__)
@@ -60,6 +66,7 @@ class Agent:
         workspace: Path,
         memory_dir: Path,
         config: Callable[[], AgentConfig],
+        timezone: ZoneInfo,
         host: str = "127.0.0.1",
         port: int = 0,
     ) -> None:
@@ -71,9 +78,17 @@ class Agent:
         if memory_dir.resolve().is_relative_to(workspace.resolve()):
             raise ValueError(f"the Memory folder {memory_dir} must be outside the workspace")
         self.memory = Memory(memory_dir)
-        # Tools the model can call. Later tickets register theirs (Task: gated=False).
+        # Owns Tasks; `timezone` is the local zone Schedules are read in.
+        self.scheduler = Scheduler(storage, clock, timezone, self._task_fired)
+        # Tools the model can call (Memory, Task and Thread tools are not gated by Permissions
+        # except `delete_thread`).
         self.tools = ToolRegistry(
-            [*workspace_tools(workspace), *memory_tools(self.memory), *thread_tools(self)]
+            [
+                *workspace_tools(workspace),
+                *memory_tools(self.memory),
+                *task_tools(self.scheduler),
+                *thread_tools(self),
+            ]
         )
         # Asked before every call to a gated Tool. #7 replaces it with the Permission check.
         self.gate: Callable[[WorkItem, ToolCall, Tool], Awaitable[Decision]] = _allow_all
@@ -97,8 +112,10 @@ class Agent:
         self._port = self._runner.addresses[0][1]
         self._worker = asyncio.create_task(self._work_forever(), name="agent-worker")
         self._wake.set()  # pick up work left pending by an earlier run
+        self.scheduler.start()
 
     async def stop(self) -> None:
+        await self.scheduler.stop()
         self.events.close()  # ends open event streams so the server can shut down
         if self._runner is not None:
             await self._runner.cleanup()
@@ -159,6 +176,33 @@ class Agent:
         out = await self.storage.enqueue_out(thread_id, kind, payload, self.clock.now())
         self.events.publish(out_message_event(out))
         return out
+
+    async def list_tasks(self) -> list[Task]:
+        """The active Tasks."""
+        return await self.scheduler.list_tasks()
+
+    async def create_schedule(self, cron: str, prompt: str) -> Task:
+        """Raises `TaskError`."""
+        return await self.scheduler.create_schedule(cron, prompt)
+
+    async def create_timer(
+        self, prompt: str, *, in_seconds: float | None = None, at: str | None = None
+    ) -> Task:
+        """Raises `TaskError`."""
+        return await self.scheduler.create_timer(prompt, in_seconds=in_seconds, at=at)
+
+    async def cancel_task(self, task_id: int) -> Task:
+        """Raises `TaskNotFound`, `TaskNotActive`."""
+        return await self.scheduler.cancel_task(task_id)
+
+    def _task_fired(self, firing: Firing) -> None:
+        """A Task fired: its Run is queued as Work in and its Thread is in the Inbox."""
+        self._wake.set()
+        self.events.publish(
+            Event(
+                TASK_FIRED, firing.thread_id, {"task_id": firing.task_id, "run_id": firing.run_id}
+            )
+        )
 
     async def get_thread(self, thread_id: str) -> ThreadView:
         """Raises `ThreadNotFound`."""
@@ -238,7 +282,7 @@ class Agent:
             return ModelChoice(
                 config.model,
                 f"{config.system_prompt}\n\n{self.memory.prompt_section()}\n\n"
-                f"{_current_thread_section(item.thread_id)}",
+                f"{self._time_section()}\n\n{_current_thread_section(item.thread_id)}",
             )
 
         await run_agent_loop(
@@ -251,6 +295,12 @@ class Agent:
         )
         assert run.last_assistant is not None
         return run.last_assistant
+
+    def _time_section(self) -> str:
+        """Tells the model the time, which it cannot know; Tasks are created against it."""
+        now = self.scheduler.now_local()
+        zone = self.scheduler.zone_name
+        return f"# Time\nThe current local time is {now:%A %Y-%m-%d %H:%M} ({zone})."
 
 
 def _current_thread_section(thread_id: str) -> str:

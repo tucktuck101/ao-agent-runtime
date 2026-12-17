@@ -12,9 +12,15 @@ from typing import Any, Self
 import aiohttp
 
 from pukumahi.data.memory import MemoryView
-from pukumahi.data.storage import ThreadSummary
+from pukumahi.data.storage import Task, ThreadSummary
 from pukumahi.events import HELLO, REPLY_DELTA, REPLY_DONE, REPLY_FAILED, TOOL_STARTED, Event
-from pukumahi.wire import SentMessage, ThreadView, memory_from_dict, summary_from_dict
+from pukumahi.wire import (
+    SentMessage,
+    ThreadView,
+    memory_from_dict,
+    summary_from_dict,
+    task_from_dict,
+)
 
 
 class AgentError(Exception):
@@ -109,6 +115,27 @@ class AgentClient:
     async def ack(self, ids: Sequence[int]) -> None:
         """Confirm Messages out (their `id`s) were received; they stop being replayed."""
         await self._request("POST", "/messages-out/ack", {"ids": list(ids)})
+
+    async def list_tasks(self) -> list[Task]:
+        """The active Tasks (Schedules and Timers)."""
+        body = await self._request("GET", "/tasks")
+        return [task_from_dict(raw) for raw in body["tasks"]]
+
+    async def create_schedule(self, cron: str, prompt: str) -> Task:
+        """Create a Schedule from a five-field cron expression (read in the Agent's local
+        time zone)."""
+        body = {"kind": "schedule", "cron": cron, "prompt": prompt}
+        return task_from_dict(await self._request("POST", "/tasks", body))
+
+    async def create_timer(
+        self, prompt: str, *, in_seconds: float | None = None, at: str | None = None
+    ) -> Task:
+        """Create a Timer due in `in_seconds`, or at `at` (ISO date and time, local)."""
+        body = {"kind": "timer", "prompt": prompt, "in_seconds": in_seconds, "at": at}
+        return task_from_dict(await self._request("POST", "/tasks", body))
+
+    async def cancel_task(self, task_id: int) -> Task:
+        return task_from_dict(await self._request("POST", f"/tasks/{task_id}/cancel"))
 
     async def get_memory(self) -> MemoryView:
         return memory_from_dict(await self._request("GET", "/memory"))

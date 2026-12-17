@@ -3,6 +3,7 @@
 from textual.widgets import Input, Static
 
 from pukumahi.harness.messages import UserMessage
+from pukumahi.tui import PukumahiApp
 from tests.support import AgentHarness, eventually
 from tests.test_tui import (
     inbox_shows,
@@ -15,6 +16,10 @@ from tests.test_tui import (
 
 def title(app_screen_title: Static) -> str:
     return str(app_screen_title.content)
+
+
+def thread_open(app: PukumahiApp) -> bool:
+    return app.open_thread is not None and app.open_thread.thread_id is not None
 
 
 async def make_thread(harness: AgentHarness, question: str, reply: str = "ok") -> str:
@@ -52,7 +57,7 @@ async def test_new_inside_a_thread_switches_to_a_blank_thread(harness: AgentHarn
     async with open_cli(harness) as (app, pilot):
         await inbox_shows(app, 1)
         await pilot.press("enter")
-        await eventually(lambda: app.open_thread is not None and app.open_thread.thread_id)
+        await eventually(lambda: thread_open(app))
         first = thread_screen(app)
 
         await pilot.press(*"/new", "enter")
@@ -71,7 +76,7 @@ async def test_archive_inside_a_thread_returns_to_the_inbox_without_it(
     async with open_cli(harness) as (app, pilot):
         await inbox_shows(app, 2)
         await pilot.press("enter")  # the newest Thread: "archive me"
-        await eventually(lambda: app.open_thread is not None and app.open_thread.thread_id)
+        await eventually(lambda: thread_open(app))
         assert thread_screen(app).thread_id == archived
 
         await pilot.press(*"/archive", "enter")
@@ -91,7 +96,7 @@ async def test_delete_inside_a_thread_returns_to_the_inbox_without_it(
     async with open_cli(harness) as (app, pilot):
         await inbox_shows(app, 2)
         await pilot.press("enter")
-        await eventually(lambda: app.open_thread is not None and app.open_thread.thread_id)
+        await eventually(lambda: thread_open(app))
 
         await pilot.press(*"/delete", "enter")
 
@@ -133,7 +138,7 @@ async def test_open_goes_to_a_thread_by_id_even_when_it_is_archived(
 
         await pilot.press("/", *f"open {archived}", "enter")
 
-        await eventually(lambda: app.open_thread is not None and app.open_thread.thread_id)
+        await eventually(lambda: thread_open(app))
         assert thread_screen(app).thread_id == archived
         await eventually(lambda: reply_texts(app) == ["the old answer"])
 
@@ -159,7 +164,7 @@ async def test_help_in_a_thread_lists_the_commands_without_sending_anything(
     async with open_cli(harness) as (app, pilot):
         await inbox_shows(app, 1)
         await pilot.press("enter")
-        await eventually(lambda: app.open_thread is not None and app.open_thread.thread_id)
+        await eventually(lambda: thread_open(app))
 
         await pilot.press(*"/help", "enter")
 
@@ -193,7 +198,7 @@ async def test_a_bad_command_is_reported_and_not_sent_to_the_agent(
     async with open_cli(harness) as (app, pilot):
         await inbox_shows(app, 1)
         await pilot.press("enter")
-        await eventually(lambda: app.open_thread is not None and app.open_thread.thread_id)
+        await eventually(lambda: thread_open(app))
 
         await pilot.press(*"/frobnicate", "enter")
         await eventually(
@@ -225,7 +230,7 @@ async def test_a_thread_deleted_elsewhere_leaves_the_screen_and_the_inbox(
     async with open_cli(harness) as (app, pilot):
         await inbox_shows(app, 2)
         await pilot.press("down", "enter")  # the older Thread
-        await eventually(lambda: app.open_thread is not None and app.open_thread.thread_id)
+        await eventually(lambda: thread_open(app))
         assert thread_screen(app).thread_id == doomed
 
         await harness.connect().delete_thread(doomed)  # another CLI
@@ -256,7 +261,7 @@ async def test_asking_the_agent_to_delete_the_open_thread_closes_it(
     async with open_cli(harness) as (app, pilot):
         await inbox_shows(app, 1)
         await pilot.press("enter")
-        await eventually(lambda: app.open_thread is not None and app.open_thread.thread_id)
+        await eventually(lambda: thread_open(app))
 
         await pilot.press(*"please delete this thread", "enter")
 

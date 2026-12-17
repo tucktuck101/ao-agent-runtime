@@ -2,6 +2,7 @@
 correct and inspect it, in plain language or with Slash commands."""
 
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 import pytest
 
@@ -196,6 +197,7 @@ async def test_the_memory_folder_must_not_be_inside_the_workspace(tmp_path: Path
                 workspace=tmp_path / "ws",
                 memory_dir=tmp_path / "ws" / "memory",
                 config=AgentConfig,
+                timezone=ZoneInfo("UTC"),
             )
     finally:
         await storage.close()

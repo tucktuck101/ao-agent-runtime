@@ -19,6 +19,7 @@ from pukumahi.client import AgentClient, AgentError
 from pukumahi.events import (
     MESSAGE_OUT,
     MESSAGE_RECEIVED,
+    TASK_FIRED,
     THREAD_ARCHIVED,
     THREAD_DELETED,
     Event,
@@ -138,7 +139,13 @@ class PukumahiApp(App[None]):
         claimed = thread is not None and thread.claims(event)
         if thread is not None and claimed:
             await thread.handle_event(event)
-        if event.type in (MESSAGE_OUT, MESSAGE_RECEIVED, THREAD_ARCHIVED, THREAD_DELETED):
+        if event.type in (
+            MESSAGE_OUT,
+            MESSAGE_RECEIVED,
+            TASK_FIRED,
+            THREAD_ARCHIVED,
+            THREAD_DELETED,
+        ):
             await self.inbox.refresh_threads()
         if (
             event.type == THREAD_DELETED

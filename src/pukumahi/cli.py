@@ -32,8 +32,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         "send",
         help="send a message and print the reply",
         description="Send a message and print the reply. A message that is a Slash command "
-        "(/remember <fact>, /forget <fact>, /memory, /open <thread>, /archive, /delete, /help) "
-        "runs that command instead; /archive and /delete act on the Thread given by --thread.",
+        "(/schedule, /timer, /list, /cancel, /remember, /forget, /memory, /open <thread>, "
+        "/archive, /delete, /help) runs that command instead; /archive and /delete act on the "
+        "Thread given by --thread.",
     )
     send.add_argument("text", help="the message or Slash command")
     send.add_argument("--thread", "-t", help="continue this Thread instead of starting one")

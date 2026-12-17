@@ -12,6 +12,11 @@
     GET  /events[?replay=1]  text/event-stream of `Event`s (first one is `hello`); with
                           `replay`, undelivered Messages out follow `hello` in order
     POST /messages-out/ack {"ids": [int]}                    mark Messages out delivered
+    GET  /tasks           -> {"tasks": [Task]}              the active Tasks
+    POST /tasks           {"kind": "schedule", "prompt": str, "cron": str}
+                          {"kind": "timer", "prompt": str, "in_seconds": number | "at": str}
+                          -> Task
+    POST /tasks/{id}/cancel                                  -> the cancelled Task
 
 Errors are `{"error": str}` with a 4xx status. Handlers only translate HTTP to `Agent`
 operations; behaviour lives in `Agent`.
@@ -27,9 +32,16 @@ from aiohttp import web
 
 from pukumahi.agent import Agent
 from pukumahi.data.memory import MemoryRejected
-from pukumahi.data.storage import ThreadNotFound
+from pukumahi.data.storage import TaskNotActive, TaskNotFound, ThreadNotFound
 from pukumahi.events import HELLO, MESSAGE_OUT, Event
-from pukumahi.wire import SentMessage, memory_to_dict, out_message_event, summary_to_dict
+from pukumahi.scheduler import TaskError
+from pukumahi.wire import (
+    SentMessage,
+    memory_to_dict,
+    out_message_event,
+    summary_to_dict,
+    task_to_dict,
+)
 
 AGENT = web.AppKey("agent", Agent)
 
@@ -44,6 +56,9 @@ def build_app(agent: Agent) -> web.Application:
     app.router.add_post("/threads/{thread_id}/archive", archive_thread)
     app.router.add_delete("/threads/{thread_id}", delete_thread)
     app.router.add_post("/messages-out/ack", ack_messages_out)
+    app.router.add_get("/tasks", list_tasks)
+    app.router.add_post("/tasks", create_task)
+    app.router.add_post("/tasks/{task_id}/cancel", cancel_task)
     app.router.add_get("/events", get_events)
     app.router.add_get("/memory", get_memory)
     app.router.add_post("/memory/remember", post_remember)
@@ -120,6 +135,58 @@ async def ack_messages_out(request: web.Request) -> web.Response:
         return _error(400, 'body must be {"ids": [integer]}')
     await request.app[AGENT].acknowledge(ids)
     return web.json_response({})
+
+
+async def list_tasks(request: web.Request) -> web.Response:
+    tasks = await request.app[AGENT].list_tasks()
+    return web.json_response({"tasks": [task_to_dict(t) for t in tasks]})
+
+
+async def create_task(request: web.Request) -> web.Response:
+    agent = request.app[AGENT]
+    try:
+        body = await request.json()
+        kind, prompt = body["kind"], body["prompt"]
+        cron = body.get("cron", "")
+        in_seconds, at = body.get("in_seconds"), body.get("at")
+        if kind not in ("schedule", "timer") or not isinstance(prompt, str):
+            raise ValueError
+        if kind == "schedule" and not isinstance(cron, str):
+            raise ValueError
+        if in_seconds is not None and (
+            isinstance(in_seconds, bool) or not isinstance(in_seconds, int | float)
+        ):
+            raise ValueError
+        if at is not None and not isinstance(at, str):
+            raise ValueError
+    except (ValueError, KeyError, TypeError):
+        return _error(
+            400,
+            'body must be {"kind": "schedule", "prompt": str, "cron": str} or '
+            '{"kind": "timer", "prompt": str, "in_seconds": number} (or "at": str)',
+        )
+    try:
+        if kind == "schedule":
+            task = await agent.create_schedule(cron, prompt)
+        else:
+            task = await agent.create_timer(prompt, in_seconds=in_seconds, at=at)
+    except TaskError as exc:
+        return _error(400, str(exc))
+    return web.json_response(task_to_dict(task))
+
+
+async def cancel_task(request: web.Request) -> web.Response:
+    try:
+        task_id = int(request.match_info["task_id"])
+    except ValueError:
+        return _error(400, "task id must be an integer")
+    try:
+        task = await request.app[AGENT].cancel_task(task_id)
+    except TaskNotFound as exc:
+        return _error(404, str(exc))
+    except TaskNotActive as exc:
+        return _error(409, str(exc))
+    return web.json_response(task_to_dict(task))
 
 
 async def get_memory(request: web.Request) -> web.Response:

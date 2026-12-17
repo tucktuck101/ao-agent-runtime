@@ -11,8 +11,9 @@ The file is reread on every check, so an edit applies to the next action. It is 
 the Agent process appends a rule when the person answers an Approval with "always allow"
 (`Permissions.append`), and nothing a Tool or the model does can reach it: `read` and `write`
 are confined to the workspace and refuse this file even if it sits inside it, and a `bash`
-command that mentions it is never auto-allowed. (`bash` is not sandboxed, so an *approved*
-command can still change the file; the person sees the command before approving.)
+command that mentions it is never auto-allowed. In the container `bash` also runs as an
+unprivileged user that cannot enter the folder. Run directly on a machine, `bash` runs as the
+person, so an *approved* command can still change the file; the person sees it before approving.
 
 Patterns (a missing or unreadable file, bad YAML, or a bad entry means "no rule": ask):
 

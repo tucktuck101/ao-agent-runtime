@@ -62,7 +62,7 @@ class Stack:
         with (self.home / ".env").open("a") as dotenv:
             dotenv.write(
                 "PUKUMAHI_PROVIDER=fake\n"
-                "PUKUMAHI_FAKE_SCRIPT=/config/fake-script.json\n"
+                "PUKUMAHI_FAKE_SCRIPT=/srv/pukumahi/config/fake-script.json\n"
                 f"GITHUB_TOKEN={FAKE_TOKEN}\n"
             )
 
@@ -162,7 +162,7 @@ class Stack:
         (self.config / name).write_text(text)
 
         def seen() -> bool:
-            return self.exec("cat", f"/config/{name}") == text
+            return self.exec("cat", f"/srv/pukumahi/config/{name}") == text
 
         deadline = 10.0
         while not seen():

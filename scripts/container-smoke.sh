@@ -55,13 +55,36 @@ echo from-mac > "$PUKUMAHI_HOME/workspace/mac.txt"
     || fail "file written on the Mac not visible in container"
 
 step "memory is shared with the Mac and survives a restart"
-compose exec -T agent sh -c 'echo "- from-container" > /memory/index.md'
+compose exec -T agent sh -c 'echo "- from-container" > /srv/pukumahi/memory/index.md'
 [ "$(cat "$PUKUMAHI_HOME/memory/index.md")" = "- from-container" ] \
     || fail "memory written in container not visible on the Mac"
 echo "- from-mac" > "$PUKUMAHI_HOME/memory/index.md"
 uv run pukumahi send "/memory" | grep -q "from-mac" || fail "/memory does not show the Mac's edit"
 uv run pukumahi send "/remember the smoke test passed" >/dev/null || fail "/remember failed"
 grep -q "the smoke test passed" "$PUKUMAHI_HOME/memory/index.md" || fail "/remember not stored on the Mac"
+
+step "the Tool user is unprivileged: it writes the workspace and cannot reach the Agent's state"
+# What bash commands run as (the Agent is root). The same through the Agent's bash Tool, with the
+# model scripted: e2e/test_tool_user.py.
+as_tool() { compose exec -T --user tool agent "$@"; }
+[ "$(as_tool id -u)" != 0 ] || fail "the Tool user is root"
+[ "$(compose exec -T agent id -u)" = 0 ] || fail "the Agent is not root"
+as_tool sh -c 'echo from-tool > /workspace/tool.txt' || fail "the Tool user cannot write the workspace"
+[ "$(cat "$PUKUMAHI_HOME/workspace/tool.txt")" = "from-tool" ] || fail "tool file not visible on the Mac"
+as_tool sh -c 'cat /proc/1/environ' >/dev/null 2>&1 && fail "the Tool user reads /proc/1/environ"
+agent_pid="$(compose exec -T agent sh -c 'for d in /proc/[0-9]*; do
+    tr "\\0" " " < $d/cmdline | grep -q "[p]ukumahi-agent" && echo ${d#/proc/} && break; done')"
+[ -n "$agent_pid" ] || fail "cannot find the Agent process"
+as_tool sh -c "cat /proc/$agent_pid/environ" >/dev/null 2>&1 && fail "the Tool user reads the Agent's environ"
+for path in config/permissions.yaml memory/index.md data/pukumahi.db; do
+    as_tool sh -c "echo x >> /srv/pukumahi/$path" 2>/dev/null && fail "the Tool user wrote $path"
+    as_tool sh -c "echo x >> /${path}" 2>/dev/null && fail "the Tool user wrote /$path"
+done
+as_tool ls /srv/pukumahi >/dev/null 2>&1 && fail "the Tool user entered /srv/pukumahi"
+as_tool sh -c 'cd /workspace && git init -q repo && cd repo && git status --short' \
+    || fail "git does not work for the Tool user in the workspace"
+cmp -s "$repo/permissions.example.yaml" "$PUKUMAHI_HOME/config/permissions.yaml" \
+    || fail "permissions.yaml was changed"
 
 step "time zone is passed explicitly"
 echo "TZ=Pacific/Auckland" >> "$PUKUMAHI_HOME/.env"
@@ -70,9 +93,9 @@ compose up --detach --wait
 
 step "config dir is mounted and the env file is loaded"
 cmp -s "$repo/agent.yaml" "$PUKUMAHI_HOME/config/agent.yaml" || fail "agent.yaml was not seeded"
-compose exec -T agent cmp /config/agent.yaml - < "$repo/agent.yaml" || fail "agent.yaml not mounted"
+compose exec -T agent cmp /srv/pukumahi/config/agent.yaml - < "$repo/agent.yaml" || fail "agent.yaml not mounted"
 cmp -s "$repo/permissions.example.yaml" "$PUKUMAHI_HOME/config/permissions.yaml" || fail "permissions.yaml was not seeded"
-compose exec -T agent cmp /config/permissions.yaml - < "$repo/permissions.example.yaml" || fail "permissions.yaml not mounted"
+compose exec -T agent cmp /srv/pukumahi/config/permissions.yaml - < "$repo/permissions.example.yaml" || fail "permissions.yaml not mounted"
 echo 'SMOKE_CREDENTIAL=from-env-file' >> "$PUKUMAHI_HOME/.env"
 compose up --detach --wait   # recreates the container so it rereads the env file
 [ "$(compose exec -T agent printenv SMOKE_CREDENTIAL)" = "from-env-file" ] || fail "env file not loaded"

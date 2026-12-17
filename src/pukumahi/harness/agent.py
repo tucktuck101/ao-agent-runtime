@@ -60,7 +60,7 @@ from pukumahi.harness.wire import SentMessage, ThreadView
 from pukumahi.runner.memory_tools import memory_tools
 from pukumahi.runner.task_tools import task_tools
 from pukumahi.runner.thread_tools import thread_tools
-from pukumahi.runner.tools import workspace_tools
+from pukumahi.runner.tools import ToolUser, workspace_tools
 
 log = logging.getLogger(__name__)
 
@@ -96,6 +96,7 @@ class Agent:
         config: Callable[[], AgentConfig],
         timezone: ZoneInfo,
         permissions_path: Path,
+        tool_user: ToolUser,
     ) -> None:
         self.storage = storage
         self.provider = provider
@@ -118,7 +119,7 @@ class Agent:
         # except `delete_thread`).
         self.tools = ToolRegistry(
             [
-                *workspace_tools(workspace),
+                *workspace_tools(workspace, tool_user),
                 *memory_tools(self.memory),
                 *task_tools(self.scheduler),
                 *thread_tools(self),

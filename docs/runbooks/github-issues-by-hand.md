@@ -20,7 +20,7 @@ works inside the container. It takes about two hours of waiting (the Schedule is
    OPENROUTER_API_KEY=sk-or-...
    GITHUB_TOKEN=github_pat_...
    ```
-   (`gh` reads `GITHUB_TOKEN` or `GH_TOKEN`.) Leave `~/pukumahi/config/permissions.yaml` as shipped:
+   (`gh` reads `GITHUB_TOKEN` or `GH_TOKEN`. Use a fine-grained, read-only token: commands run with it in their environment.) Leave `~/pukumahi/config/permissions.yaml` as shipped:
    no rules.
 2. `make container-up`. Expect it to end healthy.
 3. Check `gh` in the container, which you cannot see from the Mac:

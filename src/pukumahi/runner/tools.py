@@ -2,7 +2,10 @@
 
 `read` and `write` are confined to the workspace folder (symlinks are resolved first, so a link
 out of the workspace does not escape it). `bash` runs with the workspace as its working
-directory; it is not sandboxed (the container is the boundary, see the spec).
+directory; it is not sandboxed (the container is the boundary, see the spec), but when the Agent
+runs as root (the container) it runs as the unprivileged `ToolUser`, so a command cannot read the
+Agent's `/proc/<pid>/environ`, nor write what only the Agent may (the config, Memory and data
+folders the image keeps out of the Tool user's reach).
 """
 
 from __future__ import annotations
@@ -12,6 +15,7 @@ import contextlib
 import os
 import signal
 import tempfile
+from dataclasses import dataclass
 from pathlib import Path
 from typing import IO, Any
 
@@ -23,7 +27,28 @@ MAX_OUTPUT_CHARS = 50_000
 _SECRET_ENV = ("OPENROUTER_API_KEY",)
 
 
-def workspace_tools(workspace: Path) -> list[Tool]:
+@dataclass(frozen=True)
+class ToolUser:
+    """The unprivileged account the bash Tool runs as, when the Agent itself is root."""
+
+    uid: int
+    gid: int
+    home: Path  # HOME for commands: the Agent's own (root's) home is not theirs to use
+
+    def spawn_options(self, env: dict[str, str], euid: int) -> dict[str, Any]:
+        """Keyword arguments for starting a command from the Agent's `env`. Not root, so
+        nothing to drop: the command keeps the Agent's identity (local runs and tests)."""
+        if euid != 0:
+            return {"env": env}
+        return {
+            "env": {**env, "HOME": str(self.home)},
+            "user": self.uid,
+            "group": self.gid,
+            "extra_groups": [],  # not root's supplementary groups either
+        }
+
+
+def workspace_tools(workspace: Path, tool_user: ToolUser) -> list[Tool]:
     return [
         Tool(
             ToolSpec(
@@ -49,7 +74,7 @@ def workspace_tools(workspace: Path) -> list[Tool]:
                 "output (stdout and stderr) and, if it failed, the exit code.",
                 _schema({"command": "The command to run."}),
             ),
-            lambda args: _bash(workspace, args),
+            lambda args: _bash(workspace, tool_user, args),
         ),
     ]
 
@@ -119,7 +144,7 @@ async def _write(workspace: Path, arguments: dict[str, Any]) -> ToolOutput:
     return ToolOutput(f"Wrote {size} bytes to {raw}")
 
 
-async def _bash(workspace: Path, arguments: dict[str, Any]) -> ToolOutput:
+async def _bash(workspace: Path, tool_user: ToolUser, arguments: dict[str, Any]) -> ToolOutput:
     command = _string(arguments, "command")
     env = {k: v for k, v in os.environ.items() if k not in _SECRET_ENV}
     # Output goes to a file, not a pipe: the command is done when the shell exits, even if it
@@ -130,7 +155,7 @@ async def _bash(workspace: Path, arguments: dict[str, Any]) -> ToolOutput:
             "-c",
             command,
             cwd=_root(workspace),
-            env=env,
+            **tool_user.spawn_options(env, os.geteuid()),
             stdin=asyncio.subprocess.DEVNULL,
             stdout=out,
             stderr=asyncio.subprocess.STDOUT,

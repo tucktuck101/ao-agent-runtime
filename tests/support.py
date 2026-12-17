@@ -32,6 +32,10 @@ from pukumahi.harness.events import Event
 from pukumahi.harness.messages import ToolCall
 from pukumahi.harness.providers.fake import ScriptedProvider
 from pukumahi.harness.tools import Allow, Decision, Tool
+from pukumahi.runner.tools import ToolUser
+
+# Tests run as a normal user, where the Tool user is not applied (see `ToolUser`).
+TOOL_USER = ToolUser(uid=10001, gid=10001, home=Path("/tmp"))
 
 
 @dataclass(frozen=True)
@@ -101,6 +105,7 @@ class AgentHarness:
             config=AgentConfigFile.load(self.agent_yaml),
             permissions_path=self.permissions_path,
             timezone=self.timezone,
+            tool_user=TOOL_USER,
         )
         if self._trusting:
             self._agent.gate = _trust_everything

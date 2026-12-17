@@ -45,6 +45,7 @@ async def run(settings: Settings) -> None:
             memory_dir=settings.memory_dir,
             config=config,
             permissions_path=settings.permissions_path,
+            tool_user=settings.tool_user,
         )
     except ValueError as e:
         await storage.close()

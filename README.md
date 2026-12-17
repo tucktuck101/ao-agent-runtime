@@ -17,7 +17,7 @@ Manage **Threads** from the keyboard: in the full-screen CLI (`uv run pukumahi`)
 
 The Agent's name, system prompt and model live in `agent.yaml` (path: `$PUKUMAHI_AGENT_CONFIG`, default `./agent.yaml`). Edit it while the Agent runs; the next model call uses the new values. An invalid edit is logged and the last good config stays in use. The OpenRouter key stays in the environment.
 
-Every Tool action (`read`, `write` and `bash`, reads included) needs your **Approval** unless a **Permission** in `permissions.yaml` allows it (`$PUKUMAHI_PERMISSIONS`, default `./permissions.yaml`, which is untracked: copy `permissions.example.yaml` there to start; the container's `init-home` does that for you). The template is a safe baseline: reads anywhere in the workspace, writes in `agent/`, and a few exact informational commands (`git status`, `ls`, …); every other action asks. Its comments list rules to avoid and why. Answer an Approval with approve once, always allow (the Agent appends the Permission to the file) or deny (which ends the Run). Edits to the file apply to the next action. Tools cannot read or change it, but `bash` is not sandboxed: a command you approve can edit any file the Agent can write, so read the command before approving.
+Every Tool action (`read`, `write` and `bash`, reads included) needs your **Approval** unless a **Permission** in `permissions.yaml` allows it (`$PUKUMAHI_PERMISSIONS`, default `./permissions.yaml`, which is untracked: copy `permissions.example.yaml` there to start; the container's `init-home` does that for you). The template is a safe baseline: reads anywhere in the workspace, writes in `agent/`, and a few exact informational commands (`git status`, `ls`, …); every other action asks. Its comments list rules to avoid and why. Answer an Approval with approve once, always allow (the Agent appends the Permission to the file) or deny (which ends the Run). Edits to the file apply to the next action. Tools cannot read or change it: in the container `bash` runs as an unprivileged user (see below), so even a command you approve cannot edit it. Outside the container, with the Agent running as you, `bash` is not sandboxed: a command you approve can edit any file you can, so read the command before approving.
 
 ## Run the Agent (Colima)
 
@@ -34,12 +34,22 @@ make container-down           # stop (state is kept in the `data` volume)
 | On the Mac | In the container | |
 |---|---|---|
 | `~/pukumahi/workspace` | `/workspace` | shared with the Agent |
-| `~/pukumahi/memory/` | `/memory` | the Agent's Memory: plain Markdown (`index.md` plus topic files) you can read and edit |
-| `~/pukumahi/config/` | `/config` | `agent.yaml` and `permissions.yaml`; a directory, not single files, so editors that replace a file on save keep working |
+| `~/pukumahi/memory/` | `/srv/pukumahi/memory` | the Agent's Memory: plain Markdown (`index.md` plus topic files) you can read and edit |
+| `~/pukumahi/config/` | `/srv/pukumahi/config` | `agent.yaml` and `permissions.yaml`; a directory, not single files, so editors that replace a file on save keep working |
 | `~/pukumahi/.env` | environment | `TZ`, `OPENROUTER_API_KEY`, `GITHUB_TOKEN`, ...; never in the image |
-| (named volume `data`) | `/data` | SQLite; survives `docker compose restart` |
+| (named volume `data`) | `/srv/pukumahi/data` | SQLite; survives `docker compose restart` |
 
-The API is published on `127.0.0.1:8765` only (`PUKUMAHI_PORT` changes the host port). It has no login, so it refuses what a web page in your browser could send: requests with an `Origin` header, bodies that are not `application/json` (send `-H 'Content-Type: application/json'` with `curl`), and a `Host` other than `localhost`, `127.0.0.1` or `[::1]`. Set `PUKUMAHI_HOME` to use a folder other than `~/pukumahi`. The container runs as root with no sandbox. `make container-smoke` builds and checks all of this with the fake provider on a throwaway project and port (needs Colima; not part of `make test`).
+The API is published on `127.0.0.1:8765` only (`PUKUMAHI_PORT` changes the host port). It has no login, so it refuses what a web page in your browser could send: requests with an `Origin` header, bodies that are not `application/json` (send `-H 'Content-Type: application/json'` with `curl`), and a `Host` other than `localhost`, `127.0.0.1` or `[::1]`. Set `PUKUMAHI_HOME` to use a folder other than `~/pukumahi`. `make container-smoke` builds and checks all of this with the fake provider on a throwaway project and port (needs Colima; not part of `make test`). `make e2e` also runs the Tool-user checks through the Agent's `bash` Tool.
+
+### What `bash` can touch
+
+The Agent process runs as root: it writes `permissions.yaml`, Memory and the database. The commands the `bash` Tool runs do not. They run as the unprivileged user `tool` (uid and gid `10001`; `PUKUMAHI_TOOL_UID`, `PUKUMAHI_TOOL_GID` and `PUKUMAHI_TOOL_HOME` change them; the user is only applied when the Agent is root, so local runs keep your own identity). A command can write `/workspace` and its own home, and nothing else the Agent relies on:
+
+- It cannot read the Agent's environment under `/proc/<pid>/environ` (Linux lets only the same user or root), so `OPENROUTER_API_KEY` is out of reach (it is also removed from the command's environment).
+- `/srv/pukumahi` (config, Memory and the database) can only be entered by root. A bind mount on Colima ignores file permissions inside the container (everything shows as `root`, and the Mac decides what may be written), so root-owned files alone would not stop a command from editing `permissions.yaml`; hiding the folders does.
+- Setuid escalation is off (`no-new-privileges`), and stopping the Agent still kills a command's whole process group.
+
+Commands still have the network and everything else in the container's environment, notably `GITHUB_TOKEN`/`GH_TOKEN`, which `gh` needs. Create a **fine-grained, read-only token** for it (repository permissions: Metadata read, plus Issues/Pull requests/Contents read only on the repositories the Agent needs; no write access, no other repositories) and set an expiry: anything a command can run can use that token.
 
 ## Repository layout
 

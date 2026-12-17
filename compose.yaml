@@ -2,19 +2,26 @@
 #
 # On the Mac (PUKUMAHI_HOME, default ~/pukumahi):
 #   workspace/   mounted at /workspace, shared with the Agent
-#   memory/      mounted at /memory: the Agent's Memory, plain Markdown you can read and edit
-#   config/      mounted at /config: agent.yaml and permissions.yaml (a directory, not single
+#   memory/      mounted at /srv/pukumahi/memory: the Agent's Memory, plain Markdown you can
+#                read and edit
+#   config/      mounted at /srv/pukumahi/config: agent.yaml and permissions.yaml (a directory, not single
 #                files, so editors that replace a file on save keep working)
 #   .env         TZ (the container cannot see the Mac's /etc/localtime; init-home.sh writes it,
 #                else UTC) and credentials (OPENROUTER_API_KEY, GITHUB_TOKEN, ...), loaded into the
 #                container environment; never baked into the image
 # SQLite lives on the named volume `data`.
+#
+# /srv/pukumahi is root-only inside the container (see the Dockerfile): the bash Tool runs as an
+# unprivileged user that can write /workspace and nothing else the Agent relies on.
 name: ${COMPOSE_PROJECT_NAME:-pukumahi}
 
 services:
   agent:
     build: .
     init: true
+    # No setuid escalation from a Tool command (the Tool user is not root and must stay so).
+    security_opt:
+      - no-new-privileges:true
     restart: unless-stopped
     env_file:
       - path: ${PUKUMAHI_HOME:-${HOME}/pukumahi}/.env
@@ -23,10 +30,10 @@ services:
       # Localhost only: the Agent has no authentication in M1.
       - "127.0.0.1:${PUKUMAHI_PORT:-8765}:8765"
     volumes:
-      - data:/data
+      - data:/srv/pukumahi/data
       - ${PUKUMAHI_HOME:-${HOME}/pukumahi}/workspace:/workspace
-      - ${PUKUMAHI_HOME:-${HOME}/pukumahi}/memory:/memory
-      - ${PUKUMAHI_HOME:-${HOME}/pukumahi}/config:/config
+      - ${PUKUMAHI_HOME:-${HOME}/pukumahi}/memory:/srv/pukumahi/memory
+      - ${PUKUMAHI_HOME:-${HOME}/pukumahi}/config:/srv/pukumahi/config
     healthcheck:
       test: ["CMD", "python", "-c", "import socket; socket.create_connection(('127.0.0.1', 8765), 2)"]
       interval: 5s

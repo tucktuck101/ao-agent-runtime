@@ -1,5 +1,6 @@
 # The Agent's container: deliberately minimal so a sandbox can replace it later.
-# Runs as root: the mounted workspace belongs to the Mac user, and Tools have no sandbox anyway.
+# The Agent runs as root (it owns config, Memory and the database); the bash Tool's commands run
+# as the unprivileged user `tool` (see README "Run the Agent"). Tools have no other sandbox.
 FROM python:3.12-slim
 
 COPY --from=ghcr.io/astral-sh/uv:0.12 /uv /usr/local/bin/uv
@@ -10,6 +11,11 @@ COPY --from=ghcr.io/astral-sh/uv:0.12 /uv /usr/local/bin/uv
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates curl gh git tzdata \
     && rm -rf /var/lib/apt/lists/*
+
+# The account bash commands run as (PUKUMAHI_TOOL_UID/GID/HOME below). git must accept a
+# workspace that belongs to another user (bind mounts show up owned by root).
+RUN useradd --uid 10001 --user-group --create-home --home-dir /home/tool --shell /bin/bash tool \
+    && git config --system --add safe.directory '*'
 
 ENV UV_COMPILE_BYTECODE=1 \
     UV_LINK_MODE=copy \
@@ -26,15 +32,21 @@ COPY README.md LICENSE ./
 COPY src ./src
 RUN uv sync --locked --no-dev --no-editable
 
-# State and mounted paths (see compose.yaml).
+# State and mounted paths (see compose.yaml). Everything but the workspace lives under
+# /srv/pukumahi, a folder only root can enter: the Tool user cannot reach config, Memory or the
+# database even though a Colima bind mount ignores file permissions inside the container.
+RUN mkdir -m 0700 /srv/pukumahi
 ENV PUKUMAHI_HOST=0.0.0.0 \
     PUKUMAHI_PORT=8765 \
-    PUKUMAHI_DB=/data/pukumahi.db \
+    PUKUMAHI_DB=/srv/pukumahi/data/pukumahi.db \
     PUKUMAHI_WORKSPACE=/workspace \
-    PUKUMAHI_MEMORY=/memory \
-    PUKUMAHI_AGENT_CONFIG=/config/agent.yaml \
-    PUKUMAHI_PERMISSIONS=/config/permissions.yaml
-VOLUME /data
+    PUKUMAHI_MEMORY=/srv/pukumahi/memory \
+    PUKUMAHI_AGENT_CONFIG=/srv/pukumahi/config/agent.yaml \
+    PUKUMAHI_PERMISSIONS=/srv/pukumahi/config/permissions.yaml \
+    PUKUMAHI_TOOL_UID=10001 \
+    PUKUMAHI_TOOL_GID=10001 \
+    PUKUMAHI_TOOL_HOME=/home/tool
+VOLUME /srv/pukumahi/data
 EXPOSE 8765
 
 CMD ["pukumahi-agent"]

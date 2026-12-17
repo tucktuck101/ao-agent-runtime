@@ -6,6 +6,7 @@ from pathlib import Path
 
 import pytest
 
+from pukumahi.config import Settings
 from pukumahi.data.storage import WorkItem
 from pukumahi.harness.loop import ModelChoice, run_agent_loop
 from pukumahi.harness.messages import (
@@ -19,6 +20,7 @@ from pukumahi.harness.messages import (
 from pukumahi.harness.provider import TextDelta, ToolSpec
 from pukumahi.harness.providers.fake import CallTool, Reply, ScriptedProvider
 from pukumahi.harness.tools import Allow, Block, Decision, Tool, ToolOutput, ToolRegistry
+from pukumahi.runner.tools import ToolUser
 from tests.support import AgentHarness, eventually
 
 
@@ -273,6 +275,41 @@ async def test_bash_does_not_expose_the_provider_key(
 
     [out] = await tool_results(harness, result.thread_id)
     assert "sk-secret" not in out.text
+
+
+def test_bash_drops_root_to_the_tool_user_with_no_other_groups() -> None:
+    user = ToolUser(uid=10001, gid=10002, home=Path("/home/tool"))
+
+    options = user.spawn_options({"PATH": "/usr/bin", "HOME": "/root"}, euid=0)
+
+    assert options == {
+        "env": {"PATH": "/usr/bin", "HOME": "/home/tool"},
+        "user": 10001,
+        "group": 10002,
+        "extra_groups": [],
+    }
+
+
+def test_bash_keeps_the_agents_identity_when_the_agent_is_not_root() -> None:
+    user = ToolUser(uid=10001, gid=10002, home=Path("/home/tool"))
+
+    options = user.spawn_options({"PATH": "/usr/bin", "HOME": "/Users/me"}, euid=501)
+
+    assert options == {"env": {"PATH": "/usr/bin", "HOME": "/Users/me"}}
+
+
+def test_the_tool_user_is_configurable_from_the_environment() -> None:
+    default = Settings.from_env({})
+    custom = Settings.from_env(
+        {
+            "PUKUMAHI_TOOL_UID": "1000",
+            "PUKUMAHI_TOOL_GID": "1001",
+            "PUKUMAHI_TOOL_HOME": "/home/tool",
+        }
+    )
+
+    assert (default.tool_user.uid, default.tool_user.gid) == (10001, 10001)
+    assert custom.tool_user == ToolUser(uid=1000, gid=1001, home=Path("/home/tool"))
 
 
 async def test_bash_returns_when_the_shell_exits_even_if_it_left_a_process_behind(

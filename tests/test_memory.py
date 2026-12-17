@@ -16,7 +16,7 @@ from pukumahi.harness.messages import ToolCall, ToolResultMessage
 from pukumahi.harness.providers.fake import CallTool, ScriptedProvider
 from pukumahi.harness.tools import Block, Decision, Tool
 from pukumahi.slash import SlashCommand, SlashError, parse_slash
-from tests.support import AgentHarness
+from tests.support import TOOL_USER, AgentHarness
 
 CAT = "The operator's cat is called Miso."
 
@@ -199,6 +199,7 @@ async def test_the_memory_folder_must_not_be_inside_the_workspace(tmp_path: Path
                 config=AgentConfig,
                 permissions_path=tmp_path / "permissions.yaml",
                 timezone=ZoneInfo("UTC"),
+                tool_user=TOOL_USER,
             )
     finally:
         await storage.close()

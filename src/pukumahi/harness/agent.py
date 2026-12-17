@@ -1,37 +1,32 @@
 """Agent core: owns the storage, provider, clock, event bus and the single worker on Work in.
-The client API is served by `api.ApiServer`, which wraps an Agent."""
+The pieces it wires together are `Scheduler` (Tasks), `Approvals` (the Permission gate) and
+`Outbox` (Messages out). The client API is served by `api.ApiServer`, which wraps an Agent."""
 
 from __future__ import annotations
 
 import asyncio
 import contextlib
 import logging
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Callable
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
 
-from pukumahi.data.memory import Memory, MemoryView
+from pukumahi.data.memory import Memory
 from pukumahi.data.storage import (
     Approval,
-    ApprovalAnswer,
-    ApprovalNotFound,
-    ApprovalNotPending,
     Firing,
-    OutMessage,
     Storage,
     StoredMessage,
-    Task,
     ThreadNotFound,
     ThreadSummary,
     WorkItem,
 )
 from pukumahi.harness.agent_config import AgentConfig
+from pukumahi.harness.approvals import Approvals
 from pukumahi.harness.clock import Clock
 from pukumahi.harness.events import (
-    APPROVAL_REQUESTED,
-    APPROVAL_RESOLVED,
     MESSAGE_RECEIVED,
     REPLY_DELTA,
     REPLY_DONE,
@@ -55,25 +50,12 @@ from pukumahi.harness.messages import (
     ToolResultMessage,
     UserMessage,
 )
-from pukumahi.harness.permissions import Allowed, Ask, Permissions, Refused, Rule
+from pukumahi.harness.outbox import Outbox
+from pukumahi.harness.permissions import Permissions
 from pukumahi.harness.provider import Provider, TextDelta
 from pukumahi.harness.scheduler import Scheduler
-from pukumahi.harness.tools import (
-    Allow,
-    Block,
-    Decision,
-    Park,
-    RunEnded,
-    RunParked,
-    Tool,
-    ToolRegistry,
-)
-from pukumahi.harness.wire import (
-    SentMessage,
-    ThreadView,
-    approval_event,
-    out_message_event,
-)
+from pukumahi.harness.tools import Decision, RunEnded, RunParked, Tool, ToolRegistry
+from pukumahi.harness.wire import SentMessage, ThreadView
 from pukumahi.runner.memory_tools import memory_tools
 from pukumahi.runner.task_tools import task_tools
 from pukumahi.runner.thread_tools import thread_tools
@@ -86,10 +68,6 @@ log = logging.getLogger(__name__)
 RETRY_WAITS = (10.0, 60.0)
 MAX_ATTEMPTS = len(RETRY_WAITS) + 1
 
-# Resumes the Run behind an answered Approval of a kind other than `tool` (see
-# `Agent.approval_handlers`).
-ApprovalHandler = Callable[[WorkItem, Approval], Awaitable[None]]
-
 
 class ApprovalPending(Exception):
     """The Thread's Run is parked on an Approval; a new message would land in the middle of
@@ -100,14 +78,6 @@ class ApprovalPending(Exception):
             f"this Thread is waiting for your Approval ({approval_id}); answer it first"
         )
         self.thread_id = thread_id
-        self.approval_id = approval_id
-
-
-class AlwaysAllowUnavailable(Exception):
-    """ "Always allow" was chosen for an Approval that cannot become a Permission."""
-
-    def __init__(self, approval_id: int) -> None:
-        super().__init__(f"approval {approval_id} cannot be always allowed; approve it once")
         self.approval_id = approval_id
 
 
@@ -134,8 +104,15 @@ class Agent:
         if memory_dir.resolve().is_relative_to(workspace.resolve()):
             raise ValueError(f"the Memory folder {memory_dir} must be outside the workspace")
         self.memory = Memory(memory_dir)
+        self.events = EventBus()
+        self._wake = asyncio.Event()
+        self.outbox = Outbox(storage, self.events, clock)
         # Owns Tasks; `timezone` is the local zone Schedules are read in.
         self.scheduler = Scheduler(storage, clock, timezone, self._task_fired, workspace)
+        self.permissions = Permissions(permissions_path, workspace)
+        self.approvals = Approvals(
+            storage, self.events, clock, self.outbox, self.permissions, self._wake.set
+        )
         # Tools the model can call (Memory, Task and Thread tools are not gated by Permissions
         # except `delete_thread`).
         self.tools = ToolRegistry(
@@ -146,16 +123,9 @@ class Agent:
                 *thread_tools(self),
             ]
         )
-        self.permissions = Permissions(permissions_path, workspace)
         # Asked before every call to a gated Tool: allow it by a Permission, or park the Run
         # on an Approval. Tests may replace it.
-        self.gate: Callable[[WorkItem, ToolCall, Tool], Awaitable[Decision]] = self.permission_gate
-        # How a Run resumes after an Approval of this `kind` is answered (`tool` is built in).
-        # `run`: the Approval a Task that asks first posts before each Run.
-        self.approval_handlers: dict[str, ApprovalHandler] = {"run": self._start_approved_run}
-        self._answering = asyncio.Lock()
-        self.events = EventBus()
-        self._wake = asyncio.Event()
+        self.gate: Callable[[WorkItem, ToolCall, Tool], Awaitable[Decision]] = self.approvals.gate
         self._worker: asyncio.Task[None] | None = None
 
     # Lifecycle
@@ -175,7 +145,8 @@ class Agent:
                 await self._worker
         await self.storage.close()
 
-    # Operations (the client API calls these)
+    # Operations the client API and the Thread Tools share (the rest of the API goes straight
+    # to `storage`, `scheduler`, `memory`, `approvals` and `outbox`)
 
     async def send_message(self, thread_id: str | None, text: str) -> StoredMessage:
         """Store the person's message (new Thread if `thread_id` is None) and queue the reply.
@@ -199,10 +170,6 @@ class Agent:
         """The Inbox: Threads by latest activity, with unread marks."""
         return await self.storage.list_threads()
 
-    async def mark_read(self, thread_id: str) -> None:
-        """Raises `ThreadNotFound`."""
-        await self.storage.mark_thread_read(thread_id)
-
     async def archive_thread(self, thread_id: str) -> None:
         """Hide the Thread from the Inbox. Raises `ThreadNotFound`."""
         await self.storage.archive_thread(thread_id)
@@ -213,180 +180,12 @@ class Agent:
         await self.storage.delete_thread(thread_id)
         self.events.publish(Event(THREAD_DELETED, thread_id))
 
-    async def undelivered_out(self) -> list[OutMessage]:
-        """Messages out no CLI has acknowledged yet, in production order."""
-        return await self.storage.list_undelivered_out()
-
-    async def acknowledge(self, ids: Sequence[int]) -> None:
-        """A CLI confirms it received these Messages out; they are delivered for everyone."""
-        await self.storage.ack_out(ids, self.clock.now())
-
-    async def send_out(self, thread_id: str, kind: str, payload: dict[str, Any]) -> OutMessage:
-        """Produce a Message out: queue it for delivery, make the Thread unread, and push it
-        to every open CLI. Every way the Agent reaches the person goes through here.
-        Raises `ThreadNotFound`."""
-        out = await self.storage.enqueue_out(thread_id, kind, payload, self.clock.now())
-        self.events.publish(out_message_event(out))
-        return out
-
-    # Approvals
-
-    async def list_approvals(self, thread_id: str | None = None) -> list[Approval]:
-        """Pending Approvals, oldest first (of one Thread, or all)."""
-        return await self.storage.list_approvals(thread_id)
-
-    async def post_approval(
-        self,
-        thread_id: str,
-        kind: str,
-        message_id: int,
-        subject: dict[str, Any],
-        call_id: str | None = None,
-    ) -> Approval:
-        """Ask the person to approve a step in the Thread: store it pending, show it inline to
-        any CLI on the Thread and send it to the Inbox with a Notification. The caller parks
-        the Run until `answer_approval` queues its resumption. `subject["summary"]` is the
-        one line the Notification shows. Raises `ThreadNotFound`."""
-        approval = await self.storage.create_approval(
-            thread_id, kind, message_id, call_id, subject, self.clock.now()
-        )
-        await self._announce_approval(approval)
-        return approval
-
-    async def _announce_approval(self, approval: Approval) -> None:
-        self.events.publish(approval_event(APPROVAL_REQUESTED, approval))
-        summary = approval.subject.get("summary", "")
-        await self.send_out(
-            approval.thread_id, "approval", {"approval_id": approval.id, "summary": summary}
-        )
-
-    async def answer_approval(self, approval_id: int, answer: ApprovalAnswer) -> Approval:
-        """The person's answer. `always` first adds the Permission to `permissions.yaml`. The
-        Run resumes through Work in (`deny`: it ends). Raises `ApprovalNotFound`,
-        `ApprovalNotPending`, `AlwaysAllowUnavailable`, `PermissionsError`."""
-        async with self._answering:
-            approval = await self.storage.get_approval(approval_id)
-            if approval is None:
-                raise ApprovalNotFound(approval_id)
-            if approval.state != "pending":
-                raise ApprovalNotPending(approval_id, approval.state)
-            if answer == "always":
-                rule = approval.subject.get("always_rule")
-                if rule is None:
-                    raise AlwaysAllowUnavailable(approval_id)
-                await asyncio.to_thread(self.permissions.append, Rule(**rule))
-            approval = await self.storage.answer_approval(approval_id, answer, self.clock.now())
-        self._wake.set()
-        await self._settle(approval)
-        return approval
-
-    async def drop_approval(self, approval_id: int, note: str) -> Approval:
-        """Withdraw a pending Approval nobody answered (a newer one replaces it): nothing
-        resumes, and `note` is added to its Thread so the person sees what happened.
-        Raises `ApprovalNotFound`, `ApprovalNotPending`."""
-        async with self._answering:
-            approval = await self.storage.drop_approval(approval_id, self.clock.now())
-            await self.storage.append_message(
-                approval.thread_id, AssistantMessage((TextBlock(note),)), self.clock.now()
-            )
-        await self._settle(approval)
-        return approval
-
-    async def _settle(self, approval: Approval) -> None:
-        """An Approval is no longer pending: tell the CLIs, and stop replaying its Notification."""
-        self.events.publish(approval_event(APPROVAL_RESOLVED, approval))
-        stale = [
-            out.id
-            for out in await self.storage.list_undelivered_out()
-            if out.kind == "approval" and out.payload["approval_id"] == approval.id
-        ]
-        await self.storage.ack_out(stale, self.clock.now())
-
-    async def permission_gate(self, item: WorkItem, call: ToolCall, tool: Tool) -> Decision:
-        """Allow a call a Permission covers; otherwise park it on an Approval (asking once
-        per call: after a restart or a resume the same Approval is found again)."""
-        asked = await self.storage.find_tool_approval(item.thread_id, item.message_id, call.id)
-        if asked is not None and not _is_about(asked, call):
-            asked = None  # the id is the model's to choose; an Approval covers its own call only
-        if asked is not None:
-            if asked.state == "pending":
-                return Park(asked.id)
-            if asked.state == "approved":
-                return Allow()
-            return Block(
-                f"Denied by the operator: {asked.subject['summary']}. The Run ended.",
-                end_run=True,
-            )
-        verdict = self.permissions.check(call)
-        if isinstance(verdict, Allowed):
-            return Allow()
-        if isinstance(verdict, Refused):
-            return Block(verdict.reason)
-        assert isinstance(verdict, Ask)
-        subject = {
-            "tool": call.name,
-            "arguments": call.arguments,
-            "summary": verdict.summary,
-            "always_rule": verdict.always.to_dict() if verdict.always else None,
-        }
-        approval = await self.post_approval(
-            item.thread_id, "tool", item.message_id, subject, call.id
-        )
-        return Park(approval.id)
-
-    async def list_tasks(self) -> list[Task]:
-        """The active Tasks."""
-        return await self.scheduler.list_tasks()
-
-    async def create_schedule(
-        self, cron: str, prompt: str, *, ask_before_run: bool = False, skip_if_pending: bool = False
-    ) -> Task:
-        """Raises `TaskError`."""
-        return await self.scheduler.create_schedule(
-            cron, prompt, ask_before_run=ask_before_run, skip_if_pending=skip_if_pending
-        )
-
-    async def create_timer(
-        self,
-        prompt: str,
-        *,
-        in_seconds: float | None = None,
-        at: str | None = None,
-        ask_before_run: bool = False,
-        skip_if_pending: bool = False,
-    ) -> Task:
-        """Raises `TaskError`."""
-        return await self.scheduler.create_timer(
-            prompt,
-            in_seconds=in_seconds,
-            at=at,
-            ask_before_run=ask_before_run,
-            skip_if_pending=skip_if_pending,
-        )
-
-    async def create_watch(
-        self,
-        prompt: str,
-        interval_seconds: float,
-        *,
-        folder: str | None = None,
-        url: str | None = None,
-        ask_before_run: bool = False,
-        skip_if_pending: bool = False,
-    ) -> Task:
-        """Raises `TaskError`."""
-        return await self.scheduler.create_watch(
-            prompt,
-            interval_seconds,
-            folder=folder,
-            url=url,
-            ask_before_run=ask_before_run,
-            skip_if_pending=skip_if_pending,
-        )
-
-    async def cancel_task(self, task_id: int) -> Task:
-        """Raises `TaskNotFound`, `TaskNotActive`."""
-        return await self.scheduler.cancel_task(task_id)
+    async def get_thread(self, thread_id: str) -> ThreadView:
+        """Raises `ThreadNotFound`."""
+        thread = await self.storage.get_thread(thread_id)
+        if thread is None:
+            raise ThreadNotFound(thread_id)
+        return ThreadView(thread, await self.storage.list_messages(thread_id))
 
     async def _task_fired(self, firing: Firing) -> None:
         """A Task fired: its Thread is in the Inbox and its Run is queued as Work in, or (a Task
@@ -399,44 +198,20 @@ class Agent:
             )
         )
         for dropped in firing.dropped:
-            await self._settle(dropped)
+            await self.approvals.settle(dropped)
         if firing.approval is not None:
-            await self._announce_approval(firing.approval)
+            await self.approvals.announce(firing.approval)
 
-    async def _start_approved_run(self, item: WorkItem, approval: Approval) -> None:
+    async def _start_approved_run(self, approval: Approval) -> None:
         """The person answered the Approval a Run waits on: approved, the Run is queued; denied,
         it ends here and the Thread says so."""
         now = self.clock.now()
         if approval.state == "denied":
             note = AssistantMessage((TextBlock("This run was denied, so it never started."),))
             await self.storage.append_message(approval.thread_id, note, now)
-            self.events.publish(
-                Event(
-                    REPLY_FAILED,
-                    approval.thread_id,
-                    {"in_reply_to": approval.message_id, "error": "run denied"},
-                )
-            )
+            self._publish_reply_failed(approval.thread_id, approval.message_id, "run denied")
         elif await self.storage.enqueue_run(approval.thread_id, approval.message_id, now):
             self._wake.set()
-
-    async def get_thread(self, thread_id: str) -> ThreadView:
-        """Raises `ThreadNotFound`."""
-        thread = await self.storage.get_thread(thread_id)
-        if thread is None:
-            raise ThreadNotFound(thread_id)
-        return ThreadView(thread, await self.storage.list_messages(thread_id))
-
-    async def read_memory(self) -> MemoryView:
-        return await self.memory.view()
-
-    async def remember(self, fact: str, topic: str | None = None) -> str:
-        """Raises `MemoryRejected`."""
-        return await self.memory.remember(fact, topic)
-
-    async def forget(self, fact: str) -> str:
-        """Raises `MemoryRejected`."""
-        return await self.memory.forget(fact)
 
     # Worker: one item of Work in at a time, in arrival order
 
@@ -444,7 +219,7 @@ class Agent:
         """Work a stopped Agent left running goes back to the front of Work in. It continues
         from its stored steps (see `_chat`) and the person is told."""
         for item in await self.storage.requeue_interrupted(self.clock.now()):
-            await self.send_out(item.thread_id, "resumed", {"message_id": item.message_id})
+            await self.outbox.send(item.thread_id, "resumed", {"message_id": item.message_id})
 
     async def _work_forever(self) -> None:
         while True:
@@ -476,11 +251,12 @@ class Agent:
 
     async def _handle(self, item: WorkItem) -> None:
         try:
-            if item.kind == "approval" and await self._resume_other(item):
+            if item.kind == "approval" and await self._starts_a_run(item):
+                await self.storage.complete_work(item.id, self.clock.now())
                 return
             reply = await self._chat(item)
             await self.storage.complete_work(item.id, self.clock.now())
-            await self.send_out(item.thread_id, "message", {"message_id": reply.id})
+            await self.outbox.send(item.thread_id, "message", {"message_id": reply.id})
         except ThreadNotFound:
             # Deleted while the Agent was answering (e.g. "delete this thread"): nothing is
             # left to answer into, and its Work in went with it.
@@ -492,13 +268,7 @@ class Agent:
             return
         except RunEnded as ended:
             await self.storage.complete_work(item.id, self.clock.now())
-            self.events.publish(
-                Event(
-                    REPLY_FAILED,
-                    item.thread_id,
-                    {"in_reply_to": item.message_id, "error": str(ended)},
-                )
-            )
+            self._publish_reply_failed(item.thread_id, item.message_id, str(ended))
             return
         except Exception as exc:
             log.warning(
@@ -521,23 +291,22 @@ class Agent:
             )
         )
 
-    async def _resume_other(self, item: WorkItem) -> bool:
-        """Hand an answered Approval that is not a Tool call's to its handler. False: it is a
-        Tool call's, and the Thread's Run goes on as usual."""
+    async def _starts_a_run(self, item: WorkItem) -> bool:
+        """Handle an answered Approval that is for a Run's start, not a Tool call: queue the
+        Run (approved) or end it (denied). False: it is a Tool call's, and the Thread's Run
+        goes on as usual."""
         assert item.approval_id is not None
         approval = await self.storage.get_approval(item.approval_id)
         assert approval is not None
-        if approval.kind == "tool":
+        if approval.kind != "run":
             return False
-        handler = self.approval_handlers[approval.kind]
-        try:
-            await handler(item, approval)
-        except Exception as exc:
-            log.warning("work item %s failed (attempt %s): %s", item.id, item.attempts, exc)
-            await self._attempt_failed(item, str(exc))
-        else:
-            await self.storage.complete_work(item.id, self.clock.now())
+        await self._start_approved_run(approval)
         return True
+
+    def _publish_reply_failed(self, thread_id: str, in_reply_to: int, error: str) -> None:
+        self.events.publish(
+            Event(REPLY_FAILED, thread_id, {"in_reply_to": in_reply_to, "error": error})
+        )
 
     async def _attempt_failed(self, item: WorkItem, error: str) -> None:
         """Wait and try again, or after the last attempt move the work to the dead letter."""
@@ -559,14 +328,12 @@ class Agent:
             )
             return
         await self.storage.fail_work(item.id, error, now)
-        await self.send_out(
+        await self.outbox.send(
             item.thread_id,
             "failed",
             {"message_id": item.message_id, "error": error, "attempts": item.attempts},
         )
-        self.events.publish(
-            Event(REPLY_FAILED, item.thread_id, {"in_reply_to": item.message_id, "error": error})
-        )
+        self._publish_reply_failed(item.thread_id, item.message_id, error)
 
     async def _chat(self, item: WorkItem) -> StoredMessage:
         """Answer the Thread: run the agent loop over its history, storing every step, and
@@ -576,7 +343,7 @@ class Agent:
         if (answer := _final_reply_after(history, item.message_id)) is not None:
             return answer  # stored just before the attempt was cut off; only completing is left
         run = _ChatRun(self, item)
-        self.events.publish(Event(REPLY_STARTED, item.thread_id, run.in_reply_to))
+        self.events.publish(Event(REPLY_STARTED, item.thread_id, run.event_data))
 
         async def gate(call: ToolCall, tool: Tool) -> Decision:
             return await self.gate(item, call, tool)
@@ -609,11 +376,6 @@ class Agent:
         return f"# Time\nThe current local time is {now:%A %Y-%m-%d %H:%M} ({zone})."
 
 
-def _is_about(approval: Approval, call: ToolCall) -> bool:
-    subject = approval.subject
-    return subject["tool"] == call.name and subject["arguments"] == call.arguments
-
-
 def _final_reply_after(history: list[StoredMessage], message_id: int) -> StoredMessage | None:
     """The model's final reply to the person's message `message_id`, if one is stored already
     (it asked for no Tools, and the person has not said anything since)."""
@@ -642,7 +404,7 @@ class _ChatRun:
     def __init__(self, agent: Agent, item: WorkItem) -> None:
         self._agent = agent
         self._thread_id = item.thread_id
-        self.in_reply_to = {"in_reply_to": item.message_id}
+        self.event_data = {"in_reply_to": item.message_id}
         self.last_assistant: StoredMessage | None = None
 
     async def message(self, message: Message) -> None:
@@ -672,4 +434,4 @@ class _ChatRun:
         )
 
     def _publish(self, type: str, data: dict[str, Any]) -> None:
-        self._agent.events.publish(Event(type, self._thread_id, {**self.in_reply_to, **data}))
+        self._agent.events.publish(Event(type, self._thread_id, {**self.event_data, **data}))

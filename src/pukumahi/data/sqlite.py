@@ -19,13 +19,17 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
 from pukumahi.data.storage import (
+    PLAIN_RUNS,
     Approval,
     ApprovalAnswer,
+    ApprovalKind,
     ApprovalNotFound,
     ApprovalNotPending,
     ApprovalState,
     Firing,
+    OutKind,
     OutMessage,
+    RunOptions,
     StoredMessage,
     Task,
     TaskKind,
@@ -303,7 +307,7 @@ class SqliteStorage:
     # Messages out
 
     async def enqueue_out(
-        self, thread_id: str, kind: str, payload: dict[str, Any], now: datetime
+        self, thread_id: str, kind: OutKind, payload: dict[str, Any], now: datetime
     ) -> OutMessage:
         def op(conn: sqlite3.Connection) -> OutMessage:
             if conn.execute("SELECT 1 FROM threads WHERE id = ?", (thread_id,)).fetchone() is None:
@@ -324,7 +328,10 @@ class SqliteStorage:
                 "SELECT id, thread_id, kind, payload, created_at FROM messages_out"
                 " WHERE delivered_at IS NULL ORDER BY id"
             ).fetchall()
-            return [OutMessage(r[0], r[1], r[2], json.loads(r[3]), _dt(r[4])) for r in rows]
+            return [
+                OutMessage(r[0], r[1], cast(OutKind, r[2]), json.loads(r[3]), _dt(r[4]))
+                for r in rows
+            ]
 
         return await self._run(op)
 
@@ -348,9 +355,7 @@ class SqliteStorage:
         trigger: dict[str, Any],
         next_due_at: datetime,
         now: datetime,
-        *,
-        ask_before_run: bool = False,
-        skip_if_pending: bool = False,
+        options: RunOptions = PLAIN_RUNS,
     ) -> Task:
         def op(conn: sqlite3.Connection) -> Task:
             cursor = conn.execute(
@@ -362,8 +367,8 @@ class SqliteStorage:
                     json.dumps(trigger),
                     _ts(next_due_at),
                     _ts(now),
-                    ask_before_run,
-                    skip_if_pending,
+                    options.ask_before_run,
+                    options.skip_if_pending,
                 ),
             )
             assert cursor.lastrowid is not None
@@ -377,8 +382,7 @@ class SqliteStorage:
                 now,
                 None,
                 0,
-                ask_before_run=ask_before_run,
-                skip_if_pending=skip_if_pending,
+                options=options,
             )
 
         return await self._run(op)
@@ -388,7 +392,7 @@ class SqliteStorage:
     async def create_approval(
         self,
         thread_id: str,
-        kind: str,
+        kind: ApprovalKind,
         message_id: int,
         call_id: str | None,
         subject: dict[str, Any],
@@ -808,7 +812,7 @@ def _pending_approvals_of_runs(conn: sqlite3.Connection, task_id: int) -> list[A
 def _insert_approval(
     conn: sqlite3.Connection,
     thread_id: str,
-    kind: str,
+    kind: ApprovalKind,
     message_id: int,
     call_id: str | None,
     subject: dict[str, Any],
@@ -862,8 +866,7 @@ def _task(row: Any) -> Task:
         last_run_at=_dt(row[7]) if row[7] else None,
         run_count=row[8],
         state=json.loads(row[9]),
-        ask_before_run=bool(row[10]),
-        skip_if_pending=bool(row[11]),
+        options=RunOptions(bool(row[10]), bool(row[11])),
     )
 
 
@@ -905,7 +908,7 @@ def _approval(row: Any) -> Approval:
     return Approval(
         id=row[0],
         thread_id=row[1],
-        kind=row[2],
+        kind=cast(ApprovalKind, row[2]),
         state=row[3],
         answer=row[4],
         message_id=row[5],

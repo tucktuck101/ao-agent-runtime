@@ -13,7 +13,14 @@ from urllib.parse import quote
 import aiohttp
 
 from pukumahi.data.memory import MemoryView
-from pukumahi.data.storage import Approval, ApprovalAnswer, Task, ThreadSummary
+from pukumahi.data.storage import (
+    PLAIN_RUNS,
+    Approval,
+    ApprovalAnswer,
+    RunOptions,
+    Task,
+    ThreadSummary,
+)
 from pukumahi.harness.events import (
     HELLO,
     REPLY_DELTA,
@@ -147,20 +154,12 @@ class AgentClient:
         return [task_from_dict(raw) for raw in body["tasks"]]
 
     async def create_schedule(
-        self, cron: str, prompt: str, *, ask_before_run: bool = False, skip_if_pending: bool = False
+        self, cron: str, prompt: str, options: RunOptions = PLAIN_RUNS
     ) -> Task:
         """Create a Schedule from a five-field cron expression (read in the Agent's local
-        time zone). `ask_before_run`: every Run waits for the person's Approval; with
-        `skip_if_pending` an Approval still pending at the next firing is kept and that firing
-        skipped (otherwise it is dropped and replaced)."""
-        body = {
-            "kind": "schedule",
-            "cron": cron,
-            "prompt": prompt,
-            "ask_before_run": ask_before_run,
-            "skip_if_pending": skip_if_pending,
-        }
-        return task_from_dict(await self._request("POST", "/tasks", body))
+        time zone). `options`: see `RunOptions` (asking first; keeping a pending Approval)."""
+        body = {"kind": "schedule", "cron": cron, "prompt": prompt}
+        return task_from_dict(await self._request("POST", "/tasks", body | _options_body(options)))
 
     async def create_timer(
         self,
@@ -168,19 +167,11 @@ class AgentClient:
         *,
         in_seconds: float | None = None,
         at: str | None = None,
-        ask_before_run: bool = False,
-        skip_if_pending: bool = False,
+        options: RunOptions = PLAIN_RUNS,
     ) -> Task:
         """Create a Timer due in `in_seconds`, or at `at` (ISO date and time, local)."""
-        body = {
-            "kind": "timer",
-            "prompt": prompt,
-            "in_seconds": in_seconds,
-            "at": at,
-            "ask_before_run": ask_before_run,
-            "skip_if_pending": skip_if_pending,
-        }
-        return task_from_dict(await self._request("POST", "/tasks", body))
+        body = {"kind": "timer", "prompt": prompt, "in_seconds": in_seconds, "at": at}
+        return task_from_dict(await self._request("POST", "/tasks", body | _options_body(options)))
 
     async def create_watch(
         self,
@@ -189,8 +180,7 @@ class AgentClient:
         *,
         folder: str | None = None,
         url: str | None = None,
-        ask_before_run: bool = False,
-        skip_if_pending: bool = False,
+        options: RunOptions = PLAIN_RUNS,
     ) -> Task:
         """Create a Watch on a workspace `folder` or a `url`, polled every `interval_seconds`;
         a Run starts only when its content changes."""
@@ -200,10 +190,8 @@ class AgentClient:
             "interval_seconds": interval_seconds,
             "folder": folder,
             "url": url,
-            "ask_before_run": ask_before_run,
-            "skip_if_pending": skip_if_pending,
         }
-        return task_from_dict(await self._request("POST", "/tasks", body))
+        return task_from_dict(await self._request("POST", "/tasks", body | _options_body(options)))
 
     async def cancel_task(self, task_id: int) -> Task:
         return task_from_dict(await self._request("POST", f"/tasks/{task_id}/cancel"))
@@ -284,6 +272,13 @@ class AgentClient:
 
     def _unreachable(self, exc: aiohttp.ClientError) -> AgentError:
         return AgentError(f"cannot reach the Agent at {self._url}: {exc}")
+
+
+def _options_body(options: RunOptions) -> dict[str, Any]:
+    return {
+        "ask_before_run": options.ask_before_run,
+        "skip_if_pending": options.skip_if_pending,
+    }
 
 
 async def _parse_events(response: aiohttp.ClientResponse) -> AsyncIterator[Event]:

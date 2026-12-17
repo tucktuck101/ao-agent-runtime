@@ -26,7 +26,7 @@
     POST /tasks/{id}/cancel                                  -> the cancelled Task
 
 Errors are `{"error": str}` with a 4xx status. Handlers only translate HTTP to `Agent`
-operations; behaviour lives in `Agent`.
+operations; behaviour lives in the Agent and its parts.
 
 The API has no login, so it is closed to web pages (`_guard`): a request with an `Origin`
 header (what a browser adds to a cross-site request) is refused, a body must be
@@ -47,15 +47,17 @@ from pukumahi.data.memory import MemoryRejected
 from pukumahi.data.storage import (
     ApprovalNotFound,
     ApprovalNotPending,
+    RunOptions,
     TaskNotActive,
     TaskNotFound,
     ThreadNotFailed,
     ThreadNotFound,
 )
-from pukumahi.harness.agent import Agent, AlwaysAllowUnavailable, ApprovalPending
+from pukumahi.harness.agent import Agent, ApprovalPending
+from pukumahi.harness.approvals import AlwaysAllowUnavailable
 from pukumahi.harness.events import HELLO, MESSAGE_OUT, Event
 from pukumahi.harness.permissions import PermissionsError
-from pukumahi.harness.scheduler import TaskError
+from pukumahi.harness.triggers import TaskError
 from pukumahi.harness.wire import (
     SentMessage,
     approval_to_dict,
@@ -173,7 +175,7 @@ async def list_threads(request: web.Request) -> web.Response:
 
 async def mark_read(request: web.Request) -> web.Response:
     try:
-        await request.app[AGENT].mark_read(request.match_info["thread_id"])
+        await request.app[AGENT].storage.mark_thread_read(request.match_info["thread_id"])
     except ThreadNotFound as exc:
         return _error(404, str(exc))
     return web.json_response({})
@@ -212,12 +214,12 @@ async def ack_messages_out(request: web.Request) -> web.Response:
             raise ValueError
     except (ValueError, KeyError, TypeError):
         return _error(400, 'body must be {"ids": [integer]}')
-    await request.app[AGENT].acknowledge(ids)
+    await request.app[AGENT].outbox.acknowledge(ids)
     return web.json_response({})
 
 
 async def list_approvals(request: web.Request) -> web.Response:
-    approvals = await request.app[AGENT].list_approvals(request.query.get("thread_id"))
+    approvals = await request.app[AGENT].storage.list_approvals(request.query.get("thread_id"))
     return web.json_response({"approvals": [approval_to_dict(a) for a in approvals]})
 
 
@@ -230,7 +232,7 @@ async def answer_approval(request: web.Request) -> web.Response:
     except (ValueError, KeyError, TypeError):
         return _error(400, 'body must be {"answer": "once" | "always" | "deny"}')
     try:
-        approval = await request.app[AGENT].answer_approval(approval_id, answer)
+        approval = await request.app[AGENT].approvals.answer(approval_id, answer)
     except ApprovalNotFound as exc:
         return _error(404, str(exc))
     except (ApprovalNotPending, PermissionsError) as exc:
@@ -241,12 +243,12 @@ async def answer_approval(request: web.Request) -> web.Response:
 
 
 async def list_tasks(request: web.Request) -> web.Response:
-    tasks = await request.app[AGENT].list_tasks()
+    tasks = await request.app[AGENT].scheduler.list_tasks()
     return web.json_response({"tasks": [task_to_dict(t) for t in tasks]})
 
 
 async def create_task(request: web.Request) -> web.Response:
-    agent = request.app[AGENT]
+    tasks = request.app[AGENT].scheduler
     try:
         body = await request.json()
         kind, prompt = body["kind"], body["prompt"]
@@ -280,23 +282,15 @@ async def create_task(request: web.Request) -> web.Response:
             '{"kind": "watch", "prompt": str, "interval_seconds": number, "folder": str} '
             '(or "url": str); each may add "ask_before_run": bool, "skip_if_pending": bool',
         )
+    options = RunOptions(ask, skip)
     try:
         if kind == "schedule":
-            task = await agent.create_schedule(
-                cron, prompt, ask_before_run=ask, skip_if_pending=skip
-            )
+            task = await tasks.create_schedule(cron, prompt, options)
         elif kind == "timer":
-            task = await agent.create_timer(
-                prompt, in_seconds=in_seconds, at=at, ask_before_run=ask, skip_if_pending=skip
-            )
+            task = await tasks.create_timer(prompt, in_seconds=in_seconds, at=at, options=options)
         else:
-            task = await agent.create_watch(
-                prompt,
-                interval,
-                folder=folder,
-                url=url,
-                ask_before_run=ask,
-                skip_if_pending=skip,
+            task = await tasks.create_watch(
+                prompt, interval, folder=folder, url=url, options=options
             )
     except TaskError as exc:
         return _error(400, str(exc))
@@ -309,7 +303,7 @@ async def cancel_task(request: web.Request) -> web.Response:
     except ValueError:
         return _error(400, "task id must be an integer")
     try:
-        task = await request.app[AGENT].cancel_task(task_id)
+        task = await request.app[AGENT].scheduler.cancel_task(task_id)
     except TaskNotFound as exc:
         return _error(404, str(exc))
     except TaskNotActive as exc:
@@ -318,7 +312,7 @@ async def cancel_task(request: web.Request) -> web.Response:
 
 
 async def get_memory(request: web.Request) -> web.Response:
-    return web.json_response(memory_to_dict(await request.app[AGENT].read_memory()))
+    return web.json_response(memory_to_dict(await request.app[AGENT].memory.view()))
 
 
 async def _memory_body(request: web.Request, *, topic: bool) -> tuple[str, str | None]:
@@ -340,7 +334,7 @@ async def post_remember(request: web.Request) -> web.Response:
     except ValueError:
         return _error(400, 'body must be {"fact": string, "topic": string | null}')
     try:
-        text = await request.app[AGENT].remember(fact, topic)
+        text = await request.app[AGENT].memory.remember(fact, topic)
     except MemoryRejected as exc:
         return _error(400, str(exc))
     return web.json_response({"text": text})
@@ -352,7 +346,7 @@ async def post_forget(request: web.Request) -> web.Response:
     except ValueError:
         return _error(400, 'body must be {"fact": string}')
     try:
-        text = await request.app[AGENT].forget(fact)
+        text = await request.app[AGENT].memory.forget(fact)
     except MemoryRejected as exc:
         return _error(400, str(exc))
     return web.json_response({"text": text})
@@ -370,7 +364,7 @@ async def get_events(request: web.Request) -> web.StreamResponse:
         # Message out can then arrive both ways, and `replayed_through` drops the second copy.
         replayed_through = 0
         if request.query.get("replay") == "1":
-            for out in await agent.undelivered_out():
+            for out in await agent.outbox.undelivered():
                 await _send(response, out_message_event(out))
                 replayed_through = out.id
         async for event in events:

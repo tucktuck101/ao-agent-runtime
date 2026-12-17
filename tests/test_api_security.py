@@ -69,16 +69,20 @@ async def test_a_request_from_a_web_page_is_refused_even_when_it_is_json(
 async def test_a_host_header_that_is_not_this_machine_is_refused(
     harness: AgentHarness, host: str
 ) -> None:
-    async with aiohttp.ClientSession() as http:
-        async with http.get(harness.url + "/threads", headers={"Host": host}) as response:
-            assert response.status == 403
+    async with (
+        aiohttp.ClientSession() as http,
+        http.get(harness.url + "/threads", headers={"Host": host}) as response,
+    ):
+        assert response.status == 403
 
 
 @pytest.mark.parametrize(
     "host", ["localhost", "localhost:8765", "127.0.0.1", "127.0.0.1:8765", "[::1]", "[::1]:8765"]
 )
 async def test_localhost_in_any_form_is_served(harness: AgentHarness, host: str) -> None:
-    async with aiohttp.ClientSession() as http:
-        async with http.get(harness.url + "/threads", headers={"Host": host}) as response:
-            assert response.status == 200
-            assert await response.json() == {"threads": []}
+    async with (
+        aiohttp.ClientSession() as http,
+        http.get(harness.url + "/threads", headers={"Host": host}) as response,
+    ):
+        assert response.status == 200
+        assert await response.json() == {"threads": []}

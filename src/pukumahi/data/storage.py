@@ -67,22 +67,28 @@ class ThreadSummary:
     last_message: StoredMessage
 
 
+# What a Message out is: `message` (the Agent replied: `{"message_id"}`), `failed` (the work was
+# dead-lettered: `{"message_id", "error", "attempts"}`), `resumed` (a restart interrupted the
+# work and it is being picked up again: `{"message_id"}`), `approval` (a Run waits for the
+# person: `{"approval_id", "summary"}`).
+OutKind = Literal["message", "failed", "resumed", "approval"]
+
+
 @dataclass(frozen=True)
 class OutMessage:
     """One entry of Messages out: something the Agent produced for the person.
 
-    `id` increases in production order. `kind` says what it is (`message`: the Agent replied;
-    later tickets add Approvals, interruptions, ...); `payload` is JSON describing it
-    (`message`: `{"message_id": id of the stored reply}`).
+    `id` increases in production order. `kind` says what it is; `payload` is JSON describing it.
     """
 
     id: int
     thread_id: str
-    kind: str
+    kind: OutKind
     payload: dict[str, Any]
     created_at: datetime
 
 
+ApprovalKind = Literal["tool", "run"]
 ApprovalState = Literal["pending", "approved", "denied", "dropped"]
 ApprovalAnswer = Literal["once", "always", "deny"]
 
@@ -92,7 +98,7 @@ class Approval:
     """A request in a Thread for the person to approve or deny a step before the Agent goes on.
 
     `kind` says what is being asked: `tool` (a Tool call; `call_id` names it) or, for
-    "ask before each run" (#11), `run` (a Run that has not started yet). `subject` is JSON
+    "ask before each run", `run` (a Run that has not started yet). `subject` is JSON
     describing the step for the person; a `tool` subject is `{tool, arguments, summary,
     always_rule}`. While `pending` the step is parked. Answering `once` or `always` makes it
     `approved`, `deny` makes it `denied`; either queues the Run's resumption as Work in.
@@ -102,7 +108,7 @@ class Approval:
 
     id: int
     thread_id: str
-    kind: str
+    kind: ApprovalKind
     state: ApprovalState
     answer: ApprovalAnswer | None
     message_id: int
@@ -133,6 +139,22 @@ class TaskNotActive(Exception):
 
 
 @dataclass(frozen=True)
+class RunOptions:
+    """How the Runs of a Task start (set when the Task is created).
+
+    `ask_before_run`: every Run waits in its Thread for the person's Approval before it
+    starts. At the next firing, an Approval (that one, or a Tool call's) an earlier Run is still
+    waiting on is dropped and replaced by the new Run; `skip_if_pending` keeps it and skips the
+    new firing instead."""
+
+    ask_before_run: bool = False
+    skip_if_pending: bool = False
+
+
+PLAIN_RUNS = RunOptions()  # Runs start straight away
+
+
+@dataclass(frozen=True)
 class Task:
     id: int
     kind: TaskKind
@@ -146,11 +168,15 @@ class Task:
     # What a Watch saw at its last poll (empty before the first one, which is only a baseline).
     # Stored with the Task but not sent to clients.
     state: dict[str, Any] = field(default_factory=dict)
-    # Ask the person's Approval before each Run starts (#11). At the next firing, an Approval
-    # (that one, or a Tool call's) an earlier Run is still waiting on is dropped and replaced by
-    # the new Run; `skip_if_pending` keeps it and skips the new firing instead.
-    ask_before_run: bool = False
-    skip_if_pending: bool = False
+    options: RunOptions = PLAIN_RUNS
+
+    @property
+    def ask_before_run(self) -> bool:
+        return self.options.ask_before_run
+
+    @property
+    def skip_if_pending(self) -> bool:
+        return self.options.skip_if_pending
 
 
 @dataclass(frozen=True)
@@ -219,7 +245,7 @@ class Storage(Protocol):
 
     # Messages out
     async def enqueue_out(
-        self, thread_id: str, kind: str, payload: dict[str, Any], now: datetime
+        self, thread_id: str, kind: OutKind, payload: dict[str, Any], now: datetime
     ) -> OutMessage:
         """Append to Messages out (undelivered) and make the Thread unread.
         Raises `ThreadNotFound`."""
@@ -237,7 +263,7 @@ class Storage(Protocol):
     async def create_approval(
         self,
         thread_id: str,
-        kind: str,
+        kind: ApprovalKind,
         message_id: int,
         call_id: str | None,
         subject: dict[str, Any],
@@ -281,9 +307,7 @@ class Storage(Protocol):
         trigger: dict[str, Any],
         next_due_at: datetime,
         now: datetime,
-        *,
-        ask_before_run: bool = False,
-        skip_if_pending: bool = False,
+        options: RunOptions = PLAIN_RUNS,
     ) -> Task: ...
 
     async def get_task(self, task_id: int) -> Task | None: ...

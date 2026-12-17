@@ -88,7 +88,7 @@ async def test_deleting_removes_the_thread_and_what_was_waiting_in_it(
     assert await inbox_ids(harness) == [keep]
     with pytest.raises(NotFound):
         await harness.client.get_thread(doomed)
-    assert {out.thread_id for out in await harness.agent.undelivered_out()} == {keep}
+    assert {out.thread_id for out in await harness.agent.outbox.undelivered()} == {keep}
     with pytest.raises(NotFound):
         await harness.client.delete_thread(doomed)
     harness.provider.add("fresh")
@@ -125,7 +125,7 @@ async def test_deleting_a_thread_while_the_agent_is_answering_it_drops_the_reply
 
     assert [e.data["message_id"] for e in finished] == [None]  # ended without a reply
     assert (await harness.client.send("still working?")).text == "answer to the next thread"
-    assert thread not in {out.thread_id for out in await harness.agent.undelivered_out()}
+    assert thread not in {out.thread_id for out in await harness.agent.outbox.undelivered()}
 
 
 # Plain language: the model uses the Thread Tools

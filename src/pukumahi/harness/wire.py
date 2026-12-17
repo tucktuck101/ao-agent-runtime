@@ -13,6 +13,7 @@ from pukumahi.data.memory import MemoryView
 from pukumahi.data.storage import (
     Approval,
     OutMessage,
+    RunOptions,
     StoredMessage,
     Task,
     Thread,
@@ -158,8 +159,7 @@ def task_from_dict(raw: dict[str, Any]) -> Task:
         created_at=created_at,
         last_run_at=moment("last_run_at"),
         run_count=raw["run_count"],
-        ask_before_run=raw["ask_before_run"],
-        skip_if_pending=raw["skip_if_pending"],
+        options=RunOptions(raw["ask_before_run"], raw["skip_if_pending"]),
     )
 
 

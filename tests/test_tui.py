@@ -51,7 +51,7 @@ async def all_read(harness: AgentHarness) -> bool:
 
 
 async def all_delivered(harness: AgentHarness) -> bool:
-    return not await harness.agent.undelivered_out()
+    return not await harness.agent.outbox.undelivered()
 
 
 async def shows_one_notification(app: PukumahiApp, text: str) -> None:

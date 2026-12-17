@@ -6,10 +6,12 @@ it fires and starts the Run only once the person approves. A newer firing replac
 Approval (noted in the old Thread) unless the Task keeps it and skips the new firing.
 """
 
+from functools import partial
+
 import pytest
 
 from pukumahi.client import AgentClient, AgentError
-from pukumahi.data.storage import Approval, Task
+from pukumahi.data.storage import Approval, RunOptions, Task
 from pukumahi.harness.events import APPROVAL_RESOLVED, MESSAGE_OUT, REPLY_DONE, REPLY_FAILED
 from pukumahi.harness.messages import AssistantMessage, ToolResultMessage, UserMessage
 from pukumahi.harness.providers.fake import CallTool
@@ -17,6 +19,9 @@ from tests.support import AgentHarness, eventually, take
 from tests.test_tui import approval_prompts, inbox_shows, open_cli, reply_texts, toasts
 
 EVERY_MINUTE = "* * * * *"
+ASK = RunOptions(ask_before_run=True)
+KEEP = RunOptions(skip_if_pending=True)
+ASK_AND_KEEP = RunOptions(ask_before_run=True, skip_if_pending=True)
 
 
 async def pass_time(harness: AgentHarness, seconds: float) -> None:
@@ -70,7 +75,7 @@ async def test_a_message_in_a_thread_waiting_on_a_run_approval_is_refused(
     """Replying would start a Run of the Task's prompt before it was approved, and approving
     later would run it a second time."""
     harness.provider.add("the run")
-    await harness.client.create_timer("do Y", in_seconds=60, ask_before_run=True)
+    await harness.client.create_timer("do Y", in_seconds=60, options=ASK)
     await pass_time(harness, 60)
     [thread] = await run_threads(harness)
 
@@ -88,7 +93,7 @@ async def test_a_task_set_to_ask_posts_an_approval_in_the_runs_thread_and_does_n
     harness: AgentHarness,
 ) -> None:
     harness.provider.add("never used")
-    task = await harness.client.create_timer("do Y", in_seconds=60, ask_before_run=True)
+    task = await harness.client.create_timer("do Y", in_seconds=60, options=ASK)
     assert task.ask_before_run and not task.skip_if_pending
 
     async with harness.client.events() as events:
@@ -117,7 +122,7 @@ async def test_approving_starts_the_run_and_its_result_reaches_the_person(
     harness: AgentHarness,
 ) -> None:
     harness.provider.add("did Y")
-    await harness.client.create_timer("do Y", in_seconds=60, ask_before_run=True)
+    await harness.client.create_timer("do Y", in_seconds=60, options=ASK)
     await pass_time(harness, 60)
     [approval] = await pending(harness)
 
@@ -138,7 +143,7 @@ async def test_approving_starts_the_run_and_its_result_reaches_the_person(
 
 async def test_denying_ends_the_run_without_a_model_call(harness: AgentHarness) -> None:
     harness.provider.add("never used")
-    await harness.client.create_timer("do Y", in_seconds=60, ask_before_run=True)
+    await harness.client.create_timer("do Y", in_seconds=60, options=ASK)
     await pass_time(harness, 60)
     [approval] = await pending(harness)
 
@@ -156,7 +161,7 @@ async def test_denying_ends_the_run_without_a_model_call(harness: AgentHarness) 
 
 
 async def test_a_run_approval_cannot_be_always_allowed(harness: AgentHarness) -> None:
-    await harness.client.create_timer("do Y", in_seconds=60, ask_before_run=True)
+    await harness.client.create_timer("do Y", in_seconds=60, options=ASK)
     await pass_time(harness, 60)
     [approval] = await pending(harness)
 
@@ -168,7 +173,7 @@ async def test_a_run_approval_cannot_be_always_allowed(harness: AgentHarness) ->
 
 async def test_a_pending_run_approval_survives_a_restart(harness: AgentHarness) -> None:
     harness.provider.add("did Y")
-    await harness.client.create_timer("do Y", in_seconds=60, ask_before_run=True)
+    await harness.client.create_timer("do Y", in_seconds=60, options=ASK)
     await pass_time(harness, 60)
     [approval] = await pending(harness)
     await harness.restart()
@@ -197,7 +202,7 @@ async def test_by_default_a_pending_approval_is_dropped_and_replaced_by_the_new_
     harness: AgentHarness,
 ) -> None:
     harness.provider.add("did X")
-    await harness.client.create_schedule(EVERY_MINUTE, "check X", ask_before_run=True)
+    await harness.client.create_schedule(EVERY_MINUTE, "check X", options=ASK)
     await pass_time(harness, 60)
     [first] = await pending(harness)
 
@@ -222,7 +227,7 @@ async def test_by_default_a_pending_approval_is_dropped_and_replaced_by_the_new_
 
 
 async def test_a_dropped_approval_cannot_be_answered(harness: AgentHarness) -> None:
-    await harness.client.create_schedule(EVERY_MINUTE, "check X", ask_before_run=True)
+    await harness.client.create_schedule(EVERY_MINUTE, "check X", options=ASK)
     await pass_time(harness, 60)
     [first] = await pending(harness)
     await pass_time(harness, 60)
@@ -235,7 +240,7 @@ async def test_an_answered_approval_is_not_dropped_by_the_next_firing(
     harness: AgentHarness,
 ) -> None:
     harness.provider.add("did X once")
-    await harness.client.create_schedule(EVERY_MINUTE, "check X", ask_before_run=True)
+    await harness.client.create_schedule(EVERY_MINUTE, "check X", options=ASK)
     await pass_time(harness, 60)
     [first] = await pending(harness)
     await harness.client.answer_approval(first.id, "once")
@@ -250,7 +255,7 @@ async def test_an_answered_approval_is_not_dropped_by_the_next_firing(
 
 
 async def test_approvals_never_pile_up_over_many_firings(harness: AgentHarness) -> None:
-    await harness.client.create_schedule(EVERY_MINUTE, "check X", ask_before_run=True)
+    await harness.client.create_schedule(EVERY_MINUTE, "check X", options=ASK)
     for _ in range(5):
         await pass_time(harness, 60)
 
@@ -262,9 +267,7 @@ async def test_keep_and_skip_keeps_the_pending_approval_and_skips_the_new_firing
     harness: AgentHarness,
 ) -> None:
     harness.provider.add("did X")
-    task = await harness.client.create_schedule(
-        EVERY_MINUTE, "check X", ask_before_run=True, skip_if_pending=True
-    )
+    task = await harness.client.create_schedule(EVERY_MINUTE, "check X", options=ASK_AND_KEEP)
     assert task.ask_before_run and task.skip_if_pending
     await pass_time(harness, 60)
     [first] = await pending(harness)
@@ -290,7 +293,7 @@ async def test_keep_and_skip_keeps_the_pending_approval_and_skips_the_new_firing
 
 
 async def test_skip_if_pending_does_not_need_ask_before_run(harness: AgentHarness) -> None:
-    task = await harness.client.create_schedule(EVERY_MINUTE, "check X", skip_if_pending=True)
+    task = await harness.client.create_schedule(EVERY_MINUTE, "check X", options=KEEP)
 
     assert (task.ask_before_run, task.skip_if_pending) == (False, True)
     assert [(t.id, t.skip_if_pending) for t in await tasks(harness)] == [(task.id, True)]
@@ -344,7 +347,7 @@ async def test_approvals_of_parked_runs_never_pile_up_over_many_firings(
     await harness.client.create_schedule(EVERY_MINUTE, "check issues")
     for count in range(1, 5):
         await pass_time(harness, 60)
-        await eventually(lambda: _parked_runs_after(harness, count))
+        await eventually(partial(_parked_runs_after, harness, count))
 
     assert len(await parked_runs(harness)) == 1
     assert len(await run_threads(harness)) == 4
@@ -355,7 +358,7 @@ async def test_keep_and_skip_also_keeps_a_run_parked_on_a_tool_approval(
 ) -> None:
     harness.require_approvals()
     harness.provider.add(CallTool("bash", {"command": "gh issue list"}, id="1"), "unused")
-    await harness.client.create_schedule(EVERY_MINUTE, "check issues", skip_if_pending=True)
+    await harness.client.create_schedule(EVERY_MINUTE, "check issues", options=KEEP)
     await pass_time(harness, 60)
     await eventually(lambda: _one_parked(harness))
     [first] = await parked_runs(harness)
@@ -387,7 +390,7 @@ async def test_a_watch_set_to_ask_posts_an_approval_with_what_changed(
     folder.mkdir()
     (folder / "a.txt").write_text("alpha")
     harness.provider.add("summary")
-    task = await harness.client.create_watch("summarise", 60, folder="notes", ask_before_run=True)
+    task = await harness.client.create_watch("summarise", 60, folder="notes", options=ASK)
     assert task.ask_before_run
     await pass_time(harness, 60)  # baseline
     assert await pending(harness) == []
@@ -410,7 +413,7 @@ async def test_a_watch_replaces_a_pending_approval_by_default(harness: AgentHarn
     folder = harness.workspace / "notes"
     folder.mkdir()
     (folder / "a.txt").write_text("alpha")
-    await harness.client.create_watch("summarise", 60, folder="notes", ask_before_run=True)
+    await harness.client.create_watch("summarise", 60, folder="notes", options=ASK)
     await pass_time(harness, 60)
     (folder / "b.txt").write_text("bravo")
     await pass_time(harness, 60)
@@ -432,9 +435,7 @@ async def test_a_watch_that_keeps_and_skips_does_not_fire_again_for_a_skipped_ch
     folder = harness.workspace / "notes"
     folder.mkdir()
     (folder / "a.txt").write_text("alpha")
-    await harness.client.create_watch(
-        "summarise", 60, folder="notes", ask_before_run=True, skip_if_pending=True
-    )
+    await harness.client.create_watch("summarise", 60, folder="notes", options=ASK_AND_KEEP)
     await pass_time(harness, 60)
     (folder / "b.txt").write_text("bravo")
     await pass_time(harness, 60)
@@ -518,10 +519,8 @@ async def test_the_slash_flags_are_checked(harness: AgentHarness) -> None:
 
 
 async def test_list_shows_which_tasks_ask_first(harness: AgentHarness) -> None:
-    await harness.client.create_timer("do Y", in_seconds=60, ask_before_run=True)
-    await harness.client.create_schedule(
-        EVERY_MINUTE, "check X", ask_before_run=True, skip_if_pending=True
-    )
+    await harness.client.create_timer("do Y", in_seconds=60, options=ASK)
+    await harness.client.create_schedule(EVERY_MINUTE, "check X", options=ASK_AND_KEEP)
     await harness.client.create_timer("do Z", in_seconds=60)
 
     listing = (await harness.cli("send", "/list")).stdout.splitlines()
@@ -538,7 +537,7 @@ async def test_the_cli_notifies_of_a_runs_approval_and_y_starts_the_run(
     harness: AgentHarness,
 ) -> None:
     harness.provider.add("did Y")
-    await harness.client.create_timer("do Y", in_seconds=60, ask_before_run=True)
+    await harness.client.create_timer("do Y", in_seconds=60, options=ASK)
     async with open_cli(harness) as (app, pilot):
         await inbox_shows(app, 0)
         await pass_time(harness, 60)

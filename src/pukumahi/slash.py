@@ -20,8 +20,10 @@ from dataclasses import dataclass
 
 from pukumahi.client import AgentClient
 from pukumahi.data.memory import MemoryView
+from pukumahi.data.storage import RunOptions
+from pukumahi.harness.durations import parse_duration
 from pukumahi.harness.messages import AssistantMessage, Message, ToolCall, UserMessage
-from pukumahi.harness.tasks import format_task, parse_duration
+from pukumahi.harness.tasks import format_task, format_task_list
 from pukumahi.harness.wire import ThreadView, retry_queued_text
 
 
@@ -134,14 +136,8 @@ _ASK_HELP = (
 )
 
 
-@dataclass(frozen=True)
-class AskFlags:
-    ask_before_run: bool = False
-    skip_if_pending: bool = False
-
-
-def split_flags(argument: str, usage: str) -> tuple[AskFlags, str]:
-    """Leading `--ask` / `--skip-if-pending` flags of a Task command -> (flags, the rest). A
+def split_flags(argument: str, usage: str) -> tuple[RunOptions, str]:
+    """Leading `--ask` / `--skip-if-pending` flags of a Task command -> (options, the rest). A
     word that starts with `--` after the first non-flag word is part of the prompt."""
     ask = skip = False
     rest = argument.lstrip()
@@ -154,7 +150,7 @@ def split_flags(argument: str, usage: str) -> tuple[AskFlags, str]:
             skip = True
         else:
             raise SlashError(f"unknown option {flag}\nusage: {usage}\n{_ASK_HELP}")
-    return AskFlags(ask, skip), rest
+    return RunOptions(ask, skip), rest
 
 
 _WATCH_USAGE = (
@@ -164,7 +160,7 @@ _WATCH_USAGE = (
 
 
 async def _watch(context: SlashContext, argument: str) -> SlashOutcome:
-    flags, argument = split_flags(argument, _WATCH_USAGE)
+    options, argument = split_flags(argument, _WATCH_USAGE)
     words = argument.split(None, 2)
     if len(words) < 3 or not words[2].strip():
         raise SlashError(f"usage: {_WATCH_USAGE}")
@@ -173,22 +169,14 @@ async def _watch(context: SlashContext, argument: str) -> SlashOutcome:
     if seconds is None:
         raise SlashError(f"not a time interval: {every!r}\nusage: {_WATCH_USAGE}")
     client = context.client
-    if target.lower().startswith(("http://", "https://")):
-        task = await client.create_watch(
-            prompt.strip(),
-            seconds,
-            url=target,
-            ask_before_run=flags.ask_before_run,
-            skip_if_pending=flags.skip_if_pending,
-        )
-    else:
-        task = await client.create_watch(
-            prompt.strip(),
-            seconds,
-            folder=target,
-            ask_before_run=flags.ask_before_run,
-            skip_if_pending=flags.skip_if_pending,
-        )
+    is_url = target.lower().startswith(("http://", "https://"))
+    task = await client.create_watch(
+        prompt.strip(),
+        seconds,
+        folder=None if is_url else target,
+        url=target if is_url else None,
+        options=options,
+    )
     return SlashOutcome("Created " + format_task(task))
 
 
@@ -206,44 +194,28 @@ def split_schedule(argument: str) -> tuple[str, str]:
 
 
 async def _schedule(context: SlashContext, argument: str) -> SlashOutcome:
-    flags, argument = split_flags(argument, _SCHEDULE_USAGE)
+    options, argument = split_flags(argument, _SCHEDULE_USAGE)
     if not argument:
         raise SlashError(f"usage: {_SCHEDULE_USAGE}")
     cron, prompt = split_schedule(argument)
-    task = await context.client.create_schedule(
-        cron, prompt, ask_before_run=flags.ask_before_run, skip_if_pending=flags.skip_if_pending
-    )
+    task = await context.client.create_schedule(cron, prompt, options)
     return SlashOutcome("Created " + format_task(task))
 
 
 async def _timer(context: SlashContext, argument: str) -> SlashOutcome:
-    flags, argument = split_flags(argument, _TIMER_USAGE)
+    options, argument = split_flags(argument, _TIMER_USAGE)
     when, _, prompt = argument.partition(" ")
     if not prompt.strip():
         raise SlashError(f"usage: {_TIMER_USAGE}")
     seconds = parse_duration(when)
-    client = context.client
-    task = (
-        await client.create_timer(
-            prompt.strip(),
-            in_seconds=seconds,
-            ask_before_run=flags.ask_before_run,
-            skip_if_pending=flags.skip_if_pending,
-        )
-        if seconds
-        else await client.create_timer(
-            prompt.strip(),
-            at=when,
-            ask_before_run=flags.ask_before_run,
-            skip_if_pending=flags.skip_if_pending,
-        )
+    task = await context.client.create_timer(
+        prompt.strip(), in_seconds=seconds, at=None if seconds else when, options=options
     )
     return SlashOutcome("Created " + format_task(task))
 
 
 async def _list(context: SlashContext, _: str) -> SlashOutcome:
-    tasks = await context.client.list_tasks()
-    return SlashOutcome("\n".join(map(format_task, tasks)) if tasks else "No active Tasks.")
+    return SlashOutcome(format_task_list(await context.client.list_tasks()))
 
 
 async def _cancel(context: SlashContext, argument: str) -> SlashOutcome:

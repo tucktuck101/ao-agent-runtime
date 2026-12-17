@@ -10,11 +10,12 @@ from __future__ import annotations
 from collections.abc import Awaitable
 from typing import Any
 
-from pukumahi.data.storage import Task, TaskNotActive, TaskNotFound
+from pukumahi.data.storage import RunOptions, Task, TaskNotActive, TaskNotFound
 from pukumahi.harness.provider import ToolSpec
-from pukumahi.harness.scheduler import Scheduler, TaskError
-from pukumahi.harness.tasks import format_task, format_time, task_zone
+from pukumahi.harness.scheduler import Scheduler
+from pukumahi.harness.tasks import format_task, format_task_list, format_time, task_zone
 from pukumahi.harness.tools import Tool, ToolError, ToolOutput
+from pukumahi.harness.triggers import TRIGGERS, TaskError
 
 _PROMPT = (
     "What to do each time it runs, as an instruction to yourself, without the timing "
@@ -38,21 +39,21 @@ _ASK_PROPERTIES: dict[str, Any] = {
 }
 
 
-def _ask_options(args: dict[str, Any]) -> dict[str, bool]:
-    options = {}
+def _run_options(args: dict[str, Any]) -> RunOptions:
+    flags = {}
     for name in _ASK_PROPERTIES:
         value = args.get(name, False)
         if not isinstance(value, bool):
             raise ToolError(f"{name} must be true or false")
-        options[name] = value
-    return options
+        flags[name] = value
+    return RunOptions(**flags)
 
 
 def task_tools(scheduler: Scheduler) -> list[Tool]:
     async def create_schedule(args: dict[str, Any]) -> ToolOutput:
         task = await _guard(
             scheduler.create_schedule(
-                _text(args, "cron"), _text(args, "prompt"), **_ask_options(args)
+                _text(args, "cron"), _text(args, "prompt"), _run_options(args)
             )
         )
         return ToolOutput(_created(scheduler, task))
@@ -67,7 +68,7 @@ def task_tools(scheduler: Scheduler) -> list[Tool]:
             raise ToolError("at must be a string")
         task = await _guard(
             scheduler.create_timer(
-                _text(args, "prompt"), in_seconds=in_seconds, at=at, **_ask_options(args)
+                _text(args, "prompt"), in_seconds=in_seconds, at=at, options=_run_options(args)
             )
         )
         return ToolOutput(_created(scheduler, task))
@@ -88,14 +89,13 @@ def task_tools(scheduler: Scheduler) -> list[Tool]:
             raise ToolError("folder and url must be strings")
         task = await _guard(
             scheduler.create_watch(
-                _text(args, "prompt"), interval, folder=folder, url=url, **_ask_options(args)
+                _text(args, "prompt"), interval, folder=folder, url=url, options=_run_options(args)
             )
         )
         return ToolOutput(_created(scheduler, task))
 
     async def list_tasks(args: dict[str, Any]) -> ToolOutput:
-        tasks = await scheduler.list_tasks()
-        return ToolOutput("\n".join(map(format_task, tasks)) if tasks else "No active Tasks.")
+        return ToolOutput(format_task_list(await scheduler.list_tasks()))
 
     async def cancel_task(args: dict[str, Any]) -> ToolOutput:
         task_id = args.get("id")
@@ -221,16 +221,10 @@ async def _guard(work: Awaitable[Task]) -> Task:
 
 
 def _created(scheduler: Scheduler, task: Task) -> str:
+    kind = TRIGGERS[task.kind]
     zone = task_zone(task)
-    if task.kind == "watch":
-        first = format_time(scheduler.upcoming(task, 1)[0], zone)
-        return (
-            f"Created {format_task(task)}\n"
-            f"First check: {first} (it records the current content; a Run starts only when "
-            "a later check finds the content changed)."
-        )
-    upcoming = "; ".join(format_time(t, zone) for t in scheduler.upcoming(task, 3))
-    return f"Created {format_task(task)}\nNext runs: {upcoming}"
+    times = [format_time(t, zone) for t in scheduler.upcoming(task, kind.preview_count)]
+    return f"Created {format_task(task)}\n{kind.preview(times)}"
 
 
 def _text(args: dict[str, Any], name: str) -> str:

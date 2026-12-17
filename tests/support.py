@@ -113,7 +113,7 @@ class AgentHarness:
     def require_approvals(self) -> None:
         """Make the Agent use its real Permission gate (also after `restart()`)."""
         self._trusting = False
-        self.agent.gate = self.agent.permission_gate
+        self.agent.gate = self.agent.approvals.gate
 
     def write_permissions(self, text: str) -> None:
         """Replace `permissions.yaml`, as the person editing it would."""

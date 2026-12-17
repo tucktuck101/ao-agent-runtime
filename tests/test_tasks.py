@@ -15,10 +15,10 @@ from pukumahi.config import local_timezone
 from pukumahi.data.storage import Task
 from pukumahi.harness.agent_config import ConfigError
 from pukumahi.harness.clock import ManualClock
+from pukumahi.harness.durations import parse_duration
 from pukumahi.harness.events import MESSAGE_OUT, TASK_FIRED
 from pukumahi.harness.messages import ToolResultMessage, UserMessage
 from pukumahi.harness.providers.fake import CallTool
-from pukumahi.harness.tasks import parse_duration
 from pukumahi.harness.tools import Block, Decision
 from tests.support import AgentHarness, configured_prompt, eventually, take
 

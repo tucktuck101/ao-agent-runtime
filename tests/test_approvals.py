@@ -14,7 +14,7 @@ import yaml
 from pukumahi.client import AgentError
 from pukumahi.data.storage import Approval, WorkItem
 from pukumahi.harness.events import APPROVAL_REQUESTED, APPROVAL_RESOLVED, MESSAGE_OUT
-from pukumahi.harness.messages import AssistantMessage, TextBlock, ToolCall, ToolResultMessage
+from pukumahi.harness.messages import AssistantMessage, ToolCall, ToolResultMessage
 from pukumahi.harness.permissions import Permissions
 from pukumahi.harness.provider import Context
 from pukumahi.harness.providers.fake import CallTool, Fail, Step
@@ -621,72 +621,6 @@ async def test_an_invalid_rule_is_skipped_and_the_others_still_apply(
         "ok",
     )
     assert asked == ["read b.txt"]
-
-
-# The seam "ask before each run" (#11) builds on
-
-
-async def test_an_approval_asked_before_a_run_starts_resumes_through_its_handler(
-    harness: AgentHarness,
-) -> None:
-    harness.provider.add("seeded")
-    sent = await harness.client.send_message("seed the thread")  # any Thread will do
-    await eventually(lambda: _thread_replied(harness, sent.thread_id))
-    resumed: list[tuple[WorkItem, Approval]] = []
-
-    async def start_run(item: WorkItem, approval: Approval) -> None:
-        resumed.append((item, approval))
-
-    harness.agent.approval_handlers["run"] = start_run
-    approval = await harness.agent.post_approval(
-        sent.thread_id, "run", sent.message_id, {"summary": "run the hourly check"}
-    )
-
-    [listed] = await harness.client.list_approvals()
-    assert (listed.kind, listed.subject["summary"]) == ("run", "run the hourly check")
-    await harness.client.answer_approval(approval.id, "once")
-    await eventually(lambda: bool(resumed))
-    [(item, answered)] = resumed
-    assert (item.kind, item.approval_id) == ("approval", approval.id)
-    assert (answered.state, answered.answer) == ("approved", "once")
-    again = await harness.agent.post_approval(
-        sent.thread_id, "run", sent.message_id, {"summary": "next"}
-    )
-    with pytest.raises(AgentError, match="cannot be always allowed"):
-        await harness.client.answer_approval(again.id, "always")  # no Tool rule to add
-
-
-async def test_a_dropped_approval_is_noted_in_its_thread_and_resumes_nothing(
-    harness: AgentHarness,
-) -> None:
-    harness.provider.add("seeded")
-    sent = await harness.client.send_message("seed the thread")
-    await eventually(lambda: _thread_replied(harness, sent.thread_id))
-    ran: list[Approval] = []
-
-    async def start_run(item: WorkItem, approval: Approval) -> None:
-        ran.append(approval)
-
-    harness.agent.approval_handlers["run"] = start_run
-    old = await harness.agent.post_approval(
-        sent.thread_id, "run", sent.message_id, {"summary": "run the hourly check"}
-    )
-
-    async with harness.client.events() as events:
-        dropped = await harness.agent.drop_approval(old.id, "Dropped: the next run replaces it.")
-        [resolved] = await take(events, 1, types={APPROVAL_RESOLVED})
-
-    assert dropped.state == "dropped"
-    assert resolved.data["approval"]["state"] == "dropped"
-    assert await pending_count(harness) == 0
-    view = await harness.client.get_thread(sent.thread_id)
-    note = view.messages[-1].message
-    assert isinstance(note, AssistantMessage)
-    assert note.content == (TextBlock("Dropped: the next run replaces it."),)
-    with pytest.raises(AgentError, match="already answered"):
-        await harness.client.answer_approval(old.id, "once")
-    await asyncio.sleep(0.05)
-    assert ran == []
 
 
 async def _thread_replied(harness: AgentHarness, thread_id: str) -> bool:

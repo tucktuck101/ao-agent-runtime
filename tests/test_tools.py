@@ -211,10 +211,13 @@ async def test_read_outside_the_workspace_is_refused(harness: AgentHarness, tmp_
 async def test_write_outside_the_workspace_is_refused(
     harness: AgentHarness, tmp_path: Path
 ) -> None:
-    (harness.workspace / "link").symlink_to(tmp_path)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    files_before = files_in(tmp_path)
+    (harness.workspace / "link").symlink_to(outside)
     harness.provider.add(
         CallTool("write", {"path": "../escape.txt", "content": "x"}, id="1"),
-        CallTool("write", {"path": str(tmp_path / "abs.txt"), "content": "x"}, id="2"),
+        CallTool("write", {"path": str(outside / "abs.txt"), "content": "x"}, id="2"),
         CallTool("write", {"path": "link/via-link.txt", "content": "x"}, id="3"),
         "ok",
     )
@@ -222,7 +225,8 @@ async def test_write_outside_the_workspace_is_refused(
     result = await harness.client.send("go")
 
     assert all(r.is_error for r in await tool_results(harness, result.thread_id))
-    assert files_in(tmp_path) == []
+    assert files_in(tmp_path) == files_before
+    assert files_in(outside) == []
 
 
 async def test_large_files_are_cut_when_read(harness: AgentHarness) -> None:

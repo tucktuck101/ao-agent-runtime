@@ -11,13 +11,21 @@ import asyncio
 import json
 import secrets
 import sqlite3
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
-from pukumahi.data.storage import StoredMessage, Thread, ThreadNotFound, WorkItem, WorkKind
+from pukumahi.data.storage import (
+    OutMessage,
+    StoredMessage,
+    Thread,
+    ThreadNotFound,
+    ThreadSummary,
+    WorkItem,
+    WorkKind,
+)
 from pukumahi.harness.messages import Message, UserMessage, message_from_dict, message_to_dict
 
 if TYPE_CHECKING:
@@ -50,6 +58,21 @@ MIGRATIONS: list[str] = [
         updated_at TEXT NOT NULL
     );
     CREATE INDEX work_in_by_status ON work_in(status, id);
+    """,
+    # Messages out (#6) and read state: a Thread is unread while it has Messages out newer
+    # than `last_read_out_id`.
+    """
+    CREATE TABLE messages_out (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        thread_id TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+        kind TEXT NOT NULL,
+        payload TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        delivered_at TEXT
+    );
+    CREATE INDEX messages_out_undelivered ON messages_out(id) WHERE delivered_at IS NULL;
+    CREATE INDEX messages_out_by_thread ON messages_out(thread_id, id);
+    ALTER TABLE threads ADD COLUMN last_read_out_id INTEGER NOT NULL DEFAULT 0;
     """,
 ]
 
@@ -117,6 +140,73 @@ class SqliteStorage:
                 return _insert_message(conn, thread_id, message, now)
 
         return await self._run(op)
+
+    async def list_threads(self) -> list[ThreadSummary]:
+        def op(conn: sqlite3.Connection) -> list[ThreadSummary]:
+            rows = conn.execute(
+                "SELECT t.id, t.created_at, t.updated_at,"
+                " EXISTS (SELECT 1 FROM messages_out o"
+                "         WHERE o.thread_id = t.id AND o.id > t.last_read_out_id),"
+                " m.id, m.thread_id, m.body, m.created_at"
+                " FROM threads t JOIN messages m"
+                "  ON m.id = (SELECT MAX(id) FROM messages WHERE thread_id = t.id)"
+                " ORDER BY t.updated_at DESC, m.id DESC"
+            ).fetchall()
+            return [ThreadSummary(_thread(r), bool(r[3]), _stored_message(r[4:])) for r in rows]
+
+        return await self._run(op)
+
+    async def mark_thread_read(self, thread_id: str) -> None:
+        def op(conn: sqlite3.Connection) -> None:
+            cursor = conn.execute(
+                "UPDATE threads SET last_read_out_id = COALESCE("
+                " (SELECT MAX(id) FROM messages_out WHERE thread_id = threads.id), 0)"
+                " WHERE id = ?",
+                (thread_id,),
+            )
+            if cursor.rowcount == 0:
+                raise ThreadNotFound(thread_id)
+
+        await self._run(op)
+
+    # Messages out
+
+    async def enqueue_out(
+        self, thread_id: str, kind: str, payload: dict[str, Any], now: datetime
+    ) -> OutMessage:
+        def op(conn: sqlite3.Connection) -> OutMessage:
+            if conn.execute("SELECT 1 FROM threads WHERE id = ?", (thread_id,)).fetchone() is None:
+                raise ThreadNotFound(thread_id)
+            cursor = conn.execute(
+                "INSERT INTO messages_out (thread_id, kind, payload, created_at)"
+                " VALUES (?, ?, ?, ?)",
+                (thread_id, kind, json.dumps(payload), _ts(now)),
+            )
+            assert cursor.lastrowid is not None
+            return OutMessage(cursor.lastrowid, thread_id, kind, payload, now)
+
+        return await self._run(op)
+
+    async def list_undelivered_out(self) -> list[OutMessage]:
+        def op(conn: sqlite3.Connection) -> list[OutMessage]:
+            rows = conn.execute(
+                "SELECT id, thread_id, kind, payload, created_at FROM messages_out"
+                " WHERE delivered_at IS NULL ORDER BY id"
+            ).fetchall()
+            return [OutMessage(r[0], r[1], r[2], json.loads(r[3]), _dt(r[4])) for r in rows]
+
+        return await self._run(op)
+
+    async def ack_out(self, ids: Sequence[int], now: datetime) -> None:
+        def op(conn: sqlite3.Connection) -> None:
+            with _transaction(conn):
+                conn.executemany(
+                    "UPDATE messages_out SET delivered_at = ?"
+                    " WHERE id = ? AND delivered_at IS NULL",
+                    [(_ts(now), i) for i in ids],
+                )
+
+        await self._run(op)
 
     # Work in
 

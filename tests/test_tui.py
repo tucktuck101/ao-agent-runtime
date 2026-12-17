@@ -1,0 +1,272 @@
+"""Ticket #6: the full-screen CLI, driven headless with Textual's pilot against a real Agent.
+
+Behaviour (what is unread, what is delivered) is covered through the client API in
+`test_inbox.py` / `test_messages_out.py`; these tests cover presentation only.
+"""
+
+import asyncio
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+
+from textual.pilot import Pilot
+from textual.widgets import Collapsible, Input, Markdown, Static
+
+from pukumahi.events import MESSAGE_OUT
+from pukumahi.harness.messages import AssistantMessage, TextBlock, ToolCall, ToolResultMessage
+from pukumahi.harness.provider import Context, Done, ProviderEvent, TextDelta
+from pukumahi.tui import PukumahiApp
+from pukumahi.tui.thread import ThreadScreen
+from tests.support import AgentHarness, eventually, take
+
+
+@asynccontextmanager
+async def open_cli(harness: AgentHarness) -> AsyncIterator[tuple[PukumahiApp, Pilot[None]]]:
+    app = PukumahiApp(harness.agent.url, reconnect_delay=0.05)
+    async with app.run_test(size=(100, 30), notifications=True) as pilot:
+        yield app, pilot
+
+
+def inbox(app: PukumahiApp) -> list[tuple[bool, str]]:
+    """(unread, text) of each Inbox row, top to bottom."""
+    return [(row.has_class("unread"), str(row.label.content)) for row in app.inbox.rows]
+
+
+def toasts(app: PukumahiApp) -> list[tuple[str, str]]:
+    return [(n.title, n.message) for n in app._notifications]
+
+
+async def inbox_shows(app: PukumahiApp, count: int) -> None:
+    await eventually(
+        lambda: (
+            len(app.inbox.rows) == count
+            and (count == 0 or app.inbox.threads.highlighted_child is not None)
+        )
+    )
+
+
+async def all_read(harness: AgentHarness) -> bool:
+    return all(not s.unread for s in await harness.client.list_threads())
+
+
+async def all_delivered(harness: AgentHarness) -> bool:
+    return not await harness.agent.undelivered_out()
+
+
+async def shows_one_notification(app: PukumahiApp, text: str) -> None:
+    await eventually(lambda: toasts(app) == [("New message", text)])
+
+
+def thread_screen(app: PukumahiApp) -> ThreadScreen:
+    assert isinstance(app.screen, ThreadScreen)
+    return app.screen
+
+
+def live_reply(app: PukumahiApp) -> list[str]:
+    """The reply being streamed in, if any."""
+    return [str(s.content) for s in app.screen.query(Static) if s.id == "live-reply"]
+
+
+def reply_texts(app: PukumahiApp) -> list[str]:
+    return [m.source for m in app.screen.query(Markdown) if m.has_class("assistant")]
+
+
+async def test_inbox_lists_threads_by_latest_activity_with_unread_marks(
+    harness: AgentHarness,
+) -> None:
+    harness.provider.add("older reply", "newer reply")
+    older = await harness.client.send("older question")
+    await harness.clock.advance(60)
+    await harness.client.send("newer question")
+    await harness.client.mark_read(older.thread_id)
+
+    async with open_cli(harness) as (app, _):
+        await inbox_shows(app, 2)
+
+        [(newer_unread, newer_text), (older_unread, older_text)] = inbox(app)
+        assert (newer_unread, older_unread) == (True, False)
+        assert newer_text.startswith("● newer reply")
+        assert older_text.startswith("  older reply")
+
+
+async def test_opening_a_thread_shows_its_history_and_reading_it_clears_the_unread_mark(
+    harness: AgentHarness,
+) -> None:
+    harness.provider.add("the answer")
+    await harness.client.send("the question")
+
+    async with open_cli(harness) as (app, pilot):
+        await inbox_shows(app, 1)
+        await pilot.press("enter")
+        await eventually(lambda: reply_texts(app) == ["the answer"])
+        user = [str(s.content) for s in app.screen.query(Static) if s.has_class("user")]
+        assert user == ["the question"]
+
+        await pilot.press("escape")
+        await eventually(lambda: inbox(app)[0][0] is False)
+    assert await all_read(harness)
+
+
+async def test_tool_calls_are_collapsed_inline_and_expandable(harness: AgentHarness) -> None:
+    harness.provider.add("ok")
+    sent = await harness.client.send("list my files")
+    storage = harness.agent.storage
+    call = ToolCall("c1", "bash", {"command": "ls"})
+    now = harness.clock.now()
+    await storage.append_message(
+        sent.thread_id, AssistantMessage((call,), stop_reason="tool_use"), now
+    )
+    await storage.append_message(sent.thread_id, ToolResultMessage("c1", "bash", "notes.txt"), now)
+    await storage.append_message(sent.thread_id, AssistantMessage((TextBlock("one file"),)), now)
+
+    async with open_cli(harness) as (app, pilot):
+        await inbox_shows(app, 1)
+        await pilot.press("enter")
+        await eventually(lambda: bool(app.screen.query(Collapsible)))
+
+        [tool] = app.screen.query(Collapsible)
+        assert tool.collapsed
+        assert tool.title.startswith('bash({"command": "ls"})')
+        assert reply_texts(app) == ["ok", "one file"]
+        # the result is inside the collapsible, not a message of its own
+        assert [str(s.content) for s in tool.query(Static) if "notes.txt" in str(s.content)]
+
+        tool.collapsed = False
+        await pilot.pause()
+        assert not tool.collapsed
+
+
+async def test_replying_continues_the_thread_with_a_streamed_reply(harness: AgentHarness) -> None:
+    harness.provider.add("first answer")
+    await harness.client.send("first question")
+    release = asyncio.Event()
+    harness.agent.provider = StallingProvider(release)
+
+    async with open_cli(harness) as (app, pilot):
+        await inbox_shows(app, 1)
+        await pilot.press("enter")
+        await eventually(lambda: reply_texts(app) == ["first answer"])
+
+        await pilot.press(*"and then?", "enter")
+        await eventually(lambda: live_reply(app) == ["Hello "])  # the first part streamed in
+        release.set()
+        await eventually(lambda: reply_texts(app) == ["first answer", "Hello world"])
+        assert live_reply(app) == []
+        assert app.screen.query_one(Input).value == ""
+
+    [summary] = await harness.client.list_threads()
+    assert summary.unread is False  # it was read as it arrived
+    assert await all_read(harness)
+    view = await harness.client.get_thread(summary.thread.id)
+    assert [type(m.message).__name__ for m in view.messages] == [
+        "UserMessage",
+        "AssistantMessage",
+        "UserMessage",
+        "AssistantMessage",
+    ]
+
+
+async def test_a_new_message_in_another_thread_shows_a_notification(harness: AgentHarness) -> None:
+    harness.provider.add("hello from the agent")
+    async with open_cli(harness) as (app, _):
+        await inbox_shows(app, 0)
+        assert toasts(app) == []
+
+        await harness.client.send("hi")  # another CLI talking to the Agent
+
+        await eventually(lambda: len(toasts(app)) == 1)
+        assert toasts(app) == [("New message", "hello from the agent")]
+        await inbox_shows(app, 1)
+        assert inbox(app)[0][0] is True
+
+
+async def test_messages_for_the_open_thread_stream_in_place_without_a_notification(
+    harness: AgentHarness,
+) -> None:
+    harness.provider.add("first", "second")
+    sent = await harness.client.send("one")
+    async with open_cli(harness) as (app, pilot):
+        await inbox_shows(app, 1)
+        await pilot.press("enter")
+        await eventually(lambda: reply_texts(app) == ["first"])
+        toasts_before = toasts(app)
+
+        await harness.client.send("two", sent.thread_id)  # from another CLI
+
+        await eventually(lambda: reply_texts(app) == ["first", "second"])
+        assert toasts(app) == toasts_before
+        await eventually(lambda: all_read(harness))
+
+
+async def test_messages_that_arrived_while_no_cli_was_open_replay_as_notifications(
+    harness: AgentHarness,
+) -> None:
+    harness.provider.add("while you were away")
+    await harness.client.send("hi")
+
+    async with open_cli(harness) as (app, _):
+        await eventually(lambda: toasts(app) == [("New message", "while you were away")])
+        await inbox_shows(app, 1)
+        assert inbox(app)[0][0] is True  # still unread until the Thread is opened
+        await eventually(lambda: all_delivered(harness))
+
+    async with harness.client.events(replay=True) as events:  # the CLI acknowledged it
+        harness.provider.add("live one")
+        await harness.client.send("again")
+        [next_out] = await take(events, 1, types={MESSAGE_OUT})
+    assert next_out.data["id"] == 2
+
+
+async def test_two_clis_show_the_same_inbox_and_notifications(harness: AgentHarness) -> None:
+    harness.provider.add("for everyone")
+    async with open_cli(harness) as (first, _), open_cli(harness) as (second, __):
+        await inbox_shows(first, 0)
+        await inbox_shows(second, 0)
+
+        await harness.client.send("hi")
+
+        for app in (first, second):
+            await shows_one_notification(app, "for everyone")
+            await inbox_shows(app, 1)
+        assert inbox(first) == inbox(second)
+
+
+async def test_a_new_thread_is_started_from_the_inbox(harness: AgentHarness) -> None:
+    harness.provider.add("welcome")
+    async with open_cli(harness) as (app, pilot):
+        await inbox_shows(app, 0)
+
+        await pilot.press("n")
+        await pilot.press(*"hello", "enter")
+
+        await eventually(lambda: reply_texts(app) == ["welcome"])
+        assert toasts(app) == []  # the reply was in the Thread on screen
+        [summary] = await harness.client.list_threads()
+        assert thread_screen(app).thread_id == summary.thread.id
+        await eventually(lambda: all_read(harness))
+
+
+async def test_the_cli_reconnects_after_the_agent_restarts_and_replays(
+    harness: AgentHarness,
+) -> None:
+    async with open_cli(harness) as (app, _):
+        await inbox_shows(app, 0)
+        await harness.restart()
+        harness.provider.add("after")
+
+        await harness.client.send("hi")
+
+        await eventually(lambda: ("New message", "after") in toasts(app))
+        await inbox_shows(app, 1)
+
+
+class StallingProvider:
+    """Says "Hello ", waits for `release`, then says "world"."""
+
+    def __init__(self, release: asyncio.Event) -> None:
+        self._release = release
+
+    async def stream(self, model: str, context: Context) -> AsyncIterator[ProviderEvent]:
+        yield TextDelta("Hello ")
+        await self._release.wait()
+        yield TextDelta("world")
+        yield Done(AssistantMessage((TextBlock("Hello world"),)))

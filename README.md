@@ -29,6 +29,8 @@ The repo includes engineering skills from [mattpocock/skills](https://github.com
 ## Documentation
 
 - [Vision](docs/vision.md): the original brief
+- [M1: walking skeleton](docs/milestones/m1-walking-skeleton.md)
+- [Glossary](GLOSSARY.md)
 - [Decisions](docs/adr/)
 
 ## License

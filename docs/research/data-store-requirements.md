@@ -8,12 +8,12 @@ Status: requirements agreed one item at a time. The specs in [docs/design/](../d
 
 ### 1. Work items and queue
 
-Pending, active, parked, done and failed **Work items**. Each records its priority, delivery mode, ingress envelope (credential, ceiling, **Trust level**, provenance), dedup key, optional correlation ID, owner Incarnation and epoch, crash count and config version.
+Pending, active, parked, done and failed **Work items**. Each records its priority, ingress envelope (credential, ceiling, **Trust level**, provenance), correlation ID, owner Incarnation and epoch, crash count and config version.
 
 | Property | Requirement |
 |---|---|
 | Durability | **Must** survive any crash. A lost Work item is lost work, and nobody notices. |
-| Atomicity | **Must** be atomic: (a) taking the next item under an epoch, marking it active and linking its Run; (b) accepting a Trigger, checking its dedup key and correlation ID; (c) the terminal transition together with its Result and outbox rows. |
+| Atomicity | **Must** be atomic: (a) taking the next item under an epoch, marking it active and linking its Run; (b) accepting a Trigger and binding its correlation ID; (c) the terminal transition together with its Result and outbox rows. |
 | Access | Take the next item (Session heads, priority class and arrival order, per-source caps); look up by ID or correlation ID; list by status. |
 | Volume | Small: up to about 500 per agent per day (bursts of 10 Triggers a second), each about 1–5 KB; at most 4 active per agent. |
 | Retention | Active, parked and blocked items are kept until resolved; done and failed items are kept for 90 days, then pruned. A correlation ID stays bound after its data is purged. |
@@ -61,7 +61,7 @@ A "started" record and a "completed" record for every tool call with side effect
 | Property | Requirement |
 |---|---|
 | Durability | **Must** be durable; a Run can stay parked for days across restarts. |
-| Atomicity | **Must** consume each request exactly once: one step checks it is still open, records the answer, writes the audit entry and queues the resuming Work item. |
+| Atomicity | **Must** consume each request exactly once: one step checks it is still open, records the answer, writes the audit entry and makes the parked Run resumable. |
 | Access | List open requests; look up by ID; scan by expiry time. |
 | Volume | Tiny: a handful to hundreds per day. |
 | Retention | The audit log is append-only and kept 1 year by default; requests follow Work item retention. |
@@ -101,15 +101,15 @@ For each schedule: when it last fired, when it fires next, its failure streak, a
 
 ### 7. Intake and delivery bookkeeping
 
-Dedup keys with rate-limit counters; one **Result** per Work item (the **Outcome**, typed fields, artefact references) plus a delivery outbox (one record per callback delivery, with retries, claimed by the broker's delivery module); correlation bindings; config versions (a hash mapped to a snapshot of agent.yaml, prompts and tool definitions).
+Rate-limit counters; one **Result** per Work item (the **Outcome**, typed fields, artefact references) plus a delivery outbox (one record per callback delivery, with retries, claimed by the broker's delivery module); correlation bindings; config versions (a hash mapped to a snapshot of agent.yaml, prompts and tool definitions).
 
 | Property | Requirement |
 |---|---|
-| Durability | Dedup keys **must** survive restarts for their window (24 h by default); rate-limit counters may be lost; the outbox **must** be durable. |
-| Atomicity | **Must** follow the outbox pattern: the Result and its delivery records commit with the Work item's terminal transition, and delivery happens afterwards with retries, at least once. After a disaster restore, Triggers from the last restore interval may run twice; orchestrator correlation IDs dedupe where present. |
-| Access | Look up a key with expiry; take pending deliveries; look up a config by hash. |
-| Volume | Small apart from bursts of dedup keys; config snapshots only when the config changes. |
-| Retention | Keys expire with their window; delivery records follow Work item retention (90 days); a Result is kept with its correlation binding; a config snapshot is kept while referenced, and for at least 1 year. |
+| Durability | Correlation bindings **must** survive restarts for as long as their Result is kept; rate-limit counters may be lost; the outbox **must** be durable. |
+| Atomicity | **Must** follow the outbox pattern: the Result and its delivery records commit with the Work item's terminal transition, and delivery happens afterwards with retries, at least once. After a disaster restore, Triggers from the last restore interval may run twice; the correlation ID every Trigger carries binds a resubmission to one Result. |
+| Access | Look up a correlation binding; take pending deliveries; look up a config by hash. |
+| Volume | Small; config snapshots only when the config changes. |
+| Retention | Rate-limit counters expire with their window; delivery records follow Work item retention (90 days); a Result is kept with its correlation binding; a config snapshot is kept while referenced, and for at least 1 year. |
 
 ### 8. Workspace and blobs
 
@@ -122,11 +122,11 @@ The workspace has persistent **areas** (declared per agent and instantiated as o
 | Volume | Workspace: quotas per area, per scratch and per agent (120 GiB by default). Blobs: likely larger than the Session logs; a quota per agent. |
 | Retention | Areas: managed by the Application and the agent, never pruned by the Harness; an area copy over its quota is reset; provenance comes from the Run bindings and journal records. Blobs: expire after 90 days unless cited by Memory; garbage-collected once nothing refers to them. |
 | Backup | Blobs are copied continuously; workspaces are not backed up. After a restore, persistent areas are wiped and re-created (re-clone). Blobs written in the last copy interval may be missing; the restore reports them. |
-| Security | **Must** keep the state store, blobs and credentials outside the workspace, where tools cannot reach them. Erasure resets every area copy on every agent of the platform (areas cannot be scanned) and cancels the Runs of the affected agents, which deletes their scratch, so no scan of workspace files is needed. |
+| Security | **Must** keep the state store, blobs and credentials outside the workspace, where tools cannot reach them. Erasure resets every area copy on every agent of the platform (areas cannot be scanned) and waits until every Run that was live at the previous cutoff has ended, which deletes its scratch, so no scan of workspace files is needed. |
 
 ### 9. Memory
 
-**Facts**, **Observations** (with their superseded versions), **Entities**, embeddings, **Run notes**, the links from Memory to its source Session entries, scopes, trust, tombstones, the subject index and decision log, and the maintenance jobs (leased rows) ([ADR-0011](../adr/0011-memory-architecture.md), [ADR-0016](../adr/0016-trust-gates-sinks-provenance-on-every-entry.md)).
+**Facts**, **Observations** (with their superseded versions), **Entities**, embeddings, **Run notes**, the links from Memory to its source Session entries, scopes, trust, tombstones, the subject index and decision log, and the maintenance jobs (rows owned by an Incarnation) ([ADR-0011](../adr/0011-memory-architecture.md), [ADR-0016](../adr/0016-trust-gates-sinks-provenance-on-every-entry.md)).
 
 | Property | Requirement |
 |---|---|
@@ -135,7 +135,7 @@ The workspace has persistent **areas** (declared per agent and instantiated as o
 | Access | Keyword search (BM25 through a Postgres extension); vector similarity search (one embedding model per agent); filters by scope, kind and Trust level; reciprocal rank fusion across the channels shipped; following links from Memory back to its sources. Graph traversal over Entities and Facts and time-range queries on both time axes are Later. |
 | Volume | Facts grow with Runs (illustrative: 1–20 per Run, 3–60 MB a day per agent); embeddings dominate size (about 6 KB per vector at 1,536 floats). At most 250,000 active Facts per agent; older ones are retired from retrieval, not deleted. |
 | Retention | Kept indefinitely; removed only by a deletion cascade. Superseded Observations are kept for audit unless purged by deletion. |
-| Concurrency | Maintenance jobs are leased rows with one writer per scope and run alongside Runs; Observation updates are versioned. |
+| Concurrency | Maintenance jobs are rows owned by an Incarnation, with one writer per scope, and run alongside Runs; Observation updates are versioned. |
 | Latency | Building the briefing must take under about 200 ms before a Run starts; recall within a Run is under 1 s. |
 | Security | Everything a Run writes is `external`, labelled with its trust and shown quoted as data; `operator` items come only from the operator surface. Items held for deletion reasons are never returned. Scope filters **must** be enforced by the store query and re-checked at hydration, not only after it. |
 
@@ -161,14 +161,14 @@ These apply to the store as a whole. The R-numbers refer to [data-store-prior-ar
 |---|---|---|
 | R13 | Several writers (concurrent Runs of one agent, and many agents on one server) coordinate safely: Work items are claimed under epochs and fencing by an owning Incarnation, and shared objects use versioned updates. Replaces the single-writer requirement ([ADR-0015](../adr/0015-load-target-team-tier-external-orchestration.md)) | Must |
 | R16 | The schema is versioned and migrated forward, expand-only with an additive API until the first contract migration, with N and N-1 versions of the service and Harness both supported and the previous version recoverable | Must |
-| R20 | All durable state can be backed up without pausing any agent (base backups, a continuous WAL archive and continuous blob copy), and restored to a point in time, with a tested restore and a ledger (M7) that re-applies erasures and security records. After a restore every item that was running or parked is blocked for operator review (queued items stay queued), questions are held and every open or answered approval is invalidated. Restoring one agent is a logical export and import that replays the agent's whole ledger and restores the same agent on the same platform only. Deleted data stays in backups until they expire (30 days by default) | Must |
+| R20 | All durable state can be backed up without pausing any agent (base backups, a continuous WAL archive and continuous blob copy), and restored to a point in time, with a tested restore and a ledger (M7) that re-applies erasures and security records. After a restore every item that had started is blocked for operator review (queued items stay queued), questions are held and every open or answered approval is invalidated. Restoring one agent is a logical export and import that replays the agent's whole ledger and restores the same agent on the same platform only. Deleted data stays in backups until they expire (30 days by default) | Must |
 | R3 | Each entry has a fixed type and timestamp plus a flexible JSON body; entries of unknown types are kept, not rejected | Should |
 | R21 | Growth is measured per kind of data and per agent against a byte quota, and old Sessions are compressed (separate from Context compaction); archival is Later | Should |
 | R22 | High-volume diagnostic writes do not share the write path with Session, journal and queue writes | Should |
 | R23 | Status pages, the CLI and `ao inspect` can read while the agent writes | Should |
-| R24 | One set of conformance tests runs against every storage backend | Should |
+| R24 | One set of conformance tests runs against the storage implementation behind each seam (Postgres; the `BlobStore` filesystem and, later, S3-compatible implementations) | Should |
 | R28 | A Session can be exported to a documented, human-readable line format, and imported for test fixtures | Should |
-| R29 | Erasure is complete inside the platform: live stores at once, derived copies in every agent found through the subject index and a complete scan, and every area copy on every agent reset; the boundary outside is documented | Must |
+| R29 | Erasure is complete inside the platform: the subject index and a complete scan of every agent, repeated in operator-reviewed passes until a pass finds nothing; confirmed content is revoked at once and purged from live stores and derived copies, and every area copy on every agent is reset; the boundary outside is documented | Must |
 | R30 | One agent cannot take the others down: per-agent connection allocation, byte quota, write rate and heavy-job slots | Must |
 
 ## Scale and topology
@@ -184,7 +184,7 @@ Options scored against these requirements, with a minimal stack as a constraint:
 
 | Option | Result |
 |---|---|
-| PostgreSQL + pgvector, queues as leased rows, keyword search with `pg_textsearch`, blobs on disk or S3 | **Chosen** ([ADR-0012](../adr/0012-data-engine-postgres-pgvector.md)): one service meets every requirement, including several writers, transactional work claims and the keyword and semantic memory search channels (graph and time are Later). pgmq was dropped; Postgres built-in full-text ranking is the fallback for keyword search |
+| PostgreSQL + pgvector, queues as rows claimed under epochs, keyword search with `pg_textsearch`, blobs on disk or S3 | **Chosen** ([ADR-0012](../adr/0012-data-engine-postgres-pgvector.md)): one service meets every requirement, including several writers, transactional work claims and the keyword and semantic memory search channels (graph and time are Later). pgmq was dropped; Postgres built-in full-text ranking is the fallback for keyword search |
 | SQLite (+ FTS5, sqlite-vec) | Rejected: one writer on one host; cannot be shared by a fleet |
 | SQLite for dev, Postgres later | Rejected: two implementations of every port |
 | libSQL/Turso | Rejected: a smaller, single-vendor ecosystem with no gain over Postgres |

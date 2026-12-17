@@ -1,1 +1,1 @@
-"""Security: tool policy, sink checks, Exposure, secret scrubbing and runner confinement."""
+"""Security: tool policy, sink checks, secret scrubbing and runner confinement."""

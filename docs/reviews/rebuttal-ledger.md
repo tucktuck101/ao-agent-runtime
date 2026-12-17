@@ -407,3 +407,59 @@ All accepted as recommended.
   - Alerting is the primary operator path (FB6-15).
   - `git_push` gains a `cwd` argument (FB6-17).
   - Missing schemas added (FB6-20).
+
+# Round 7
+
+Reviews: [codex-critique-7.md](codex-critique-7.md) (CX7-01..09, CX7-S1..S3) and [fable-critique-7.md](fable-critique-7.md) (FB7-01..25, FB7-S01..S09).
+
+| Reviewer | Critical | Major | Minor | Simplify-High |
+|---|---|---|---|---|
+| Codex | 0 | 5 | 4 | 0 |
+| Fable | 0 | 1 | 24 | 0 |
+
+No finding was rebutted. The erasure delta pass under the hold produced Majors for the third round running, so it was replaced, not patched.
+
+## Maintainer decisions (round 7)
+
+| # | Source | Decision |
+|---|---|---|
+| 1 | FB7-S01 | **Erasure as a reviewed loop:** scan with no hold, review, hold only agents with confirmed hits, purge, release, repeat. It ends when a pass finds nothing, every area copy is reset, and every Run that was live at the previous cutoff has ended |
+| 2 | FB7-S02, CX7-S1 | **Correlation ID required on every Trigger;** no uncorrelated dedup, coalescing or steering in v1 |
+| 3 | FB7-S07 | **One erasure cancel reason,** `erased`, with `effects_unknown` |
+| 4 | CX7-05 | **Operator authentication by key pair:** `ao keygen`, a public key registered with the principal, `ao login` signing a challenge; SSO stays Later |
+
+## Technical resolutions
+
+- **Simplifications:**
+  - `slot_tasks` moved to the agent database (CX7-S2, FB7-S03).
+  - Egress config versions kept per agent database (FB7-11).
+  - One recovery flag (FB7-S05).
+  - No run directory (FB7-S04).
+  - No `trust_ceiling` column (FB7-S06).
+  - Settings with no effect removed (FB7-S08).
+  - Import mints no credentials (FB7-S09).
+  - No briefing cap specific to external content (CX7-S3).
+- **Erasure:**
+  - Staged reads act as fence inputs (CX7-02, FB7-15).
+  - Every derived item citing an erased source is deleted (CX7-03).
+  - One active erasure per platform (FB7-06).
+  - Cancelled erasures are finalised (FB7-07).
+  - Cutoff margin set by `transaction_timeout` (FB7-08).
+  - A `scan` slot (FB7-10).
+  - Import refused during an erasure (FB7-16).
+  - Harness acknowledgement stated as the limit of the guarantee (FB7-23).
+- **Recovery:**
+  - The recovery marker comes after pending approved calls (CX7-04).
+  - Retired generations are refused (FB7-13).
+  - Lock-order fixes for purge and registration (FB7-14).
+  - `effects_unknown` covers unknown effects (FB7-04).
+- **Other:**
+  - Rendering of the request part (FB7-18).
+  - `effect_unshaped` approvals count as mandatory (FB7-19).
+  - Area population runs outside Run budgets (FB7-20).
+  - The schedule guard counts only failures attributable to the Run (FB7-21).
+  - The situation block is stored as a blob (FB7-22).
+  - One principal schema, and "denied by an operator" (FB7-24).
+  - Upgrade mints no generation (CX7-07).
+  - Stale trust text removed (CX7-08, FB7-17).
+  - Leftover contradictions applied (FB7-25).

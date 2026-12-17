@@ -31,7 +31,7 @@ Nothing here is implemented. Names of tables, endpoints, headers, CLI flags and 
 
 ### 0.1 What this document owns
 
-**Owns:** the Trigger API as seen by an orchestrator and by `ao run`; the **Result** (the machine record every **Work item** ends with) and its schema, including its erased form; the delivery protocol (callbacks, signing, retries, replay, lookup, cursors); artefact export; the trust rules at the agent boundary (the fixed `external` ceiling and the minimum); operator principals, the three operator roles and the `ao operator` commands, service credentials and their place in `grants.yaml`; the two **Human request** kinds and their lifecycles; the audit model for all of these; the orchestrator integration pattern (Pattern A); the `ao run`, `ao approve`, `ao answer` and `ao results` commands.
+**Owns:** the Trigger API as seen by an orchestrator and by `ao run`; the **Result** (the machine record every **Work item** ends with) and its schema, including its erased form; the delivery protocol (callbacks, signing, retries, replay, lookup, cursors); artefact export; the trust rules at the agent boundary (the fixed `external` ceiling of service credentials); operator principals, key-pair sign-in, the three operator roles and the `ao keygen`, `ao login` and `ao operator` commands, service credentials and their place in `grants.yaml`; the two **Human request** kinds and their lifecycles; the audit model for all of these; the orchestrator integration pattern (Pattern A); the `ao run`, `ao approve`, `ao answer` and `ao results` commands.
 
 **Does not own** (referenced, not duplicated): the Work-item state machine, fencing, parking and its resource bounds ([execution.md](execution.md)); credential rotation and revocation, secret scrubbing, alert rules and `ao inspect` ([operations.md](operations.md)); the credential-kind and listener table, token exchange, networks, the broker's delivery module, outbox tables, the ledger and the erasure protocol ([data-platform.md](data-platform.md)); how sinks are gated (destination allowlists and `auto_effects`), the rule that everything a Run writes is `external`, the broker, and how approvals bind to tool calls ([trust-and-egress.md](trust-and-egress.md), [ADR-0016](../adr/0016-trust-gates-sinks-provenance-on-every-entry.md)); Memory trust and scopes ([memory.md](memory.md)). The contract as a decision is [ADR-0019](../adr/0019-orchestrator-contract-and-operator-principals.md).
 
@@ -39,24 +39,24 @@ Nothing here is implemented. Names of tables, endpoints, headers, CLI flags and 
 
 | # | Decision | Realised in |
 |---|---|---|
-| 1 | **Orchestrator contract.** Triggers may carry a `correlation_id`. Triggers with different correlation IDs are never merged. Exactly one final Result per correlation ID. Each Work item ends with a Result in a versioned JSON schema: status, **Outcome** type, typed fields the agent fills (declared per agent in `agent.yaml`), artefact references. The orchestrator reads it with `GET /v1/results/{correlation_id}`; from M2 it is also delivered to a registered callback as a Standard Webhooks request, retried until a `2xx` or the 72-hour delivery window ends. Artefacts are fetched with `GET /v1/artefacts/{id}` under the orchestrator's own bearer token and grant. People are told by the orchestrator, from the Results and events it receives; the platform sends nothing to people directly | §2 to §5, §7 |
-| 2 | **Operator identity.** Individual operator principals with three fixed roles: `viewer`, `approver`, `admin`; an `admin` manages principals and roles with `ao operator`. Service credentials (for example n8n) hold a closed list of rights and never approve. Approvals and answers are made by people with `ao approve` and `ao answer` only; the `viewer` role is read-only. The orchestrator receives a `human_request.opened` event and may post a notice. Two **Human request** kinds: `approval` (gates a tool call) and `question` (clarification; any `approver` or `admin` may answer; the answer is data and never approves) | §8 to §10 |
+| 1 | **Orchestrator contract.** Every Trigger carries a `correlation_id`, which is its identity: nothing is merged, coalesced or steered. Exactly one final Result per correlation ID. Each Work item ends with a Result in a versioned JSON schema: status, **Outcome** type, typed fields the agent fills (declared per agent in `agent.yaml`), artefact references. The orchestrator reads it with `GET /v1/results/{correlation_id}`; from M2 it is also delivered to a registered callback as a Standard Webhooks request, retried until a `2xx` or the 72-hour delivery window ends. Artefacts are fetched with `GET /v1/artefacts/{id}` under the orchestrator's own bearer token and grant. People are told by the orchestrator, from the Results and events it receives; the platform sends nothing to people directly | §2 to §5, §7 |
+| 2 | **Operator identity.** Individual operator principals with three fixed roles: `viewer`, `approver`, `admin`. An operator signs in with an Ed25519 key pair (`ao keygen`, `ao login`); an `admin` registers keys and manages principals and roles with `ao operator`. Service credentials (for example n8n) hold a closed list of rights and never approve. Approvals and answers are made by people with `ao approve` and `ao answer` only; the `viewer` role is read-only. The orchestrator receives a `human_request.opened` event and may post a notice. Two **Human request** kinds: `approval` (gates a tool call) and `question` (clarification; any `approver` or `admin` may answer; the answer is data and never approves) | §8 to §10 |
 | 3 | **Cross-agent trust by ceiling.** An orchestrator (`service`) credential has a fixed trust ceiling of `external`; one agent's Result reaches the next as ordinary external content. There are no references between agents and no cross-database read at intake | §6, §1.2 |
 | 4 | **One data service** routing by credential, one Postgres with a database per agent; Triggers enter only from the orchestrator (intake listener) and from `ao run` (operator listener) | §1 |
 | 5 | **Capacity per agent.** 500 Runs a day; 10 Triggers a second in bursts | §13 |
 | 6 | **Pattern A only.** The orchestrator runs a submit workflow and an event-driven results router; no execution waits on a Result | §7 |
-| 7 | **Approvals are allow once or always allow** (trust-and-egress.md §3.9). A person decides with `ao approve`; "always allow" is a direct call by an `admin` | §8.5, §9.3 |
+| 7 | **Approvals are allow once or always allow** (trust-and-egress.md §3.9). A person decides with `ao approve`; always allow is chosen only by an `admin` | §8.5, §9.3 |
 
 ### 0.3 Interfaces assumed from other documents
 
 | Assumed interface | Source | Used in |
 |---|---|---|
-| A Work item reaches exactly one terminal state; the terminal transition writes the **Result** (which holds the **Outcome**) and its outbox rows in one transaction; terminal states are `done`, `failed`, `cancelled`, `expired` (and `merged` for steered items). `blocked` is not terminal and is never ended by a timeout | execution.md §3.2 | §3 |
+| A Work item reaches exactly one terminal state; the terminal transition writes the **Result** (which holds the **Outcome**) and its outbox rows in one transaction; terminal states are `done`, `failed`, `cancelled`, `expired`. `blocked` is not terminal and is never ended by a timeout | execution.md §3.2 | §3 |
 | Parking: one Human request per gated call, answer-exactly-once by compare-and-set, every exit appends a `tool_result`, answers and expiry applied by the data service; controls (cancel, answer) are outside Run slots; parked-population bounds | execution.md §4.5, §6.2 to §6.5 | §9 |
-| Intake (dedup, coalescing, rate limits, trust stamping) runs in the data service and returns 202, 200 for a duplicate, 429 or 503 with `Retry-After`; nothing is accepted and then dropped | architecture.md "Intake", execution.md §4.4 | §2 |
+| Intake (correlation binding, rate limits, trust stamping) runs in the data service and returns 202, 200 for a duplicate, 429 or 503 with `Retry-After`; nothing is accepted and then dropped | architecture.md "Intake", execution.md §4.4 | §2 |
 | The credential-kind and listener table (`runtime`, `operator`, `service`, `internal`; agent, intake, operator and internal listeners); the broker's delivery module and outbox claim; the ledger; the restore procedure and the opaque cursor generation | data-platform.md §3.1, §3.5, §5 | §1, §4 |
 | Credential states, per-request revocation check, rotation with overlap | operations.md §3.6, §3.6a | §1.2, §8, §10 |
-| The **ingress envelope** stamped by the data service on every Work item, immutable, carrying `actor_id`, `source_id`, scopes and `trust_ceiling` | memory.md MEM-7.1 | §2.3, §6 |
+| The **ingress envelope** stamped by the data service on every Work item, immutable, carrying `actor_id`, `source_id`, the Memory scopes and `trust_ingress` | memory.md MEM-7.1 | §2.3, §6 |
 | Everything a Run writes, a Result included, is `external`; there is no per-Run exposure | trust-and-egress.md §1.4, [ADR-0016](../adr/0016-trust-gates-sinks-provenance-on-every-entry.md) | §3.2, §6 |
 | Approval binding to the stored arguments and the exact outbound operation; the permit; allow once and always allow | trust-and-egress.md §3 | §9.2, §9.3 |
 | Callbacks are sinks: each callback sits under an `outcome_callback` destination entry in the egress config, and delivery leaves through the broker | trust-and-egress.md §2.7 | §1.4, §4.1, §4.9 |
@@ -70,7 +70,7 @@ Defined in [GLOSSARY.md](../../GLOSSARY.md): **Correlation ID**, **Result**, **O
 | # | Invariant |
 |---|---|
 | R1 | Each Work item has exactly one Result, created in the same transaction as its terminal transition. Each correlation ID has exactly one Result. Both are unique constraints, not conventions |
-| R2 | Triggers with different correlation IDs never merge. A correlated Trigger never merges with an uncorrelated one, and is never steered into another Run |
+| R2 | Triggers never merge: each accepted Trigger is its own Work item, and none is steered into a running Run. A correlation ID names exactly one Work item |
 | R3 | A machine Result is delivered to every bound `results` callback unconditionally: nothing suppresses, batches or delays it. People are told by the orchestrator, from the deliveries it receives |
 | R4 | A correlation ID is never silently reusable: it stays bound after the Work item's data is purged, and a late resubmission gets an error, not new work |
 | R5 | Delivery is at least once, with a stable identity (`result_id`, `delivery_id`). Receivers deduplicate on `(agent, result_id)`. Exactly-once delivery is not claimed |
@@ -84,9 +84,9 @@ Defined in [GLOSSARY.md](../../GLOSSARY.md): **Correlation ID**, **Result**, **O
 
 | Milestone | What this document delivers |
 |---|---|
-| M1 | The intake listener and `POST /v1/triggers` with correlation IDs; the fixed `external` ceiling of `service` credentials; one bootstrap `admin` principal and token created by `ao deploy`; Results read by `GET /v1/results/{correlation_id}` (n8n polls or reads after its own signal); `ao run` and `ao results`. No outbox, callbacks or signing. Ownership-scoped calls carry `incarnation_id` and `epoch` with trivial values; intake and authentication do not |
+| M1 | The intake listener and `POST /v1/triggers` with required correlation IDs; the fixed `external` ceiling of `service` credentials; key-pair sign-in (`ao keygen`, `ao login`, the challenge and the 8-hour token) with one bootstrap `admin` principal whose key `ao deploy` registers; Results read by `GET /v1/results/{correlation_id}` (n8n polls or reads after its own signal); `ao run` and `ao results`. No outbox, callbacks or signing. Ownership-scoped calls carry `incarnation_id` and `epoch` with trivial values; intake and authentication do not |
 | M2 | The `deliveries` table, the broker's delivery module, Standard Webhooks signing, replay; the cancel endpoint and the retention purge that C10 and C11 exercise |
-| M3 | `grants.yaml` validation |
+| M3 | `grants.yaml` validation (V1 to V7), with C28a, which exercises V2 |
 | M4 | Roles, both Human request kinds, `ao approve`, `ao answer`, the `human_request.opened` event; then the C24 slice, which needs one approvable effect tool, `git_push` ([trust-and-egress.md §9.2](trust-and-egress.md#92-roadmap-dependency-order)) |
 
 ---
@@ -170,13 +170,11 @@ A Trigger names no agent: the intake listener takes the agent from the credentia
 | Field | Required | Meaning |
 |---|---|---|
 | `schema` | yes | `ao.trigger/1`. Additive changes keep the major; unknown fields are rejected, so a typo is not silently ignored |
-| `source` | yes | A Trigger source declared in `agent.yaml` (`triggers.sources`) and permitted to the credential. Per-source dedup, coalescing and rate rules come from there |
-| `correlation_id` | no; required with `callback` | 1 to 200 characters of `[A-Za-z0-9._:~-]`, case-sensitive, unique within the agent. No `/`, so it is safe in a path segment |
+| `source` | yes | A Trigger source declared in `agent.yaml` (`triggers.sources`) and permitted to the credential. Per-source rate rules come from there |
+| `correlation_id` | yes | 1 to 200 characters of `[A-Za-z0-9._:~-]`, case-sensitive, unique within the agent. No `/`, so it is safe in a path segment. A Trigger without one is `422 correlation-required`; `ao run` mints one |
 | `inputs` | yes | 1 to 32 parts, below. Total body at most 256 KiB (*proposal*) |
 | `priority` | no | `high`, `normal` (default) or `low`; capped by the credential's `max_priority`. Selects the claim class of execution.md §4.2: strict priority, then FIFO within a class, with per-source caps |
-| `delivery` | no | `queue` (default) or `follow`. `steer` is refused with 422 `steer-not-allowed` for a correlated Trigger (R2); an uncorrelated one follows execution.md §3.2 |
 | `session_key` | no | The shared key of a keyed-thread **Session strategy**. Ignored under the default per-work-item strategy |
-| `dedup_key` or header `Idempotency-Key` | no; refused with `correlation_id` | A windowed (24 h) duplicate key for uncorrelated Triggers. Sent with a correlation ID it is a 422 `redundant-dedup-key`: the correlation ID *is* the identity |
 | `callback` | no | `{id}` of a registered results callback permitted to the credential. Defaults to the credential's `default_callback`. With none, the Result is available by `GET` only. A callback URL is never supplied by a Trigger |
 | `client_context` | no | At most 2 KiB of JSON, echoed in the Result, never shown to the model, never trusted. For the orchestrator's own bookkeeping, not secrets |
 | `ttl` | no | ISO 8601 duration for the queue TTL of execution.md §4.4, bounded by the operator's maximum. Expiry produces a Result with status `expired` |
@@ -196,14 +194,13 @@ The data service stamps the ingress envelope (immutable) from the authenticated 
 ```
 envelope = {
   actor_id, credential_id, credential_kind, source_id,
-  trust_ceiling,                -- the credential's ceiling (fixed external for a service credential)
-  trust_ingress,                -- the stamp on every part: the ceiling; what execution.md's work_items.trust_ingress holds
-  read_scopes, write_scopes, default_write_scope,   -- as memory.md MEM-7.1
+  trust_ingress,                -- the stamp on every part: the ceiling of the credential's kind (`external` for service, `operator` for operator); what execution.md's work_items.trust_ingress holds
+  memory_scopes,                -- the Memory fields of the envelope, owned by memory.md MEM-7.1
   correlation_id, callback_id
 }
 ```
 
-`trust_ceiling` is the field Memory already reads (memory.md MEM-7.1); Memory caps Fact trust at it and at the Work item's `trust_ingress`. Nothing here changes what Memory does with it.
+`trust_ingress` is the only trust a Trigger carries, and it applies to Trigger input only. What a Run writes is stamped `external` by the data service whatever its input ([trust-and-egress.md §1.4](trust-and-egress.md#14-run-writes-are-external)); no per-Run trust is derived from the envelope.
 
 ### 2.4 Responses
 
@@ -211,34 +208,30 @@ Errors are RFC 9457 problem details with a stable `type`; `Retry-After` is set w
 
 | Status | Meaning |
 |---|---|
-| `202 Accepted` | A new Work item was created. Body: `{work_item_id, correlation_id, state: "queued", deduplicated: false, coalesced: false, result_url}`; `Location` is the result URL |
+| `202 Accepted` | A new Work item was created. Body: `{work_item_id, correlation_id, state: "queued", deduplicated: false, result_url}`; `Location` is the result URL |
 | `200 OK` | A duplicate ([§2.5](#25-correlation-and-dedup)). Same body with `deduplicated: true` and the Work item's current state, plus `result_url` when it is terminal |
-| `202` with `coalesced: true` | An uncorrelated Trigger joined a queued Work item through its source's coalescing window (never a correlated one, R2) |
 | `400`, `401`, `403` | Malformed; unknown or revoked credential; right missing, or `source-not-permitted`, `callback-not-permitted`, `priority-not-permitted` |
 | `409 correlation-conflict` | The correlation ID is bound to a Work item with a different fingerprint. The body names its state and result URL |
 | `410 correlation-retired` | The correlation ID is bound to a Work item whose data has been purged (R4). The body carries the retained status and `completed_at` |
-| `413`, `422` | Too large; validation (`steer-not-allowed`, `redundant-dedup-key`, `schema-unknown`) |
+| `413`, `422` | Too large; validation (`correlation-required`, `schema-unknown`) |
 | `429`, `503` | Rate or per-source share exceeded; queue or byte cap reached (execution.md §4.4); `session-busy` for a parked thread (execution.md §6.5); `recovery_mode` after a restore. **Nothing was accepted and no binding exists**, so retrying with the same correlation ID is safe |
 
 ### 2.5 Correlation and dedup
 
 Correlation IDs are bound to the credential that created them: another credential gets 403 on the same ID unless it holds `results.read:agent`.
 
-**Fingerprint.** `fp = HMAC-SHA256(agent_key, JCS(source, session_key, priority, delivery, [per part: type, name, SHA-256 of canonical content]))` ([RFC 8785](https://www.rfc-editor.org/rfc/rfc8785) canonical JSON). `callback` and `client_context` are not in it. The key is per agent, so a tombstone leaks nothing about the content.
+**Fingerprint.** `fp = HMAC-SHA256(agent_key, JCS(source, session_key, priority, [per part: type, name, SHA-256 of canonical content]))` ([RFC 8785](https://www.rfc-editor.org/rfc/rfc8785) canonical JSON). `callback` and `client_context` are not in it. The key is per agent, so a tombstone leaks nothing about the content.
 
 **Decision table.** Evaluated in the intake transaction, after authentication and before the queue is touched.
 
 | Trigger | Existing state | Result |
 |---|---|---|
-| Has `correlation_id`, never seen | none | Create the binding and the Work item. `202` |
-| Same ID, same fingerprint | any | `200`, the original handle. A different `callback` or `client_context` is ignored: the stored ones stay. Holds for the **whole retention of the binding, not the 24 h dedup window**. Beyond Work-item retention: `410 correlation-retired` |
+| `correlation_id` never seen | none | Create the binding and the Work item. `202` |
+| Same ID, same fingerprint | any | `200`, the original handle. A different `callback` or `client_context` is ignored: the stored ones stay. Holds for the **whole retention of the binding**. Beyond Work-item retention: `410 correlation-retired` |
 | Same ID, different fingerprint | any | `409 correlation-conflict` |
-| No `correlation_id`, has `dedup_key` | key seen within 24 h | `200`, original Work item |
-| No `correlation_id` | no key match, coalescing window open for the source | Existing coalescing, **among uncorrelated Triggers only** |
-| Has `correlation_id` | an uncorrelated or differently correlated Work item exists | Never merged (R2) |
 
-* **No steering.** A correlated Trigger is never merged into a running Run, because the running Run's Result belongs to another correlation ID. Under `delivery: steer` it is refused; otherwise it is its own Work item.
-* **Parked threads.** A correlated Trigger queued behind a parked Session head keeps its binding from acceptance, so a duplicate after 24 h of parking is still recognised (this extends execution.md §6.5's rule for dedup keys).
+* **Nothing merges and nothing steers.** Every accepted Trigger is its own Work item; it is never merged into a queued Work item or steered into a running Run, because the running Run's Result belongs to another correlation ID. Steering with keyed threads is [Later](#17-later).
+* **Parked threads.** A Trigger queued behind a parked Session head keeps its binding from acceptance, so a duplicate submitted while the head is parked is still recognised (execution.md §6.5).
 * **Horizon.** The binding outlives everything else. The `correlations` row keeps a keyed hash of the ID, the Work item ID, the status and Outcome type, `completed_at` and the `result_id` after the Work item and Result are purged at 90 days ([§3.7](#37-retention-tombstones-and-erasure)). An expired identity therefore returns `410`, never new work.
 * **Cancel.** `POST /v1/work/{correlation_id}/cancel` (right `work.cancel_own`) cancels a queued, running or parked Work item through the controls of execution.md §4.5. If the Work item is already terminal it returns `200` with the existing Result unchanged. A cancel racing completion has exactly one winner, because both are the single terminal transition.
 * **Restore.** A restore rolls the database back to a point in time. Bindings, Results and Triggers accepted in the lost window (about two minutes, data-platform.md §5.5) are gone: a resubmitted correlation ID in that window is new work, and the orchestrator's correlation IDs keep that bounded. Every item that had started is `blocked(restore_review)` until an operator decides (queued items stay queued) ([§3.1](#31-one-result-per-work-item)). The generation of Result cursors changes ([§4.6](#46-replay-lookup-and-reconciliation)).
@@ -255,7 +248,6 @@ Rate and queue bounds are those of execution.md §4.4 (`Q_cap`, per-source share
   "correlation_id": "issue-482:code:1",
   "state": "queued",
   "deduplicated": false,
-  "coalesced": false,
   "result_url": "/v1/results/issue-482:code:1"
 }
 ```
@@ -266,13 +258,13 @@ Rate and queue bounds are those of execution.md §4.4 (`Q_cap`, per-source share
 
 ### 3.1 One Result per Work item
 
-Every Work item that reaches a terminal state gets one Result, including those with no correlation ID (internal items, schedule firings, uncorrelated Triggers). Only correlated ones can be looked up by ID and delivered to a callback; the others are visible to operators (`ao results get --work-item`).
+Every Work item that reaches a terminal state gets one Result, including those with no correlation ID (internal items and schedule firings). Only correlated ones can be looked up by ID and delivered to a callback; the others are visible to operators (`ao results get --work-item`).
 
 | Work-item terminal state | `status` | `outcome.type` | `outcome.reason` |
 |---|---|---|---|
 | `done` | `succeeded` | `nothing_to_report`, `report` or `alert`, chosen by the agent | none |
-| `failed` | `failed` | `failed` | `agent_reported`, `crash_limit`, `wall_clock_budget`, `budget_exhausted`, `result_invalid`, `no_result_submitted`, `operator_abandoned`, `erased_input`, `erasure_hold` |
-| `cancelled` | `cancelled` | `failed` | `cancelled_by_caller`, `cancelled_by_operator`, `erased_input`, `erasure_hold` (an uncorrelated item fenced by an erasure) |
+| `failed` | `failed` | `failed` | `agent_reported`, `crash_limit`, `wall_clock_budget`, `budget_exhausted`, `result_invalid`, `no_result_submitted`, `operator_abandoned`, `erased` |
+| `cancelled` | `cancelled` | `failed` | `cancelled_by_caller`, `cancelled_by_operator`, `erased` (an uncorrelated item cancelled by an erasure) |
 | `expired` | `expired` | `failed` | `ttl` |
 
 A **quiet success** (`succeeded` with `nothing_to_report`) is delivered like any other (R3), so an orchestrator is never left waiting on a Run that had nothing to say.
@@ -321,7 +313,6 @@ A Work item that is not yet terminal reports its state, not a Result ([§4.6](#4
     "completed_at": "2026-12-15T10:07:41Z"
   },
   "trigger": {
-    "count": 1,
     "source": "n8n-factory",
     "client_context": { "workflow": "factory-main", "n8n_execution": "8812" }
   },
@@ -338,7 +329,7 @@ A Work item that is not yet terminal reports its state, not a Result ([§4.6](#4
 | `summary` | At most 4 KiB of agent-written prose. **Untrusted `external` text**: it is for people and logs, never for an orchestrator to execute or interpolate into code |
 | `artefacts` | References only ([§5](#5-artefact-export)), fetched with `GET /v1/artefacts/{artefact_id}` under the caller's bearer token and grant |
 | Trust | The envelope carries no trust field. A Result is output of a Run and so `external` ([trust-and-egress.md §4.4](trust-and-egress.md#44-result-trust)); a receiving agent stamps it by its own credential's ceiling ([§6](#6-trust-across-agents)) |
-| `effects_unknown` | Present, and `true`, only on the Result of a Run cancelled while an external or destructive effect had started and not finished (execution.md §3.4). An orchestrator must not repeat that effect blindly. Absent otherwise |
+| `effects_unknown` | Present, and `true`, only on the Result of a Work item that ended by cancellation, erasure (`erased`) or `operator_abandoned` while an effect may have happened: a journal row of its Runs is `started` or an unresolved `unknown`, or an `egress_log` row is `forwarded` or `unknown` (execution.md §3.4). An orchestrator must not repeat that effect blindly. Absent otherwise |
 | `provenance` | The Run, the number of segments and the configuration version that produced it. Neither the Harness nor the orchestrator can alter the stored Result |
 | `usage` | The settled Budget figure for the Run (operations.md §1); `estimated` is true when a model call was charged at its worst case (a call interrupted by a crash) |
 
@@ -446,8 +437,8 @@ Erasure of a Result runs one transaction of the same shape: it takes the next `r
 | Queue TTL | `expired` / `ttl`, created by the data service's expiry |
 | Cancel | `cancelled`; no `fields` |
 | Restore | Every item that had started is `blocked(restore_review)` (queued items stay queued) and follows the blocked rule of §3.1 |
-| Erasure fence | A Run fenced by an erasure ends with `erased_input` (it read content the erasure revokes) or `erasure_hold` (cancelled by a hold; it read nothing erased, so a retry is safe). A correlated item is `failed` and keeps its one Result; an uncorrelated item is `cancelled`. A queued item whose payload is erased also fails `erased_input` (execution.md §3.4) |
-| Cancelled with an unfinished effect | The Result carries `effects_unknown: true` ([§3.2](#32-envelope)) |
+| Erasure fence | A Run cancelled by an erasure (it read content the erasure revokes, or its agent is held) ends with reason `erased`. A correlated item is `failed` and keeps its one Result; an uncorrelated item is `cancelled`. A queued item whose payload is erased also fails `erased` (execution.md §3.4). The orchestrator retries such an item, under a new correlation ID, only after `ao.erasure.completed` ([§7.2](#72-what-the-orchestrator-must-do-the-contract) O8) |
+| Cancelled or abandoned with an unfinished effect | The Result carries `effects_unknown: true` ([§3.2](#32-envelope)), also on `erased` and `operator_abandoned` |
 | Maintenance items | Have no Result row (they are `kind='maintenance'`) |
 
 ### 3.7 Retention, tombstones and erasure
@@ -455,7 +446,7 @@ Erasure of a Result runs one transaction of the same shape: it takes the next `r
 * **Results and deliveries** follow Work-item retention (90 days, data-store requirements §7). **Tombstones** in `correlations` are permanent and tiny (a keyed hash, a status, two timestamps, an ID): about 180,000 rows a year at 500 a day.
 * **Erasure produces the erased form.** The `results` row keeps `result_id`, `correlation_id` (through its binding), `status`, `generation`, the schema version and `erased_at`; `fields`, `summary`, `outcome`, `client_context`, `usage` and artefact references are removed, artefact blobs are deleted, and `attached` Trigger parts and the delivery rows' `last_error` are removed with them. In the same transaction the erased row takes a new `result_seq` from the agent's counter, so incremental listing revisits it, and its ETag changes; an `ao.result.erased` delivery, with its own event ID and carrying `result_id` and the new `result_seq`, is inserted for each bound results callback. `GET /v1/results/{cid}`, the list endpoint and a replay serve the erased form of [§3.2](#32-envelope); the correlation binding is intact, so R1 and R4 still hold. `deliveries` rows store no payload: a replay re-renders from `results`, so redaction takes effect on replay.
 * **Across agents** the erasure protocol of [data-platform.md §6](data-platform.md#6-erasure-inside-the-platform) is the only cascade; there is none through the orchestrator. Each erasure emits `erasure` events ([§4.1](#41-callbacks)).
-* **Outside the guarantee:** whatever the orchestrator copied (its execution data, its logs). Receivers learn of an erasure from the `ao.result.erased` event, from the `erasure` callback (which lists the affected `result_id`s and artefact IDs) and from the erased form on list and replay, and erase their own copies ([§16](#16-open)).
+* **Outside the guarantee:** whatever the orchestrator copied (its execution data, its logs). Receivers learn of an erasure from the `ao.result.erased` event and from the erased form on list and replay, and erase their own copies ([§16](#16-open)); the `erasure` callback tells them that an erasure ran and when it completed, not what it covered.
 
 ---
 
@@ -471,7 +462,7 @@ A **callback** is registered by the operator in `grants.yaml` ([§8.3](#83-grant
 |---|---|
 | `results` | `ao.result.final` (the Result, or its erased form), `ao.result.erased` ([§3.7](#37-retention-tombstones-and-erasure)) and the non-terminal `ao.work.blocked` ([§3.1](#31-one-result-per-work-item)); never suppressed (R3) |
 | `events` | `ao.human_request.opened`, `ao.human_request.resolved`, and operator alerts; never digested or suppressed ([§9.6](#96-events-inbox-and-reminders)) |
-| `erasure` | `ao.erasure.requested`, `ao.erasure.completed`: `{event, erasure_id, at, agents_reached[], status}`; the completion event also lists the affected `{agent, result_id, artefact_ids[]}`; no subject and no content ([data-platform.md §6.3](data-platform.md#63-callbacks-and-governed-references)) |
+| `erasure` | `ao.erasure.requested`, `ao.erasure.completed`: `{event, erasure_id, at, agents_reached[], status}`; no subject, no list of Results and no content ([data-platform.md §6.3](data-platform.md#63-callbacks-and-governed-references)) |
 
 ### 4.2 Event envelope and headers
 
@@ -571,7 +562,7 @@ Authorization: Bearer <service credential>
 | `410 correlation-retired` | Purged; the body keeps status, Outcome type and `completed_at` |
 
 * **List and reconcile.** `GET /v1/results?after=<generation>:<seq>&limit=100` returns `{generation, results[], next}` with Results in `result_seq` order; `next` is the cursor to pass back. `result_seq` increases with commit order. A Result keeps its position until it is erased, when it takes a new, later one, so an orchestrator that was down or lost callbacks catches up by reading from its last cursor and sees the erased form too. With no `after`, the read starts at the beginning of the current generation. Poll no faster than every 5 s; there is a rate limit of 2 per second per credential.
-* **Cursors are generation-aware.** The `generation` is an opaque random token (128 bits, base32), one per agent, stored in `ao_control`. It is minted when a restore is detected, on every per-agent import and by the Postgres major-upgrade procedure ([data-platform.md §5.3](data-platform.md#53-restore-procedure-fleet-to-a-point-in-time), [§5.7](data-platform.md#57-restoring-one-agent-logical-export-and-import), [§5.10](data-platform.md#510-postgres-major-upgrade) own the procedures). Restore detection compares the Postgres timeline with `platform_state` inside the data service; the timeline never appears on the wire. Each of these rolls `result_seq` back or replaces the data, so the same `seq` can later name a different Result; the token tells them apart, and clients compare it only for equality. A cursor whose generation differs from the current one gets `409 cursor_generation_stale` with the current generation; the client re-reads the current generation from the start and deduplicates by `result_id`. Each Result carries the generation it was created in, which lets a receiver tell a replacement Result from a conflict ([§4.3](#43-signing-and-verification)).
+* **Cursors are generation-aware.** The `generation` is an opaque random token (128 bits, base32), one per agent, stored in `ao_control`. It is minted when a restore is detected and on every per-agent import ([data-platform.md §5.3](data-platform.md#53-restore-procedure-fleet-to-a-point-in-time) and [§5.7](data-platform.md#57-restoring-one-agent-logical-export-and-import) own the procedures). A Postgres major upgrade moves no data back in time and keeps the generation and every cursor ([§5.10](data-platform.md#510-postgres-major-upgrade)). Restore detection compares the Postgres timeline with `platform_state` inside the data service; the timeline never appears on the wire. A restore or an import rolls `result_seq` back or replaces the data, so the same `seq` can later name a different Result; the token tells them apart, and clients compare it only for equality. A cursor whose generation differs from the current one gets `409 cursor_generation_stale` with the current generation; the client re-reads the current generation from the start and deduplicates by `result_id`. Each Result carries the generation it was created in, which lets a receiver tell a replacement Result from a conflict ([§4.3](#43-signing-and-verification)).
 * **Replay** (M2). `ao results replay <correlation-id> [--callback <id>]` (role `admin`) creates a **new delivery** (new `delivery_id`, same `result_id`, `replay: true`, `replayed_by` recorded) of the stored Result, or of its erased form, to the callback. Bulk: `--state exhausted --since 2026-12-14`. Replay is never automatic. Receivers deduplicate on `(agent, result_id)`, so a replay of a handled Result is harmless.
 * **Lookup after a lost callback** is the same `GET`; every fact in a callback is available there.
 
@@ -588,7 +579,7 @@ Authorization: Bearer <service credential>
 | The orchestrator's step times out | Nothing happens to the Run. The orchestrator either waits, or calls `cancel` (the Result becomes `cancelled`, or `succeeded` if it completed first: one winner), or starts a replacement under a **new correlation ID** |
 | A Result arrives for an ID the orchestrator abandoned | It is delivered once, like any other. The receiver finds no live step for that ID, marks the entry `processed` without acting and drops the content |
 | The same Result is posted twice (redelivery, replay, a retry after a timeout) | Same `result_id`: the second is a no-op for a receiver that follows §4.3 |
-| A retry arrives after the 24 h dedup window | Irrelevant to Results: they are identified by the correlation ID, which never expires (R4). Triggers resubmitted with the same ID return `200` or `410`, never new work |
+| A retry arrives long after the first submission | Results are identified by the correlation ID, which never expires (R4). Triggers resubmitted with the same ID return `200` or `410`, never new work |
 | An orchestrator is restarted mid-flow | It resumes its pending inbox entries, resubmits any Trigger it is unsure about (a duplicate: `200`) and reads `GET`/list; no state is lost |
 
 The data service never withdraws or rewrites a delivered Result except by erasure (R6).
@@ -621,7 +612,7 @@ The export path is **pull by the orchestrator under its own grant**; no agent ev
 
 An agent cannot read another agent's data, and no Trigger part names a Result held by another agent. One agent's Result reaches the next only as content an orchestrator submits in an ordinary Trigger, which the data service stamps like any other ([§2.3](#23-trust-stamping)); the data service does no cross-database read at intake. The trust rule itself is [trust-and-egress.md §4](trust-and-egress.md#4-trust-across-agents).
 
-A Work item's trust is stamped at ingress by the data service from the authenticated credential, and the credential's ceiling is the stamp: every input part of a Trigger carries it, and no request field raises or lowers it. `trust_ingress` is that ceiling.
+A Work item's trust is stamped at ingress by the data service from the authenticated credential: the ceiling of the credential's kind is the stamp. Every input part of a Trigger carries it, and no request field raises or lowers it. `trust_ingress` holds that stamp; the ceiling is a function of the kind (`external` for `service`, `operator` for `operator`) and has no column of its own.
 
 * **Orchestrators are `external`.** A `service` credential has a fixed ceiling of `external`; no field raises it ([§1.2](#12-credential-kinds)). Everything an orchestrator submits is `external` whatever it is, and everything a Run writes, its Result included, is `external` ([trust-and-egress.md §1.4](trust-and-egress.md#14-run-writes-are-external)). That does not block the work: trust gates sinks, not Runs ([ADR-0016](../adr/0016-trust-gates-sinks-provenance-on-every-entry.md)). Every credentialed effect of such a Run, as of any Run, asks a person unless an operator has listed it in the destination's `auto_effects` ([trust-and-egress.md §2.5](trust-and-egress.md#25-the-decision-table)).
 * **Handoffs are ordinary content.** The orchestrator copies what the next agent needs: a Result's `fields` and `summary` as a `json` or `text` part, an artefact as a `blob` part ([§7.4](#74-worked-example-coding--review--security-n8n)). It arrives as `external` content, like an issue body, and the receiving agent treats it as data.
@@ -668,6 +659,7 @@ Consequences for the design:
 | O5 | On start-up and on a schedule, resume `pending` inbox entries and reconcile with `GET /v1/results?after=<generation>:<seq>`, handling `cursor_generation_stale`. A `2xx` completes a delivery, so these two steps are what find an event that was lost or half-processed |
 | O6 | Never treat a missing callback as failure: `GET` before giving up, and use `cancel` before replacing. Treat `ao.work.blocked` as "waiting on an operator", not as failure |
 | O7 | Forward agent output between agents as ordinary content (a `json`, `text` or `blob` part); it arrives as `external`. Never template it into code or into another model's instruction |
+| O8 | A Work item that ended `erased` is retried only after `ao.erasure.completed` for the erasure that cancelled it, under a new correlation ID; it may have read content the erasure revokes, and a retry before completion could read it again |
 
 ### 7.3 Pattern A: an event-driven router
 
@@ -755,7 +747,7 @@ The router copies the coder Result's `fields` and `summary` from the callback in
 
 ### 7.5 What the orchestrator must not do
 
-* Hold an agent's operator token, or use one credential for several agents or both roles.
+* Hold an agent's operator token, or use one credential for several agents.
 * Approve or answer for a person using its own service credential (the endpoint refuses it).
 * Put secrets in `client_context` or `correlation_id` (they are stored, echoed and logged).
 * Pass an artefact URL to another agent: artefacts move as `blob` parts, never by reference.
@@ -769,12 +761,18 @@ The router copies the coder Result's `fields` and `summary` from the callback in
 
 A **principal** is a person known to the operator API by a short name (`alice`). Principals and their roles are created and changed with the `ao operator` commands, which need the `admin` role ([operations.md §3.6a](operations.md#36a-operator-principals-and-service-credentials)):
 
-* `ao operator add --name alice --role approver --agent coder` creates a principal with its first grant; `ao operator grant --name alice --role admin --agent '*'` adds or changes a grant (a role on one agent, several, or all); `ao operator disable --name alice` disables the principal and revokes its tokens. Every call is audited with the acting principal. A token that does not hold `admin` cannot change roles, its own included, so a stolen non-admin token cannot grant itself rights.
-* **Operator tokens** come from `ao login` and last 8 hours. Each is a credential row of kind `operator` with its own ID, creation and expiry time and last-use time; the 15-minute access tokens of [operations.md §3.6](operations.md) are issued within it. A principal revokes their own tokens, and an `admin` those of any principal (`ao operator token revoke <id>`); revocation takes effect on the next request. There is no long-lived operator token.
+Operators prove who they are with an **Ed25519 key pair**; no secret that could authenticate an operator is stored on the server. The principal and key records are one schema, in [data-platform.md §4.2](data-platform.md#42-principals-and-credentials).
+
+* **Key pair.** `ao keygen` creates an Ed25519 key pair on the operator's own machine. The private key stays in the OS keychain (else a `0600` file) and is never sent anywhere; the command prints the public key and its key ID.
+* **Registering a key.** An `admin` registers the public key with the principal. `ao operator add --name alice --public-key alice.pub --role approver --agent coder` creates a principal with its key and first grant; `ao operator key add --name alice --public-key FILE` registers a further key for an existing principal; `ao operator grant --name alice --role admin --agent '*'` adds or changes a grant (a role on one agent, several, or all). Every call is audited with the acting principal. A token that does not hold `admin` cannot change roles or keys, its own included, so a stolen non-admin token cannot grant itself rights.
+* **Sign-in (`ao login`).** The CLI asks the operator listener for a challenge naming the key ID (`POST /v1/operator/login/challenge`): a random 256-bit value, single use, valid 60 seconds (*proposal*). The CLI signs `ao-login/1`, the listener name, the challenge and the key ID with the private key and posts the signature (`POST /v1/operator/login`). If a registered key of an active principal verifies it, the data service issues the 8-hour operator token. These two routes are the only operator-listener routes that take no token; a bad, replayed or expired answer is `401`, audited as `auth.denied`, and rate-limited per key ID and source address. An unknown key and a wrong signature get the same answer.
+* **Operator tokens** last 8 hours. Each is a credential row of kind `operator` with its own ID, the key it was issued for, creation and expiry time and last-use time; the 15-minute access tokens of [operations.md §3.6](operations.md) are issued within it. There is no long-lived operator token.
+* **Revocation.** `ao operator key remove --name alice --key KEY_ID` removes the key and revokes every outstanding token issued under it; `ao operator disable --name alice` removes all its keys and revokes all its tokens. A principal revokes their own tokens, and an `admin` those of any principal (`ao operator token revoke <id>`). Revocation takes effect on the next request and is written to the ledger first ([§10](#10-audit-model)).
+* **Recovery after losing a key.** An `admin` registers a new key for the principal (`ao operator key add`) and removes the lost one. If every admin key is lost, whoever operates the deployment runs `ao deploy --bootstrap-principal NAME --public-key FILE` again with host-level access to the platform; it registers a new key for that admin. There is no password reset and no emailed link.
 * **Service credentials** are issued by an `admin` (`ao credentials issue`), declared in `grants.yaml` ([§8.3](#83-grantsyaml)), shown once and valid for 90 days. They rotate at least that often, with overlap (operations.md §3.6).
-* **Bootstrap.** `ao deploy --bootstrap-principal alice` creates the first principal, an `admin` on all agents, and its first token. Every later principal and role change is an `ao operator` call by an `admin`.
-* **SSO** is [Later](#17-later): only token resolution changes (`resolve(token) → principal, credential, kind`); roles, audit and everything below do not.
-* **Self-approval.** An operator may approve a request raised by work they submitted; the audit records both. A per-effect-class `forbid_self_approval` setting exists for stricter deployments (default off).
+* **Bootstrap.** `ao deploy --bootstrap-principal alice --public-key alice.pub` creates the first principal, an `admin` on all agents, and registers its key; it issues no token, and alice signs in with `ao login`. Every later principal, key and role change is an `ao operator` call by an `admin`.
+* **SSO** is [Later](#17-later): only the sign-in step changes (the signature check is replaced by identity-provider validation, producing the same operator token); roles, audit and everything below do not.
+* **Self-approval.** An operator may approve a request raised by work they submitted (an `ao run` Trigger, for example); the audit records both. There is no setting to forbid it: a second-person rule is the quorum approval of [§17](#17-later).
 
 ### 8.2 Rights and roles
 
@@ -784,7 +782,7 @@ There are three fixed roles. There are no custom roles and no parameterised righ
 |---|---|
 | `viewer` | Read Work items, Results, artefacts and the data-service-rendered view of requests; the inbox; `ao inspect`, which is the path to Run content for people (telemetry carries references only; [operations.md §6.8](operations.md#68-inspecting-runs)); sign in with `ao login` and revoke one's own tokens |
 | `approver` | `viewer`, plus: decide `approval` requests with **allow once or deny**; answer any `question` for the agent (the answer is data and approves nothing); mark an Objective whose `done_when` is `human` complete with `ao objective complete` (M8) |
-| `admin` | `approver`, plus: choose **always allow** (a direct call; [trust-and-egress.md §3.9](trust-and-egress.md#39-allow-once-and-always-allow)); submit Triggers with `ao run`; the controls of execution.md §4.5, §6.7 (`cancel`, `unblock`, `retry`, `abandon`, `parked expire`) and `ao recovery review`; replay deliveries and manage callbacks; manage principals and roles (`ao operator add|disable|grant`) and the tokens of any principal; read the audit log; Memory review and promotion; secrets and budget; erasure (`ao delete --subject`); and the platform rights of [data-platform.md §4.2](data-platform.md#42-principals-and-credentials) (backup, restore, export, recovery open, quotas, retirement, credential issuance), assigned for all agents when platform-wide |
+| `admin` | `approver`, plus: choose **always allow** (when the request offers it; [trust-and-egress.md §3.9](trust-and-egress.md#39-allow-once-and-always-allow)); submit Triggers with `ao run`; the controls of execution.md §4.5, §6.7 (`cancel`, `unblock`, `retry`, `abandon`, `parked expire`) and `ao recovery review`; replay deliveries and manage callbacks; manage principals, keys and roles (`ao operator add|key|disable|grant`) and the tokens of any principal; read the audit log; Memory review and promotion; secrets and budget; erasure (`ao delete --subject`); and the platform rights of [data-platform.md §4.2](data-platform.md#42-principals-and-credentials) (backup, restore, export, recovery open, quotas, retirement, credential issuance), assigned for all agents when platform-wide |
 
 `service` credentials draw from a different, closed list ([§1.2](#12-credential-kinds)): `trigger.submit`, `blobs.upload`, `work.cancel_own`, `results.read:own` or `results.read:agent`, `artefacts.read`. It contains nothing that approves or answers.
 
@@ -798,7 +796,7 @@ version: 1
 runtime: { }                      # per-agent runtime grants: see data-platform.md
 
 credentials:                      # service credentials; the trust ceiling is fixed at external
-  n8n-coder:                      # one per agent: a service credential is bound to one agent
+  n8n-coder:                      # one per agent: a service credential is bound to one agent and may hold intake and result rights together
     kind: service
     agent: coder
     rights: [trigger.submit, blobs.upload, work.cancel_own, "results.read:own", artefacts.read]
@@ -807,7 +805,6 @@ credentials:                      # service credentials; the trust ceiling is fi
     rate: { burst: 10, per_second: 2 }
     callbacks: [n8n-results]
     default_callback: n8n-results
-    source_cidrs: [10.20.0.0/24]
   n8n-reviewer: { kind: service, agent: reviewer, sources: [n8n-factory], callbacks: [n8n-results], default_callback: n8n-results,
                   rights: [trigger.submit, blobs.upload, work.cancel_own, "results.read:own", artefacts.read],
                   max_priority: normal }
@@ -865,9 +862,9 @@ actor(call):
 may_approve(request, person, decision):
   request.kind == approval AND request.state == open
   AND person holds approver or admin for request.agent             # R7: no person, no approval
-  AND if decision == allow_always:
+  AND if decision == always_allow:
         person holds admin for request.agent
-        AND request.effect_class not in egress.always_allow_forbidden
+        AND "always_allow" is in the request's offers              # never for destructive effects, skill installs or Objective proposals
         AND the credential account is verified (not verify: none)  # trust-and-egress.md §3.9
   AND body.args_hash == request.args_hash AND body.view_digest == request.view_digest   # the view includes the operation and the entry an always_allow would add
 
@@ -888,15 +885,15 @@ The glossary says a **Human request** is "a question or approval". They are two 
 |---|---|---|
 | Purpose | Gates one tool call whose Effect class policy says `ask` or `always`, or whose destination has no matching `auto_effects` entry | Clarification the agent needs to continue ("which environment?") |
 | Created by | The policy engine, in the park transaction (execution.md §6.2); one per gated call | The agent's `ask_user` tool, in a park transaction |
-| Answered by | A principal directly, with `ao approve` (allow once or deny; always allow for an `admin`) | Any principal holding `approver` or `admin` for the agent, with `ao answer` |
-| Endpoint | `POST …/requests/{id}/decision` with `decision: allow_once`, `allow_always` (admin, direct) or `deny` | `POST …/requests/{id}/answer` (a choice or text, or decline) |
+| Answered by | A principal, with `ao approve` (allow once or deny; always allow for an `admin`) | Any principal holding `approver` or `admin` for the agent, with `ao answer` |
+| Endpoint | `POST …/requests/{id}/decision` with `decision: allow_once`, `always_allow` (admin) or `deny` | `POST …/requests/{id}/answer` (a choice or text, or decline) |
 | What it unlocks | The one tool call it is bound to, once | Nothing but information |
 | Content bound | `args_hash` and `view_digest`; the canonical operation digest and deployment identities per trust-and-egress.md | none |
 | Effect on trust | none | The answer is a data block stamped at the answering credential's ceiling (`operator`) (R8) |
 | Default on expiry | deny (`human_requests.on_timeout`) | `no_answer` (a result "no answer was given") or `cancel_run` |
 | Counts toward `max_parked_runs` etc. | yes | yes, plus `questions.max_open` |
 
-Operator reviews of blocked items (a crash-limit item, an unknown effect, a workspace or area mismatch, a restore, an unreadable Session) are not Human requests: the blocked item is the review, resolved with `ao work unblock`, `retry` or `abandon` and `ao recovery review` (execution.md §3.2, §4.5), and the block reason stays an item reason. Installing a skill and proposing an Objective (M8) are tool calls like any other: approving one is an ordinary `approval` with an `args_hash`, an effect class and the decision `allow_once`, `always_allow` or `deny`, and neither tool is ever allowed implicitly, so `always_allow` is not offered for them ([trust-and-egress.md §7.7](trust-and-egress.md#77-objective-checklists-and-objective-creation)). Memory promotion and rejection are not Human requests either: they are operator actions in the `ao memory review` queue ([memory.md MEM-8.2](memory.md)).
+Operator reviews of blocked items (a crash-limit item, an unknown effect, a workspace or area mismatch, a restore, an unreadable Session) are not Human requests: the blocked item is the review, resolved with `ao work unblock`, `retry` or `abandon` and `ao recovery review` (execution.md §3.2, §4.5), and the block reason stays an item reason. Installing a skill and proposing an Objective (M8) are tool calls like any other: approving one is an ordinary `approval` with an `args_hash`, an effect class and the decision `allow_once` or `deny`; neither tool is ever allowed implicitly, so `always_allow` is never offered for them ([trust-and-egress.md §7.7](trust-and-egress.md#77-objective-checklists-and-objective-creation)). Memory promotion and rejection are not Human requests either: they are operator actions in the `ao memory review` queue ([memory.md MEM-8.2](memory.md)).
 
 ### 9.2 Data model and the structural guarantees
 
@@ -942,7 +939,7 @@ The `view` (approvals):
                  "updates": [{ "ref": "refs/heads/agent/issue-482", "new_id": "c3f1…" }], "digest": "sha256:7d2e…" },
   "referenced_files": [ { "path": "change.patch", "sha256": "8c0a…" } ],
   "policy": { "rule": "sink rule 5: credentialed effect not in auto_effects", "static": "external: never" },
-  "offers": ["allow_once", "allow_always", "deny"],
+  "offers": ["allow_once", "always_allow", "deny"],
   "always_allow_adds": { "destination": "acme-repos", "effect": { "verb": "git.push", "refs": ["refs/heads/agent/*"] } },
   "expires_at": "2026-12-16T10:03:00Z", "on_expiry": "deny"
 }
@@ -952,7 +949,7 @@ The `view` (approvals):
 
 ### 9.3 Approval lifecycle: the operator's view
 
-**Direct (CLI).** The approver finds the request in the inbox, reads the rendered view, decides.
+**At the CLI.** The approver finds the request in the inbox, reads the rendered view, decides.
 
 ```text
 $ ao inbox
@@ -981,7 +978,7 @@ Allowed once by alice (token alice-laptop). The Run will resume.
 **Notice to the orchestrator.** When a request opens, the data service writes an `ao.human_request.opened` event to the agent's `events` callbacks, delivered like any other event ([§4](#4-delivery-protocol)). The event carries the request ID, kind, agent, expiry, the Run ID as an inspect reference and the command to run (`ao approve <id>` for an approval, `ao answer <id>` for a question). The orchestrator may post a notice (a chat message, an email) with that ID and command; the person reads the request with `ao requests show <id>` (and the Run with `ao inspect <run_id>`) and decides with `ao approve` or `ao answer` as themselves. The event is information: it carries no decision, and nothing the orchestrator sends can approve (R7).
 
 * **Race.** Two principals deciding at once: the compare-and-set on `state='open'` leaves one winner; the other gets `409 request-closed` naming the winner.
-* **After the decision.** An approval resumes the parked Run when every request of the park is resolved (execution.md §6.2). A denial appends a `tool_result` `{is_error: true, "denied by alice"}`; the optional comment is not in the result. The approver's free-text comment, if any, reaches the Context after the results as a data block at the trust cap of execution.md §6.4.
+* **After the decision.** An approval resumes the parked Run when every request of the park is resolved (execution.md §6.2). A denial appends a `tool_result` `{is_error: true, "denied by an operator"}`; the principal ID stays in the audit row, not in the Session. The optional comment is not in the result; the approver's free-text comment, if any, reaches the Context after the results as a data block stamped at the approver's credential ceiling (`operator`), as for a question answer (R8; execution.md §6.4).
 
 ### 9.4 Question lifecycle
 
@@ -1030,7 +1027,7 @@ stateDiagram-v2
     invalidated --> [*]
 ```
 
-The exits of a request, who writes each result entry, and the question rows (answered, declined, expired under `no_answer`, refused when no one can be asked) are owned by [execution.md §6.4](execution.md#64-every-exit-appends-a-tool-result); this document does not repeat the table.
+The exits of a request, who writes each result entry, and the question rows (answered, declined, expired under `no_answer`) are owned by [execution.md §6.4](execution.md#64-every-exit-appends-a-tool-result); this document does not repeat the table.
 
 ### 9.6 Events, inbox and reminders
 
@@ -1077,12 +1074,12 @@ A service credential's actor has `person: null`.
 
 | Area | Events (action names) | Detail recorded |
 |---|---|---|
-| Triggers | `trigger.accepted`, `trigger.duplicate`, `trigger.coalesced`, `trigger.rejected` | source, credential, correlation hash, fingerprint prefix, trust stamped; rejection reason |
+| Triggers | `trigger.accepted`, `trigger.duplicate`, `trigger.rejected` | source, credential, correlation hash, fingerprint prefix, trust stamped; rejection reason |
 | Results | `result.created`, `result.read`, `results.listed`, `result.replayed`, `result.erased` | status, outcome type, `result_id`, schema ID; replay author |
 | Deliveries | `delivery.attempt`, `delivery.delivered`, `delivery.exhausted`, `callback.paused`, `callback.resumed`, `callback.secret_rotated` | attempt, response status, latency, error class; never a body |
 | Artefacts | `artefact.published`, `artefact.fetched`, `artefact.expired` | sha256, bytes, credential |
-| Human requests | `request.opened`, `request.answered`, `request.denied`, `request.declined`, `request.expired`, `request.cancelled`, `request.invalidated` | kind, `args_hash`, `view_digest`, operation digest, effect class, tool definition hash, decision (`allow_once`, `allow_always`, `deny`), comment length, answer SHA-256 and length (never the text), result entry ID, refusal reason |
-| Identity | `principal.added`, `principal.role_granted`, `principal.disabled`, `token.issued`, `token.revoked`, `credential.rotated`, `grants.deployed`, `auth.denied` | principal, role and agent scope, token ID, file hash and diff for grants |
+| Human requests | `request.opened`, `request.answered`, `request.denied`, `request.declined`, `request.expired`, `request.cancelled`, `request.invalidated` | kind, `args_hash`, `view_digest`, operation digest, effect class, tool definition hash, decision (`allow_once`, `always_allow`, `deny`), comment length, answer SHA-256 and length (never the text), result entry ID, refusal reason |
+| Identity | `principal.added`, `principal.key_added`, `principal.key_removed`, `principal.role_granted`, `principal.disabled`, `token.issued`, `token.revoked`, `credential.rotated`, `grants.deployed`, `auth.denied` | principal, key ID, role and agent scope, token ID, file hash and diff for grants |
 | Egress | `egress.always_allowed`, `egress.config_deployed` | destination, the effect added, request ID, principal, config version and diff ([trust-and-egress.md §3.9](trust-and-egress.md#39-allow-once-and-always-allow)) |
 | Controls | `work.cancelled`, `work.unblocked`, `work.abandoned`, `parked.expired` | as execution.md §4.5 |
 
@@ -1095,7 +1092,7 @@ A service credential's actor has `person: null`.
 
 ## 11. CLI
 
-Authentication: `ao login --server https://ao.example.internal` stores an operator token that lasts 8 hours (OS keychain where available, else a `0600` file); `AO_TOKEN` overrides, and `AO_AGENT` or `--agent` selects the agent where the command needs one. Machine-readable output with `--json`.
+Authentication: `ao keygen` creates the operator's Ed25519 key pair once (private key in the OS keychain where available, else a `0600` file); `ao login --server https://ao.example.internal` signs the server's challenge and stores the 8-hour operator token the same way ([§8.1](#81-principals-and-tokens)). `AO_TOKEN` overrides, and `AO_AGENT` or `--agent` selects the agent where the command needs one. Machine-readable output with `--json`.
 
 ### 11.1 `ao run`
 
@@ -1103,7 +1100,7 @@ Authentication: `ao login --server https://ao.example.internal` stores an operat
 ao run --agent A [--source S] [--correlation-id C] [--callback ID] [--file PATH] [--wait [--timeout 30m]] TEXT
 ```
 
-Submits a Trigger as an operator principal: `POST /v1/operator/agents/{a}/triggers` on the operator listener with the caller's operator token (role `admin`). The Trigger is stamped `operator` trust ([§6](#6-trust-across-agents)); `TEXT` (or `--file`) becomes a `text` part named `task`. `--source` names a Trigger source declared in `agent.yaml` (default `cli`, in the starting shape of §13). `ao run` always sets a correlation ID (`--correlation-id`, else `run-<ulid>`), so the Result is readable with `ao results get` and `--wait` can poll it. `--callback` names a registered results callback of the agent (M2). `--wait` behaves as `ao results get --wait` (§11.4) and has the same exit codes. `ao run` is the operator's way to start work for testing, for the M1 acceptance scenarios, and for one-off tasks; it is a Trigger path like any other: intake, dedup, coalescing and limits apply.
+Submits a Trigger as an operator principal: `POST /v1/operator/agents/{a}/triggers` on the operator listener with the caller's operator token (role `admin`). The Trigger is stamped `operator` trust ([§6](#6-trust-across-agents)); `TEXT` (or `--file`) becomes a `text` part named `task`. `--source` names a Trigger source declared in `agent.yaml` (default `cli`, in the starting shape of §13). `ao run` always sets a correlation ID (`--correlation-id`, else it mints `run-<ulid>`), so the Result is readable with `ao results get` and `--wait` can poll it. `--callback` names a registered results callback of the agent (M2). `--wait` behaves as `ao results get --wait` (§11.4) and has the same exit codes. `ao run` is the operator's way to start work for testing, for the M1 acceptance scenarios, and for one-off tasks; it is a Trigger path like any other: intake, the correlation binding and limits apply.
 
 ### 11.2 `ao approve`
 
@@ -1111,7 +1108,7 @@ Submits a Trigger as an operator principal: `POST /v1/operator/agents/{a}/trigge
 ao approve <request-id> [--agent A] [--deny] [--always-allow] [--comment TEXT] [--yes] [--args-hash PREFIX]
 ```
 
-Shows the data-service-rendered view of an `approval` request ([§9.3](#93-approval-lifecycle-the-operators-view)) and asks for confirmation. The default decision is allow once. `--always-allow` is accepted only for a direct call by an `admin`, and the view prints what it would add to the destination entry. `--deny` denies. In non-interactive use, `--yes` requires `--args-hash` (at least 8 hex characters) so a script cannot approve something other than what it was shown; the command fetches the view, compares, and refuses on a mismatch. Calls `POST …/decision`. Exit codes: 0 decided, 1 refused (`403`, `409`), 2 usage. Calling it on a `question` fails with `wrong-kind` and points to `ao answer`.
+Shows the data-service-rendered view of an `approval` request ([§9.3](#93-approval-lifecycle-the-operators-view)) and asks for confirmation. The default decision is allow once. `--always-allow` is accepted only from an `admin` and only when the view offers it; the view prints what it would add to the destination entry. `--deny` denies. In non-interactive use, `--yes` requires `--args-hash` (at least 8 hex characters) so a script cannot approve something other than what it was shown; the command fetches the view, compares, and refuses on a mismatch. Calls `POST …/decision`. Exit codes: 0 decided, 1 refused (`403`, `409`), 2 usage. Calling it on a `question` fails with `wrong-kind` and points to `ao answer`.
 
 ### 11.3 `ao answer`
 
@@ -1142,8 +1139,8 @@ ao results artefacts <correlation-id> [--download DIR]
 | `ao inspect <run_id or request_id>` | Read-only content of a Run's model calls and of a request ([operations.md §6.8](operations.md#68-inspecting-runs)); role `viewer`; audited |
 | `ao objective complete <id>` | A person marks an Objective whose `done_when` is `human` complete (M8); `approver` or `admin` |
 | `ao callbacks list, create, test, rotate, pause, resume <id>` | Callback operations (M2); `test` sends a signed `ao.ping` |
-| `ao login`, `ao operator token list, revoke` | Sign in (8 h token) and token management ([§8.1](#81-principals-and-tokens)) |
-| `ao operator add, grant, disable, list` | Principals and roles; `admin` only ([§8.1](#81-principals-and-tokens)) |
+| `ao keygen`, `ao login`, `ao operator token list, revoke` | Create the key pair, sign in (8 h token) and token management ([§8.1](#81-principals-and-tokens)) |
+| `ao operator add, key add, key remove, grant, disable, list` | Principals, keys and roles; `admin` only ([§8.1](#81-principals-and-tokens)) |
 | `ao audit …` | [§10](#10-audit-model) |
 | `ao work cancel`, `unblock`, `retry`, `abandon`; `ao recovery review`; `ao parked …` | execution.md §4.5, §6.7 |
 | `ao grants check` | The validation of [§8.4](#84-validation-ao-deploy-ao-grants-check) without deploying |
@@ -1171,11 +1168,12 @@ ao results artefacts <correlation-id> [--download DIR]
 | `…/callbacks/{id}/test`, `…/pause`, `…/resume`, `…/rotate` | operator | operator (`admin`) | Callback management (M2) |
 | `GET /v1/operator/audit` | operator | operator (`admin`) | Audit queries |
 | `GET /v1/operator/tokens`, `DELETE …/{id}` | operator | operator | List and revoke tokens: one's own, or any principal's for an `admin` |
-| `POST /v1/operator/principals`, `PATCH …/{name}` | operator | operator (`admin`) | `ao operator add`, `disable`, `grant` ([§8.1](#81-principals-and-tokens)) |
+| `POST /v1/operator/login/challenge`, `POST /v1/operator/login` | operator | none: a signature by a registered key | Key-pair sign-in; the only operator routes that take no token ([§8.1](#81-principals-and-tokens)) |
+| `POST /v1/operator/principals`, `PATCH …/{name}`, `POST …/{name}/keys`, `DELETE …/{name}/keys/{key_id}` | operator | operator (`admin`) | `ao operator add`, `disable`, `grant`, `key add`, `key remove` ([§8.1](#81-principals-and-tokens)) |
 
 All writes accept `Idempotency-Key` (TD-6); `…/decision` and `…/answer` are also idempotent through the compare-and-set, and repeating a call that already won returns the same response. The `Idempotency-Key` header is an IETF Internet-Draft (draft-ietf-httpapi-idempotency-key-header-09, not an RFC) that TD-6 already follows by convention.
 
-`decision` body (approval): `{"decision": "allow_once" | "allow_always" | "deny", "args_hash": "sha256:…", "view_digest": "sha256:…", "comment": "…"}`. `answer` body (question): `{"choice": "staging"}`, `{"text": "…"}` or `{"declined": true}`. Responses: `200 {request_id, state, remaining_open, work_item_state}`; errors `403 not-authorised` (with the failed clause), `409 request-closed` (naming the winner), `409 view-mismatch`, `409 args-mismatch`, `409 wrong-kind`, `422`. The result list returns `409 cursor_generation_stale` for a cursor whose generation differs from the current one ([§4.6](#46-replay-lookup-and-reconciliation)).
+`decision` body (approval): `{"decision": "allow_once" | "always_allow" | "deny", "args_hash": "sha256:…", "view_digest": "sha256:…", "comment": "…"}`. `answer` body (question): `{"choice": "staging"}`, `{"text": "…"}` or `{"declined": true}`. Responses: `200 {request_id, state, remaining_open, work_item_state}`; errors `403 not-authorised` (with the failed clause), `409 request-closed` (naming the winner), `409 view-mismatch`, `409 args-mismatch`, `409 wrong-kind`, `422`. The result list returns `409 cursor_generation_stale` for a cursor whose generation differs from the current one ([§4.6](#46-replay-lookup-and-reconciliation)).
 
 ---
 
@@ -1211,6 +1209,7 @@ Per agent (decision 5; [ADR-0015](../adr/0015-load-target-team-tier-external-orc
 | Circuit breaker | 10 consecutive failures, 10 min | 4.4 |
 | Artefact retention, size | 30 days, 50 MiB / 200 MiB | 5 |
 | Operator token lifetime (`ao login`) | 8 h | 8.1 |
+| Login challenge | single use, 60 s | 8.1 |
 | Service credential lifetime | 90 days | 8.1 |
 | `max_prompt_chars`, `max_answer_chars` | 1,000, 4,000 | 9.4 |
 | `questions.max_open` (open questions per agent) | 5 | 9.4 |
@@ -1222,8 +1221,8 @@ Per agent (decision 5; [ADR-0015](../adr/0015-load-target-team-tier-external-orc
 ```yaml
 triggers:
   sources:
-    cli:         { dedup: { window: 24h }, coalesce: { window: 0s } }
-    n8n-factory: { dedup: { window: 24h }, coalesce: { window: 0s }, rate: { burst: 10, per_second: 2 } }
+    cli:         { }
+    n8n-factory: { rate: { burst: 10, per_second: 2 } }
 result: { … }                         # §3.3
 human_requests:
   default_timeout: 24h
@@ -1246,11 +1245,12 @@ Run against the real data service and Postgres with the faux provider and a reco
 
 | # | Milestone | Test |
 |---|---|---|
-| C1 | M1 | Three Triggers with three correlation IDs inside one debounce window yield three Work items and three Results; none is merged (R2) |
+| C1 | M1 | Three Triggers with three correlation IDs submitted together yield three Work items and three Results; none is merged (R2) |
 | C2 | M1 | Ten concurrent Triggers with one correlation ID and one fingerprint yield one Work item and one Result; nine get `200` |
 | C3a | M1 | Same ID, different fingerprint: `409`. Same ID, same fingerprint: `200`, the original handle |
 | C3b | M2 | Same ID, same fingerprint, different `callback`: `200`, stored callback unchanged |
-| C4 | M1 | A correlated Trigger with `delivery: steer` is `422`; a correlated Trigger is never merged into a running Run |
+| C3c | M1 | A Trigger with no `correlation_id` is `422 correlation-required`; `ao run` without `--correlation-id` mints one |
+| C4 | M1 | A Trigger carrying `delivery`, `dedup_key` or `coalesce` is rejected as an unknown field; no Trigger is merged into a queued Work item or steered into a running Run |
 | C5a | M1 | A quiet success (`nothing_to_report`) creates a Result readable by `GET` |
 | C5b | M2 | The same quiet success is delivered to the `results` callback |
 | C6 | M2 | Kill the data service between the terminal commit and the first attempt: the delivery happens after restart; no second `results` row (R1) |
@@ -1260,7 +1260,7 @@ Run against the real data service and Postgres with the faux provider and a reco
 | C10 | M2 | A resubmitted correlation ID after Work-item purge returns `410`, never new work (R4) |
 | C11 | M2 | Cancel racing completion, many iterations: exactly one terminal Result |
 | C12 | M1 | An agent submits schema-invalid fields: repaired within two turns, else `failed/result_invalid`; no delivery carries invalid fields; a forged stored entry cannot bypass the second validation |
-| C14a | M1 | Trust stamping: a Trigger on a `service` credential is stamped `external`; an `ao run` Trigger is stamped `operator`; a Trigger carrying a `declared_trust` or `coalesce` field is rejected as an unknown field |
+| C14a | M1 | Trust stamping: a Trigger on a `service` credential is stamped `external`; an `ao run` Trigger is stamped `operator`; a Trigger carrying a `declared_trust` field is rejected as an unknown field |
 | C14b | M4 | Result trust: every Result is `external`, including that of a Run started by `ao run`, and the Result carries no trust field |
 | C15 | M1 | Artefact read: a credential holding `artefacts.read` that may see the Result reads it, range requests included; a request with no bearer token is `401`; a credential without `artefacts.read`, or another agent's credential, is refused; after retention the reference reads `expired: true` |
 | C16 | M4 | A `service` credential calls `…/decision`: `403`, and no row can record an approval without a person (CHECK). A `question` ID sent to `…/decision`: `wrong-kind`. Inserting a journal `start` that cites a `question` request fails the foreign key |
@@ -1271,17 +1271,19 @@ Run against the real data service and Postgres with the faux provider and a reco
 | C22 | M1 | Listener separation: a `runtime` token on the intake or operator listener, an `operator` token on the intake or agent listener, a `service` token on the operator listener: all `401` |
 | C23 | M4 | Revoke a token or credential: the next request fails with no cache delay |
 | C24 | M4 | The slice: n8n submits to `coder`; the router receives the Result and hands the coder's `fields` and `summary` (a `json` part) and the patch (a `blob` part) to `reviewer`, both stamped `external`; an approval request raised by `coder` mid-chain for `git_push`, the one approvable effect tool delivered in M4, reaches n8n as an `ao.human_request.opened` event and is approved with `ao approve` by an `approver`; the correlation IDs make every step restartable; killing n8n mid-chain and restarting it loses nothing |
-| C25 | M7 | After a restore, a per-agent import or a major upgrade the generation is a new opaque token: a cursor of the old generation gets `409 cursor_generation_stale`; re-reading from the start and deduplicating by `result_id` yields every surviving Result once. A receiver holding `result_id` R1 for a correlation ID accepts R2 for it when R2's `generation` differs from R1's, and alerts, without processing R2, when the generation is the same |
+| C25 | M7 | After a restore or a per-agent import the generation is a new opaque token: a cursor of the old generation gets `409 cursor_generation_stale`; re-reading from the start and deduplicating by `result_id` yields every surviving Result once. A receiver holding `result_id` R1 for a correlation ID accepts R2 for it when R2's `generation` differs from R1's, and alerts, without processing R2, when the generation is the same. After a Postgres major upgrade the generation and every cursor are unchanged: a cursor taken before the upgrade still reads, with no `409` |
 | C26 | M3 | A `grants.yaml` that breaks V1 to V7 is refused by `ao deploy` with the rule number; V5 warns when a gated class has no approver |
-| C27 | M4 | Always allow: an `admin` chooses it directly and the destination entry gains exactly the effect the view showed (audited as `egress.always_allowed`); the next call of that effect needs no approval; an `approver` and a class in `egress.always_allow_forbidden` each get `403`; approvals given earlier stay valid |
-| C28a | M2 | Callbacks: a `service` credential cannot register one; a callback whose URL falls under no `outcome_callback` entry is refused by `ao deploy`; a Trigger cannot name a URL; the delivery module holds no database credential and its only route out is the broker |
-| C28b | M7 | An `erasure` callback receives no subject and no content; its completion event lists the affected `result_id`s and artefact IDs |
+| C27 | M4 | Always allow: an `admin` chooses it and the destination entry gains exactly the effect the view showed (audited as `egress.always_allowed`); the next call of that effect needs no approval; an `approver` gets `403`; a request whose view does not offer `always_allow` (a destructive effect, a skill install) refuses the decision; approvals given earlier stay valid |
+| C28a | M3 | Callbacks: a `service` credential cannot register one; a callback whose URL falls under no `outcome_callback` entry is refused by `ao deploy` (V2); a Trigger cannot name a URL; the delivery module holds no database credential and its only route out is the broker |
+| C28b | M7 | An `erasure` callback receives no subject and no content: its events are `{event, erasure_id, at, agents_reached[], status}`; the affected `result_id`s reach receivers only as `ao.result.erased` events and the erased form |
 | C30 | M7 | Erasure of a Result: lookup, list and replay serve the erased form (`result_id`, `correlation_id`, `status`, `erased_at` and no content); the correlation binding stays; the erased row takes a new `result_seq`, so a list from an earlier cursor returns it, and its ETag changes; each bound `results` callback receives one `ao.result.erased` event with its own event ID; erasure requires `admin` |
 | C31 | M2 | A correlated item blocked past `blocked_result_timeout`: exactly one `ao.work.blocked` event reaches the `results` callback and the operators are alerted; the item stays blocked and no Result exists; abandoning it creates `failed/operator_abandoned` |
 | C32 | M2 | Router crash: kill it between the next-step submission and marking the entry `processed`; on restart the `pending` entry is resumed, the repeated submission is `200`, one next-step Work item exists, and the entry is marked `processed` once |
 | C33a | M1 | `ao run`: stamps `operator` trust; `--wait` exits with the Result's code; the Result is readable with `ao results get`; a `service` token on the operator route is `401` |
 | C33b | M4 | Role matrix: a `viewer` cannot decide; an `approver` cannot run or choose always allow, and a non-admin token cannot change roles (`ao operator grant` is refused) while an `admin` token can |
 | C34 | M7 | Tombstone dominance: an `ao.result.erased` delivery reaches a receiver before a delayed full `ao.result.final` of the same `result_id`: the receiver's per-`result_id` record holds the higher `result_seq`, so the delayed delivery is discarded and creates no inbox entry or content; a replay of the full Result after erasure is discarded the same way |
+| C35a | M1 | Sign-in: `ao login` signs a challenge with the bootstrap admin's key and receives an 8-hour token; a replayed or expired challenge, an unregistered key and a wrong signature each get `401`, indistinguishably, and are audited |
+| C35b | M4 | `ao operator add` registers a second principal with its key; `ao operator key remove` revokes that key's outstanding tokens on the next request; a non-admin token cannot register a key; after a lost key an `admin` registers a new one and the principal signs in again |
 
 ---
 
@@ -1318,11 +1320,12 @@ Not verified against a primary source (**[INFERENCE]**): that n8n has no documen
 
 Designed out of the current scope; each is built when a concrete need arrives.
 
-* **Pattern B** (a waiting execution): an orchestrator execution that holds a resume URL and waits for the Result, with dynamic callback URLs supplied by a Trigger (`url_prefix` callbacks) and reattachment of a restarted execution's callback. Pattern A needs none of it.
+* **Pattern B** (a waiting execution): an orchestrator execution that holds a resume URL and waits for the Result, with dynamic callback URLs supplied by a Trigger (`url_prefix` callbacks) and reattachment of a restarted execution's callback. Until then no Trigger supplies a URL. Pattern A needs none of it.
 * **Cross-platform provenance** for Results: signed claims and published keys, when agents span deployments.
 * **Public listeners and an ingress gateway** with built-in inbound adapters ([data-platform.md](data-platform.md)); Slack, GitHub and email stay the orchestrator's business until then.
-* **SSO** for operators: OIDC token validation, claim mapping, session lifetime; token resolution is the only seam (§8.1).
+* **SSO** for operators: OIDC token validation, claim mapping, session lifetime; the sign-in step of §8.1 is the only seam.
 * **Quorum approvals**: a two-person rule for `destructive`; the compare-and-set of execution.md §6.3 assumes one decision per request.
 * **Direct human delivery**: Results and events delivered to a person's Channel (chat, email) as an additive `deliveries` kind with its own policy. v1 tells people only through the orchestrator, from the Result and event deliveries it already receives.
 * **Web viewer and approval page**: a browser view of Runs and requests (login, cookie session, content-security policy, HTML rendering) with approving and answering and a CSRF design. v1 has `ao inspect`, `ao requests show`, `ao approve` and `ao answer` only.
 * **Approving from Slack**: an additive `via: relay` approval path. v1 has none: approvers use `ao approve` and `ao answer` ([§9.3](#93-approval-lifecycle-the-operators-view)).
+* **Steering**: merging a Trigger into a running Run through keyed Session threads (execution.md M8 note). v1 never merges or steers ([§2.5](#25-correlation-and-dedup)).

@@ -21,6 +21,7 @@
                           {"kind": "watch", "prompt": str, "interval_seconds": number,
                            "folder": str | "url": str}
                           {"kind": "timer", "prompt": str, "in_seconds": number | "at": str}
+                          each also takes "ask_before_run": bool, "skip_if_pending": bool
                           -> Task
     POST /tasks/{id}/cancel                                  -> the cancelled Task
 
@@ -204,6 +205,9 @@ async def create_task(request: web.Request) -> web.Response:
         cron = body.get("cron", "")
         in_seconds, at = body.get("in_seconds"), body.get("at")
         interval, folder, url = body.get("interval_seconds"), body.get("folder"), body.get("url")
+        ask, skip = body.get("ask_before_run", False), body.get("skip_if_pending", False)
+        if not isinstance(ask, bool) or not isinstance(skip, bool):
+            raise ValueError
         if kind not in ("schedule", "timer", "watch") or not isinstance(prompt, str):
             raise ValueError
         if kind == "schedule" and not isinstance(cron, str):
@@ -226,15 +230,26 @@ async def create_task(request: web.Request) -> web.Response:
             'body must be {"kind": "schedule", "prompt": str, "cron": str} or '
             '{"kind": "timer", "prompt": str, "in_seconds": number} (or "at": str) or '
             '{"kind": "watch", "prompt": str, "interval_seconds": number, "folder": str} '
-            '(or "url": str)',
+            '(or "url": str); each may add "ask_before_run": bool, "skip_if_pending": bool',
         )
     try:
         if kind == "schedule":
-            task = await agent.create_schedule(cron, prompt)
+            task = await agent.create_schedule(
+                cron, prompt, ask_before_run=ask, skip_if_pending=skip
+            )
         elif kind == "timer":
-            task = await agent.create_timer(prompt, in_seconds=in_seconds, at=at)
+            task = await agent.create_timer(
+                prompt, in_seconds=in_seconds, at=at, ask_before_run=ask, skip_if_pending=skip
+            )
         else:
-            task = await agent.create_watch(prompt, interval, folder=folder, url=url)
+            task = await agent.create_watch(
+                prompt,
+                interval,
+                folder=folder,
+                url=url,
+                ask_before_run=ask,
+                skip_if_pending=skip,
+            )
     except TaskError as exc:
         return _error(400, str(exc))
     return web.json_response(task_to_dict(task))

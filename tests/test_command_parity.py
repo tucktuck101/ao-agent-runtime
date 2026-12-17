@@ -95,7 +95,16 @@ async def inbox_state(scene: Scene, run: Run) -> object:
 
 async def tasks_state(scene: Scene, run: Run) -> object:
     tasks = await scene.harness.client.list_tasks()
-    return ([(t.id, t.kind, t.prompt, t.status, t.trigger, t.next_due_at) for t in tasks], run.ok)
+    return (
+        [
+            (
+                (t.id, t.kind, t.prompt, t.status, t.trigger, t.next_due_at),
+                (t.ask_before_run, t.skip_if_pending),
+            )
+            for t in tasks
+        ],
+        run.ok,
+    )
 
 
 async def one_schedule(scene: Scene) -> None:
@@ -219,6 +228,66 @@ CASES = [
                 {"prompt": "summarise what changed", "interval_seconds": 600, "folder": "notes"},
             ),
             "Created.",
+        ],
+        observe=tasks_state,
+    ),
+    Case(
+        "schedule-asking-first",
+        slash=lambda s: ["send", "/schedule --ask --skip-if-pending 0 8 * * 1-5 check X"],
+        request="every weekday at 8, check X, but ask me first and skip it if I have not answered",
+        steps=lambda s: [
+            CallTool(
+                "create_schedule",
+                {
+                    "cron": "0 8 * * 1-5",
+                    "prompt": "check X",
+                    "ask_before_run": True,
+                    "skip_if_pending": True,
+                },
+            ),
+            "Created.",
+        ],
+        observe=tasks_state,
+    ),
+    Case(
+        "timer-asking-first",
+        slash=lambda s: ["send", "/timer --ask 30m do Y"],
+        request="in half an hour, do Y, but ask me before running it",
+        steps=lambda s: [
+            CallTool(
+                "create_timer", {"prompt": "do Y", "in_seconds": 1800, "ask_before_run": True}
+            ),
+            "Created.",
+        ],
+        observe=tasks_state,
+    ),
+    Case(
+        "watch-asking-first",
+        slash=lambda s: ["send", "/watch --ask notes 10m summarise what changed"],
+        request="watch the notes folder every 10 minutes, ask me before each run",
+        steps=lambda s: [
+            CallTool(
+                "create_watch",
+                {
+                    "prompt": "summarise what changed",
+                    "interval_seconds": 600,
+                    "folder": "notes",
+                    "ask_before_run": True,
+                },
+            ),
+            "Created.",
+        ],
+        observe=tasks_state,
+    ),
+    Case(
+        "skip-if-pending-without-asking",
+        slash=lambda s: ["send", "/timer --skip-if-pending 30m do Y"],
+        request="in half an hour, do Y, and skip it if the last one is pending",
+        steps=lambda s: [
+            CallTool(
+                "create_timer", {"prompt": "do Y", "in_seconds": 1800, "skip_if_pending": True}
+            ),
+            "That needs asking first.",
         ],
         observe=tasks_state,
     ),

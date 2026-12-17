@@ -146,6 +146,10 @@ class Task:
     # What a Watch saw at its last poll (empty before the first one, which is only a baseline).
     # Stored with the Task but not sent to clients.
     state: dict[str, Any] = field(default_factory=dict)
+    # Ask the person's Approval before each Run starts (#11); if one is still waiting at the
+    # next firing, `skip_if_pending` keeps it and skips the firing instead of replacing it.
+    ask_before_run: bool = False
+    skip_if_pending: bool = False
 
 
 @dataclass(frozen=True)
@@ -155,6 +159,10 @@ class Firing:
     run_id: int
     task_id: int
     thread_id: str
+    # Set when the Task asks first: the Approval the Run waits on (no work is queued until it
+    # is approved), and the older ones of this Task it replaced.
+    approval: Approval | None = None
+    dropped: tuple[Approval, ...] = ()
 
 
 # `chat`: answer a person's message. `run`: carry out a Task's firing; the Thread holds the
@@ -272,6 +280,9 @@ class Storage(Protocol):
         trigger: dict[str, Any],
         next_due_at: datetime,
         now: datetime,
+        *,
+        ask_before_run: bool = False,
+        skip_if_pending: bool = False,
     ) -> Task: ...
 
     async def get_task(self, task_id: int) -> Task | None: ...
@@ -300,12 +311,23 @@ class Storage(Protocol):
         *,
         state: dict[str, Any] | None = None,
         prompt: str | None = None,
+        replace_note: str = "",
     ) -> Firing | None:
         """Atomically start a Run of `task` (as read by `due_tasks`): new Thread whose first
         message is `prompt` (default: the Task's prompt), a `run` work item, and the Task moved
         on to `next_due_at` (None: done), storing `state` if given.
-        Returns None, changing nothing, if the Task was cancelled or already fired since it
-        was read, so a firing can never happen twice."""
+        A Task that asks first gets a pending `run` Approval in the new Thread instead of the
+        work item (`enqueue_run` queues it once approved). If an earlier Approval of this Task
+        is still pending it is dropped, with `replace_note` added to its Thread, or, when the
+        Task keeps and skips, left alone: nothing starts, the Task just moves on, and None is
+        returned.
+        Also returns None, changing nothing, if the Task was cancelled or already fired since
+        it was read, so a firing can never happen twice."""
+        ...
+
+    async def enqueue_run(self, thread_id: str, message_id: int, now: datetime) -> bool:
+        """Queue the `run` work for a Run whose Approval was given. False (nothing queued) if
+        that Run's work was queued already, so a repeated hand-off cannot start it twice."""
         ...
 
     async def reschedule_task(

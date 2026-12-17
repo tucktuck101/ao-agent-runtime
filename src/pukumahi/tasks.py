@@ -60,4 +60,7 @@ def format_task(task: Task) -> str:
     if task.status == "active" and task.next_due_at is not None:
         label = {"timer": "at", "watch": "next check"}.get(task.kind, "next")
         when = f"{label} {format_time(task.next_due_at, zone)}"
-    return f"#{task.id} {task.kind}: {trigger}, {when} | {task.prompt}"
+    asks = ""
+    if task.ask_before_run:
+        asks = ", asks first" + (", keeps pending" if task.skip_if_pending else "")
+    return f"#{task.id} {task.kind}: {trigger}, {when}{asks} | {task.prompt}"

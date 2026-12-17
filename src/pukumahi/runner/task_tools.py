@@ -22,9 +22,39 @@ _PROMPT = (
 )
 
 
+_ASK_PROPERTIES: dict[str, Any] = {
+    "ask_before_run": {
+        "type": "boolean",
+        "description": "True only if the person asked to be asked for approval before each run "
+        "of this task: every run then waits in its Thread for their approval before it starts. "
+        "Omit otherwise.",
+    },
+    "skip_if_pending": {
+        "type": "boolean",
+        "description": "Only with ask_before_run, and only if the person asked to keep an "
+        "unanswered approval and skip the next run instead of replacing it with the new "
+        "run's approval (the default replaces it). Omit otherwise.",
+    },
+}
+
+
+def _ask_options(args: dict[str, Any]) -> dict[str, bool]:
+    options = {}
+    for name in _ASK_PROPERTIES:
+        value = args.get(name, False)
+        if not isinstance(value, bool):
+            raise ToolError(f"{name} must be true or false")
+        options[name] = value
+    return options
+
+
 def task_tools(scheduler: Scheduler) -> list[Tool]:
     async def create_schedule(args: dict[str, Any]) -> ToolOutput:
-        task = await _guard(scheduler.create_schedule(_text(args, "cron"), _text(args, "prompt")))
+        task = await _guard(
+            scheduler.create_schedule(
+                _text(args, "cron"), _text(args, "prompt"), **_ask_options(args)
+            )
+        )
         return ToolOutput(_created(scheduler, task))
 
     async def create_timer(args: dict[str, Any]) -> ToolOutput:
@@ -36,7 +66,9 @@ def task_tools(scheduler: Scheduler) -> list[Tool]:
         if at is not None and not isinstance(at, str):
             raise ToolError("at must be a string")
         task = await _guard(
-            scheduler.create_timer(_text(args, "prompt"), in_seconds=in_seconds, at=at)
+            scheduler.create_timer(
+                _text(args, "prompt"), in_seconds=in_seconds, at=at, **_ask_options(args)
+            )
         )
         return ToolOutput(_created(scheduler, task))
 
@@ -55,7 +87,9 @@ def task_tools(scheduler: Scheduler) -> list[Tool]:
         ):
             raise ToolError("folder and url must be strings")
         task = await _guard(
-            scheduler.create_watch(_text(args, "prompt"), interval, folder=folder, url=url)
+            scheduler.create_watch(
+                _text(args, "prompt"), interval, folder=folder, url=url, **_ask_options(args)
+            )
         )
         return ToolOutput(_created(scheduler, task))
 
@@ -88,6 +122,7 @@ def task_tools(scheduler: Scheduler) -> list[Tool]:
                             "Five-field cron expression: minute hour day-of-month month weekday."
                         ),
                         "prompt": _string(_PROMPT),
+                        **_ASK_PROPERTIES,
                     },
                     ["cron", "prompt"],
                 ),
@@ -111,6 +146,7 @@ def task_tools(scheduler: Scheduler) -> list[Tool]:
                             "description": "Seconds from now until it runs.",
                         },
                         "at": _string("Local date and time it runs, ISO format."),
+                        **_ASK_PROPERTIES,
                     },
                     ["prompt"],
                 ),
@@ -148,6 +184,7 @@ def task_tools(scheduler: Scheduler) -> list[Tool]:
                             "whole workspace)."
                         ),
                         "url": _string("An http or https URL."),
+                        **_ASK_PROPERTIES,
                     },
                     ["prompt", "interval_seconds"],
                 ),

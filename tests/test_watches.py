@@ -494,7 +494,9 @@ async def test_slash_watch_usage_errors_exit_2_and_create_nothing(
     result = await harness.cli("send", command)
 
     assert result.code == 2
-    assert result.stderr.startswith("error:") and "/watch <folder or http(s) URL>" in result.stderr
+    assert (
+        result.stderr.startswith("error:") and "<folder or http(s) URL> <how often" in result.stderr
+    )
     assert await tasks(harness) == []
 
 

@@ -121,17 +121,50 @@ def format_memory(view: MemoryView) -> str:
 
 # Tasks
 
-_SCHEDULE_USAGE = "/schedule <cron expression> <what to do>   e.g. /schedule 0 8 * * 1-5 check X"
-_TIMER_USAGE = "/timer <when> <what to do>   when: 90s, 30m, 2h, 1h30m, 1d or 2026-01-31T09:30"
+_ASK_USAGE = "[--ask [--skip-if-pending]]"
+_SCHEDULE_USAGE = (
+    f"/schedule {_ASK_USAGE} <cron expression> <what to do>   e.g. /schedule 0 8 * * 1-5 check X"
+)
+_TIMER_USAGE = (
+    f"/timer {_ASK_USAGE} <when> <what to do>   when: 90s, 30m, 2h, 1h30m, 1d or 2026-01-31T09:30"
+)
+_ASK_HELP = (
+    "--ask: ask for approval before each run (a pending approval is replaced by the next "
+    "run's); --skip-if-pending: keep it and skip the next run instead"
+)
+
+
+@dataclass(frozen=True)
+class AskFlags:
+    ask_before_run: bool = False
+    skip_if_pending: bool = False
+
+
+def split_flags(argument: str, usage: str) -> tuple[AskFlags, str]:
+    """Leading `--ask` / `--skip-if-pending` flags of a Task command -> (flags, the rest). A
+    word that starts with `--` after the first non-flag word is part of the prompt."""
+    ask = skip = False
+    rest = argument.lstrip()
+    while rest.startswith("--"):
+        flag, _, rest = rest.partition(" ")
+        rest = rest.lstrip()
+        if flag in ("--ask", "--ask-before-run"):
+            ask = True
+        elif flag == "--skip-if-pending":
+            skip = True
+        else:
+            raise SlashError(f"unknown option {flag}\nusage: {usage}\n{_ASK_HELP}")
+    return AskFlags(ask, skip), rest
 
 
 _WATCH_USAGE = (
-    "/watch <folder or http(s) URL> <how often: 90s, 5m, 2h, 1d> <what to do>   "
+    f"/watch {_ASK_USAGE} <folder or http(s) URL> <how often: 90s, 5m, 2h, 1d> <what to do>   "
     "e.g. /watch notes 10m summarise what changed"
 )
 
 
 async def _watch(context: SlashContext, argument: str) -> SlashOutcome:
+    flags, argument = split_flags(argument, _WATCH_USAGE)
     words = argument.split(None, 2)
     if len(words) < 3 or not words[2].strip():
         raise SlashError(f"usage: {_WATCH_USAGE}")
@@ -141,9 +174,21 @@ async def _watch(context: SlashContext, argument: str) -> SlashOutcome:
         raise SlashError(f"not a time interval: {every!r}\nusage: {_WATCH_USAGE}")
     client = context.client
     if target.lower().startswith(("http://", "https://")):
-        task = await client.create_watch(prompt.strip(), seconds, url=target)
+        task = await client.create_watch(
+            prompt.strip(),
+            seconds,
+            url=target,
+            ask_before_run=flags.ask_before_run,
+            skip_if_pending=flags.skip_if_pending,
+        )
     else:
-        task = await client.create_watch(prompt.strip(), seconds, folder=target)
+        task = await client.create_watch(
+            prompt.strip(),
+            seconds,
+            folder=target,
+            ask_before_run=flags.ask_before_run,
+            skip_if_pending=flags.skip_if_pending,
+        )
     return SlashOutcome("Created " + format_task(task))
 
 
@@ -161,21 +206,37 @@ def split_schedule(argument: str) -> tuple[str, str]:
 
 
 async def _schedule(context: SlashContext, argument: str) -> SlashOutcome:
+    flags, argument = split_flags(argument, _SCHEDULE_USAGE)
+    if not argument:
+        raise SlashError(f"usage: {_SCHEDULE_USAGE}")
     cron, prompt = split_schedule(argument)
-    task = await context.client.create_schedule(cron, prompt)
+    task = await context.client.create_schedule(
+        cron, prompt, ask_before_run=flags.ask_before_run, skip_if_pending=flags.skip_if_pending
+    )
     return SlashOutcome("Created " + format_task(task))
 
 
 async def _timer(context: SlashContext, argument: str) -> SlashOutcome:
+    flags, argument = split_flags(argument, _TIMER_USAGE)
     when, _, prompt = argument.partition(" ")
     if not prompt.strip():
         raise SlashError(f"usage: {_TIMER_USAGE}")
     seconds = parse_duration(when)
     client = context.client
     task = (
-        await client.create_timer(prompt.strip(), in_seconds=seconds)
+        await client.create_timer(
+            prompt.strip(),
+            in_seconds=seconds,
+            ask_before_run=flags.ask_before_run,
+            skip_if_pending=flags.skip_if_pending,
+        )
         if seconds
-        else await client.create_timer(prompt.strip(), at=when)
+        else await client.create_timer(
+            prompt.strip(),
+            at=when,
+            ask_before_run=flags.ask_before_run,
+            skip_if_pending=flags.skip_if_pending,
+        )
     )
     return SlashOutcome("Created " + format_task(task))
 
@@ -272,9 +333,15 @@ COMMANDS: dict[str, SlashSpec] = {
         "/archive", "Archive this Thread (hide it from the Inbox)", False, _archive
     ),
     "delete": SlashSpec("/delete", "Delete this Thread", False, _delete),
-    "schedule": SlashSpec(_SCHEDULE_USAGE, "Create a recurring Task", True, _schedule),
-    "timer": SlashSpec(_TIMER_USAGE, "Create a one-off Task", True, _timer),
-    "watch": SlashSpec(_WATCH_USAGE, "Watch a folder or URL for changes", True, _watch),
+    "schedule": SlashSpec(
+        _SCHEDULE_USAGE, "Create a recurring Task (--ask: approve each run first)", True, _schedule
+    ),
+    "timer": SlashSpec(
+        _TIMER_USAGE, "Create a one-off Task (--ask: approve the run first)", True, _timer
+    ),
+    "watch": SlashSpec(
+        _WATCH_USAGE, "Watch a folder or URL (--ask: approve each run first)", True, _watch
+    ),
     "list": SlashSpec("/list", "List active Tasks", False, _list),
     "cancel": SlashSpec("/cancel <task id>", "Cancel a Task", True, _cancel),
     "remember": SlashSpec("/remember <fact>", "Save a fact to Memory", True, _remember),

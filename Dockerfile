@@ -30,7 +30,8 @@ ENV PUKUMAHI_HOST=0.0.0.0 \
     PUKUMAHI_PORT=8765 \
     PUKUMAHI_DB=/data/pukumahi.db \
     PUKUMAHI_WORKSPACE=/workspace \
-    PUKUMAHI_AGENT_CONFIG=/config/agent.yaml
+    PUKUMAHI_AGENT_CONFIG=/config/agent.yaml \
+    PUKUMAHI_PERMISSIONS=/config/permissions.yaml
 VOLUME /data
 EXPOSE 8765
 

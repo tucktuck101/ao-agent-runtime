@@ -8,12 +8,13 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from types import TracebackType
 from typing import Any, Self
+from urllib.parse import quote
 
 import aiohttp
 
-from pukumahi.data.storage import ThreadSummary
+from pukumahi.data.storage import Approval, ApprovalAnswer, ThreadSummary
 from pukumahi.events import HELLO, REPLY_DELTA, REPLY_DONE, REPLY_FAILED, TOOL_STARTED, Event
-from pukumahi.wire import SentMessage, ThreadView, summary_from_dict
+from pukumahi.wire import SentMessage, ThreadView, approval_from_dict, summary_from_dict
 
 
 class AgentError(Exception):
@@ -96,6 +97,18 @@ class AgentClient:
     async def ack(self, ids: Sequence[int]) -> None:
         """Confirm Messages out (their `id`s) were received; they stop being replayed."""
         await self._request("POST", "/messages-out/ack", {"ids": list(ids)})
+
+    async def list_approvals(self, thread_id: str | None = None) -> list[Approval]:
+        """Pending Approvals, oldest first (of one Thread, or all)."""
+        path = "/approvals" if thread_id is None else f"/approvals?thread_id={quote(thread_id)}"
+        body = await self._request("GET", path)
+        return [approval_from_dict(raw) for raw in body["approvals"]]
+
+    async def answer_approval(self, approval_id: int, answer: ApprovalAnswer) -> Approval:
+        """Answer a pending Approval: approve `once`, `always` allow (adds a Permission), or
+        `deny` (ends the Run). Raises `AgentError` if it was already answered."""
+        body = await self._request("POST", f"/approvals/{approval_id}/answer", {"answer": answer})
+        return approval_from_dict(body)
 
     @asynccontextmanager
     async def events(self, *, replay: bool = False) -> AsyncIterator[AsyncIterator[Event]]:

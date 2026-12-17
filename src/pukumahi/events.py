@@ -25,6 +25,12 @@ MESSAGE_OUT = "message.out"
 # `in_reply_to` and the model's `call_id`.
 TOOL_STARTED = "tool.started"  # data: call_id, name, arguments
 TOOL_FINISHED = "tool.finished"  # data: call_id, name, text, is_error
+# Approvals (#7): a Run is parked on a question for the person, and the question was answered
+# (or dropped). `data.approval` is the Approval as `wire.approval_to_dict` shows it;
+# `in_reply_to` is its `message_id`, so a `send` waiting for that reply sees them. An Approval
+# is also a Message out of kind `approval` (for the Inbox and its Notification).
+APPROVAL_REQUESTED = "approval.requested"
+APPROVAL_RESOLVED = "approval.resolved"
 HELLO = "hello"  # first event on every stream: the subscription is live
 
 

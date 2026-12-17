@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
 
-from pukumahi.data.storage import OutMessage, StoredMessage, Thread, ThreadSummary
+from pukumahi.data.storage import Approval, OutMessage, StoredMessage, Thread, ThreadSummary
 from pukumahi.events import MESSAGE_OUT, Event
 from pukumahi.harness.messages import message_from_dict, message_to_dict
 
@@ -71,6 +71,42 @@ def summary_from_dict(raw: dict[str, Any]) -> ThreadSummary:
         updated_at=datetime.fromisoformat(raw["updated_at"]),
     )
     return ThreadSummary(thread, raw["unread"], _stored_from_dict(thread.id, raw["last_message"]))
+
+
+def approval_to_dict(approval: Approval) -> dict[str, Any]:
+    return {
+        "id": approval.id,
+        "thread_id": approval.thread_id,
+        "kind": approval.kind,
+        "state": approval.state,
+        "answer": approval.answer,
+        "message_id": approval.message_id,
+        "call_id": approval.call_id,
+        "subject": approval.subject,
+        "created_at": approval.created_at.isoformat(),
+        "answered_at": approval.answered_at.isoformat() if approval.answered_at else None,
+    }
+
+
+def approval_from_dict(raw: dict[str, Any]) -> Approval:
+    return Approval(
+        id=raw["id"],
+        thread_id=raw["thread_id"],
+        kind=raw["kind"],
+        state=raw["state"],
+        answer=raw["answer"],
+        message_id=raw["message_id"],
+        call_id=raw["call_id"],
+        subject=raw["subject"],
+        created_at=datetime.fromisoformat(raw["created_at"]),
+        answered_at=datetime.fromisoformat(raw["answered_at"]) if raw["answered_at"] else None,
+    )
+
+
+def approval_event(type: str, approval: Approval) -> Event:
+    """An approval event: `type` is `APPROVAL_REQUESTED` or `APPROVAL_RESOLVED`."""
+    data = {"in_reply_to": approval.message_id, "approval": approval_to_dict(approval)}
+    return Event(type, approval.thread_id, data)
 
 
 def out_message_event(out: OutMessage) -> Event:

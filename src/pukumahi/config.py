@@ -102,6 +102,7 @@ class Settings:
     provider: str  # "openrouter" or "fake"
     openrouter_api_key: str | None
     agent_config_path: Path  # agent.yaml: name, system prompt, model (live-reloaded)
+    permissions_path: Path  # permissions.yaml: what Tools may do without an Approval
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] | None = None) -> Settings:
@@ -114,4 +115,5 @@ class Settings:
             provider=e.get("PUKUMAHI_PROVIDER", "openrouter"),
             openrouter_api_key=e.get("OPENROUTER_API_KEY"),
             agent_config_path=Path(e.get("PUKUMAHI_AGENT_CONFIG", "agent.yaml")).expanduser(),
+            permissions_path=Path(e.get("PUKUMAHI_PERMISSIONS", "permissions.yaml")).expanduser(),
         )

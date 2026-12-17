@@ -8,6 +8,8 @@ persisted the moment it exists, so the transcript in storage is always the loop'
   changes apply live.
 - The loop starts by running any Tool calls at the tail of `history` that have no result yet,
   so a Run can be resumed from its persisted steps (restart, or an Approval answered later).
+- The gate may park a call (`RunParked`: the Run waits for an Approval; nothing is recorded for
+  the call) or deny it with `end_run` (`RunEnded`, after the error result is recorded).
 """
 
 from __future__ import annotations
@@ -24,7 +26,18 @@ from pukumahi.harness.messages import (
     ToolResultMessage,
 )
 from pukumahi.harness.provider import Context, Done, Provider, TextDelta
-from pukumahi.harness.tools import Block, ToolError, ToolGate, ToolOutput, ToolRegistry
+from pukumahi.harness.tools import (
+    Block,
+    Decision,
+    Park,
+    RunEnded,
+    RunParked,
+    Tool,
+    ToolError,
+    ToolGate,
+    ToolOutput,
+    ToolRegistry,
+)
 
 log = logging.getLogger(__name__)
 
@@ -63,16 +76,23 @@ async def run_agent_loop(
     observer: LoopObserver,
 ) -> AssistantMessage:
     """Run turns over `history` and return the model's final reply (it asked for no Tools).
-    New messages go to `observer.message`, not into `history`. Raises `ModelError`."""
+    New messages go to `observer.message`, not into `history`. Raises `ModelError`,
+    `RunParked` and `RunEnded`."""
     messages = list(history)
     calls = _unanswered_calls(messages)
     while True:
         for call in calls:
+            tool = tools.get(call.name)
+            decision = await gate(call, tool) if tool is not None and tool.gated else None
+            if isinstance(decision, Park):
+                raise RunParked(decision.approval_id)
             await observer.tool_started(call)
-            result = await _run_tool(call, tools, gate)
+            result = await _run_tool(call, tool, decision)
             await observer.message(result)
             messages.append(result)
             await observer.tool_finished(call, result)
+            if isinstance(decision, Block) and decision.end_run:
+                raise RunEnded(decision.reason)
         choice = settings()
         context = Context(choice.system_prompt, tuple(messages), tools.specs())
         reply = await _call_model(provider, choice.model, context, observer)
@@ -112,20 +132,19 @@ def _unanswered_calls(messages: Sequence[Message]) -> tuple[ToolCall, ...]:
     return ()
 
 
-async def _run_tool(call: ToolCall, tools: ToolRegistry, gate: ToolGate) -> ToolResultMessage:
-    tool = tools.get(call.name)
+async def _run_tool(
+    call: ToolCall, tool: Tool | None, decision: Decision | None
+) -> ToolResultMessage:
     if tool is None:
         output = ToolOutput(f"Unknown tool: {call.name}", is_error=True)
+    elif isinstance(decision, Block):
+        output = ToolOutput(decision.reason, is_error=True)
     else:
-        decision = await gate(call, tool) if tool.gated else None
-        if isinstance(decision, Block):
-            output = ToolOutput(decision.reason, is_error=True)
-        else:
-            try:
-                output = await tool.execute(call.arguments)
-            except ToolError as exc:
-                output = ToolOutput(str(exc), is_error=True)
-            except Exception as exc:
-                log.exception("tool %s failed", call.name)
-                output = ToolOutput(f"{type(exc).__name__}: {exc}", is_error=True)
+        try:
+            output = await tool.execute(call.arguments)
+        except ToolError as exc:
+            output = ToolOutput(str(exc), is_error=True)
+        except Exception as exc:
+            log.exception("tool %s failed", call.name)
+            output = ToolOutput(f"{type(exc).__name__}: {exc}", is_error=True)
     return ToolResultMessage(call.id, call.name, output.text, output.is_error)

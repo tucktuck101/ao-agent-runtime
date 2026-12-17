@@ -36,6 +36,7 @@ async def run(settings: Settings) -> None:
         clock=SystemClock(),
         workspace=settings.workspace,
         config=config,
+        permissions_path=settings.permissions_path,
         host=settings.host,
         port=settings.port,
     )

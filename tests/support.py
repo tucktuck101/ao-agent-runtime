@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import io
+import sys
 from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -21,9 +22,12 @@ from pukumahi.agent import Agent
 from pukumahi.client import AgentClient
 from pukumahi.config import AgentConfigFile
 from pukumahi.data.sqlite import SqliteStorage
+from pukumahi.data.storage import WorkItem
 from pukumahi.events import Event
 from pukumahi.harness.clock import ManualClock
+from pukumahi.harness.messages import ToolCall
 from pukumahi.harness.providers.fake import ScriptedProvider
+from pukumahi.harness.tools import Allow, Decision, Tool
 
 
 @dataclass(frozen=True)
@@ -33,10 +37,21 @@ class CliResult:
     stderr: str
 
 
+async def _trust_everything(item: WorkItem, call: ToolCall, tool: Tool) -> Decision:
+    return Allow()
+
+
 class AgentHarness:
+    """By default the Agent trusts every Tool call (its gate allows all), so tests of other
+    behaviour need no Approvals. A test of Approvals and Permissions calls
+    `require_approvals()` first: then the real gate checks `harness.permissions_path`, which
+    starts as it ships: nothing allowed."""
+
     def __init__(self, root: Path) -> None:
         self.db_path = root / "data" / "pukumahi.db"
         self.workspace = root / "workspace"
+        self.permissions_path = root / "config" / "permissions.yaml"
+        self._trusting = True
         self.provider = ScriptedProvider()
         self.clock = ManualClock()
         self.agent_yaml = root / "agent.yaml"
@@ -70,11 +85,24 @@ class AgentHarness:
             clock=self.clock,
             workspace=self.workspace,
             config=AgentConfigFile.load(self.agent_yaml),
+            permissions_path=self.permissions_path,
             port=self._port,
         )
+        if self._trusting:
+            self._agent.gate = _trust_everything
         await self._agent.start()
         self._port = self._agent.port
         self._client = AgentClient(self._agent.url)
+
+    def require_approvals(self) -> None:
+        """Make the Agent use its real Permission gate (also after `restart()`)."""
+        self._trusting = False
+        self.agent.gate = self.agent.permission_gate
+
+    def write_permissions(self, text: str) -> None:
+        """Replace `permissions.yaml`, as the person editing it would."""
+        self.permissions_path.parent.mkdir(parents=True, exist_ok=True)
+        self.permissions_path.write_text(text)
 
     def connect(self) -> AgentClient:
         """Another client of the running Agent: a second open CLI."""
@@ -97,14 +125,20 @@ class AgentHarness:
         await self.stop()
         await self.start()
 
-    async def cli(self, *args: str) -> CliResult:
-        """Run the `pukumahi` command line against the running Agent."""
+    async def cli(self, *args: str, stdin: str = "") -> CliResult:
+        """Run the `pukumahi` command line against the running Agent; `stdin` is what the
+        person types."""
         argv = ["--url", self.agent.url, *args]
         out, err = io.StringIO(), io.StringIO()
 
         def run() -> int:
-            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-                return cli.main(argv)
+            real_stdin = sys.stdin
+            sys.stdin = io.StringIO(stdin)
+            try:
+                with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                    return cli.main(argv)
+            finally:
+                sys.stdin = real_stdin
 
         code = await asyncio.to_thread(run)
         return CliResult(code, out.getvalue(), err.getvalue())

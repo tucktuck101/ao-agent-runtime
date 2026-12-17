@@ -13,11 +13,17 @@ import secrets
 import sqlite3
 from collections.abc import Callable, Sequence
 from contextlib import contextmanager
+from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
 from pukumahi.data.storage import (
+    Approval,
+    ApprovalAnswer,
+    ApprovalNotFound,
+    ApprovalNotPending,
+    ApprovalState,
     OutMessage,
     StoredMessage,
     Thread,
@@ -73,6 +79,23 @@ MIGRATIONS: list[str] = [
     CREATE INDEX messages_out_undelivered ON messages_out(id) WHERE delivered_at IS NULL;
     CREATE INDEX messages_out_by_thread ON messages_out(thread_id, id);
     ALTER TABLE threads ADD COLUMN last_read_out_id INTEGER NOT NULL DEFAULT 0;
+    """,
+    # Approvals (#7). A parked Run has no work item: answering queues an `approval` item.
+    """
+    CREATE TABLE approvals (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        thread_id TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+        kind TEXT NOT NULL,
+        state TEXT NOT NULL CHECK (state IN ('pending', 'approved', 'denied', 'dropped')),
+        answer TEXT,
+        message_id INTEGER NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+        call_id TEXT,
+        subject TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        answered_at TEXT
+    );
+    CREATE INDEX approvals_by_thread ON approvals(thread_id, id);
+    ALTER TABLE work_in ADD COLUMN approval_id INTEGER REFERENCES approvals(id);
     """,
 ]
 
@@ -215,6 +238,109 @@ class SqliteStorage:
 
         await self._run(op)
 
+    # Approvals
+
+    async def create_approval(
+        self,
+        thread_id: str,
+        kind: str,
+        message_id: int,
+        call_id: str | None,
+        subject: dict[str, Any],
+        now: datetime,
+    ) -> Approval:
+        def op(conn: sqlite3.Connection) -> Approval:
+            if conn.execute("SELECT 1 FROM threads WHERE id = ?", (thread_id,)).fetchone() is None:
+                raise ThreadNotFound(thread_id)
+            cursor = conn.execute(
+                "INSERT INTO approvals (thread_id, kind, state, message_id, call_id, subject,"
+                " created_at) VALUES (?, ?, 'pending', ?, ?, ?, ?)",
+                (thread_id, kind, message_id, call_id, json.dumps(subject), _ts(now)),
+            )
+            assert cursor.lastrowid is not None
+            return Approval(
+                id=cursor.lastrowid,
+                thread_id=thread_id,
+                kind=kind,
+                state="pending",
+                answer=None,
+                message_id=message_id,
+                call_id=call_id,
+                subject=subject,
+                created_at=now,
+                answered_at=None,
+            )
+
+        return await self._run(op)
+
+    async def get_approval(self, approval_id: int) -> Approval | None:
+        def op(conn: sqlite3.Connection) -> Approval | None:
+            return _get_approval(conn, approval_id)
+
+        return await self._run(op)
+
+    async def find_tool_approval(
+        self, thread_id: str, message_id: int, call_id: str
+    ) -> Approval | None:
+        def op(conn: sqlite3.Connection) -> Approval | None:
+            row = conn.execute(
+                _APPROVAL_COLUMNS + " WHERE thread_id = ? AND message_id = ? AND kind = 'tool'"
+                " AND call_id = ? ORDER BY id DESC LIMIT 1",
+                (thread_id, message_id, call_id),
+            ).fetchone()
+            return _approval(row) if row else None
+
+        return await self._run(op)
+
+    async def list_approvals(
+        self, thread_id: str | None = None, *, pending_only: bool = True
+    ) -> list[Approval]:
+        def op(conn: sqlite3.Connection) -> list[Approval]:
+            where, args = [], []
+            if thread_id is not None:
+                where.append("thread_id = ?")
+                args.append(thread_id)
+            if pending_only:
+                where.append("state = 'pending'")
+            sql = _APPROVAL_COLUMNS + (" WHERE " + " AND ".join(where) if where else "")
+            rows = conn.execute(sql + " ORDER BY id", args).fetchall()
+            return [_approval(r) for r in rows]
+
+        return await self._run(op)
+
+    async def answer_approval(
+        self, approval_id: int, answer: ApprovalAnswer, now: datetime
+    ) -> Approval:
+        state: ApprovalState = "denied" if answer == "deny" else "approved"
+
+        def op(conn: sqlite3.Connection) -> Approval:
+            with _transaction(conn):
+                approval = _pending_approval(conn, approval_id)
+                conn.execute(
+                    "UPDATE approvals SET state = ?, answer = ?, answered_at = ? WHERE id = ?",
+                    (state, answer, _ts(now), approval_id),
+                )
+                conn.execute(
+                    "INSERT INTO work_in (kind, thread_id, message_id, approval_id, status,"
+                    " created_at, updated_at) VALUES ('approval', ?, ?, ?, 'pending', ?, ?)",
+                    (approval.thread_id, approval.message_id, approval_id, _ts(now), _ts(now)),
+                )
+                return replace(approval, state=state, answer=answer, answered_at=now)
+
+        return await self._run(op)
+
+    async def drop_approval(self, approval_id: int, now: datetime) -> Approval:
+        def op(conn: sqlite3.Connection) -> Approval:
+            with _transaction(conn):
+                approval = _pending_approval(conn, approval_id)
+                conn.execute(
+                    "UPDATE approvals SET state = 'dropped', answered_at = ? WHERE id = ?",
+                    (_ts(now), approval_id),
+                )
+                return replace(approval, state="dropped", answered_at=now)
+
+        return await self._run(op)
+
     # Work in
 
     async def submit_chat(self, thread_id: str | None, text: str, now: datetime) -> StoredMessage:
@@ -241,7 +367,7 @@ class SqliteStorage:
         def op(conn: sqlite3.Connection) -> WorkItem | None:
             with _transaction(conn):
                 row = conn.execute(
-                    "SELECT id, kind, thread_id, message_id, attempts FROM work_in"
+                    "SELECT id, kind, thread_id, message_id, attempts, approval_id FROM work_in"
                     " WHERE status = 'pending' ORDER BY id LIMIT 1"
                 ).fetchone()
                 if row is None:
@@ -257,6 +383,7 @@ class SqliteStorage:
                     thread_id=row[2],
                     message_id=row[3],
                     attempts=row[4] + 1,
+                    approval_id=row[5],
                 )
 
         return await self._run(op)
@@ -308,6 +435,41 @@ def _insert_message(
     conn.execute("UPDATE threads SET updated_at = ? WHERE id = ?", (_ts(now), thread_id))
     assert cursor.lastrowid is not None
     return StoredMessage(id=cursor.lastrowid, thread_id=thread_id, message=message, created_at=now)
+
+
+_APPROVAL_COLUMNS = (
+    "SELECT id, thread_id, kind, state, answer, message_id, call_id, subject, created_at,"
+    " answered_at FROM approvals"
+)
+
+
+def _get_approval(conn: sqlite3.Connection, approval_id: int) -> Approval | None:
+    row = conn.execute(_APPROVAL_COLUMNS + " WHERE id = ?", (approval_id,)).fetchone()
+    return _approval(row) if row else None
+
+
+def _pending_approval(conn: sqlite3.Connection, approval_id: int) -> Approval:
+    approval = _get_approval(conn, approval_id)
+    if approval is None:
+        raise ApprovalNotFound(approval_id)
+    if approval.state != "pending":
+        raise ApprovalNotPending(approval_id, approval.state)
+    return approval
+
+
+def _approval(row: Any) -> Approval:
+    return Approval(
+        id=row[0],
+        thread_id=row[1],
+        kind=row[2],
+        state=row[3],
+        answer=row[4],
+        message_id=row[5],
+        call_id=row[6],
+        subject=json.loads(row[7]),
+        created_at=_dt(row[8]),
+        answered_at=_dt(row[9]) if row[9] else None,
+    )
 
 
 def _thread(row: Any) -> Thread:

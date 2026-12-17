@@ -64,6 +64,26 @@ async def settled_reply(harness: AgentHarness, thread_id: str, count: int = 2) -
 # Asking first
 
 
+async def test_a_message_in_a_thread_waiting_on_a_run_approval_is_refused(
+    harness: AgentHarness,
+) -> None:
+    """Replying would start a Run of the Task's prompt before it was approved, and approving
+    later would run it a second time."""
+    harness.provider.add("the run")
+    await harness.client.create_timer("do Y", in_seconds=60, ask_before_run=True)
+    await pass_time(harness, 60)
+    [thread] = await run_threads(harness)
+
+    with pytest.raises(AgentError, match="waiting for your Approval"):
+        await harness.client.send_message("hello?", thread)
+
+    assert harness.provider.calls == []
+    [approval] = await pending(harness)
+    await harness.client.answer_approval(approval.id, "once")
+    assert await settled_reply(harness, thread) == ["do Y", "the run"]
+    assert len(harness.provider.calls) == 1
+
+
 async def test_a_task_set_to_ask_posts_an_approval_in_the_runs_thread_and_does_not_start(
     harness: AgentHarness,
 ) -> None:

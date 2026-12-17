@@ -92,7 +92,8 @@ ApprovalHandler = Callable[[WorkItem, Approval], Awaitable[None]]
 
 
 class ApprovalPending(Exception):
-    """The Thread is waiting for an Approval; the person must answer it before sending more."""
+    """The Thread's Run is parked on an Approval; a new message would land in the middle of
+    it, so the person must answer the Approval first."""
 
     def __init__(self, thread_id: str, approval_id: int) -> None:
         super().__init__(
@@ -178,11 +179,9 @@ class Agent:
 
     async def send_message(self, thread_id: str | None, text: str) -> StoredMessage:
         """Store the person's message (new Thread if `thread_id` is None) and queue the reply.
-        Raises `ThreadNotFound`, `ApprovalPending`."""
-        if thread_id is not None:
-            for approval in await self.storage.list_approvals(thread_id):
-                if approval.kind == "tool":
-                    raise ApprovalPending(thread_id, approval.id)
+        Raises `ThreadNotFound`, and `ApprovalPending` while the Thread waits for an Approval."""
+        if thread_id is not None and (waiting := await self.storage.list_approvals(thread_id)):
+            raise ApprovalPending(thread_id, waiting[0].id)
         stored = await self.storage.submit_chat(thread_id, text, self.clock.now())
         self._wake.set()
         self.events.publish(Event(MESSAGE_RECEIVED, stored.thread_id, {"message_id": stored.id}))

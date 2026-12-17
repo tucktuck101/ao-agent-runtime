@@ -95,7 +95,7 @@ async def run_agent_loop(
             if isinstance(decision, Block) and decision.end_run:
                 raise RunEnded(decision.reason)
         choice = settings()
-        context = Context(choice.system_prompt, tuple(messages), tools.specs())
+        context = Context(choice.system_prompt, _results_after_their_calls(messages), tools.specs())
         reply = _with_unique_call_ids(
             await _call_model(provider, choice.model, context, observer), messages
         )
@@ -145,16 +145,29 @@ def _fresh_id(used: set[str]) -> str:
 
 
 def _unanswered_calls(messages: Sequence[Message]) -> tuple[ToolCall, ...]:
-    """Tool calls of the last assistant message that no Tool result answers yet."""
-    answered: set[str] = set()
+    """Tool calls of the last assistant message that no Tool result answers yet. The person
+    may have written since that message (while the call waited for an Approval), so what
+    follows it does not matter."""
+    answered = {m.tool_call_id for m in messages if isinstance(m, ToolResultMessage)}
     for message in reversed(messages):
-        if isinstance(message, ToolResultMessage):
-            answered.add(message.tool_call_id)
-        elif isinstance(message, AssistantMessage):
+        if isinstance(message, AssistantMessage):
             return tuple(c for c in message.tool_calls if c.id not in answered)
-        else:
-            break
     return ()
+
+
+def _results_after_their_calls(messages: Sequence[Message]) -> tuple[Message, ...]:
+    """The transcript as the model must see it: each Tool result directly after the assistant
+    message that made the call, even if the person wrote in between (a result is stored when
+    the call finishes, which can be after a later message of the person's)."""
+    results = {m.tool_call_id: m for m in messages if isinstance(m, ToolResultMessage)}
+    ordered: list[Message] = []
+    for message in messages:
+        if isinstance(message, ToolResultMessage):
+            continue
+        ordered.append(message)
+        if isinstance(message, AssistantMessage):
+            ordered.extend(results[c.id] for c in message.tool_calls if c.id in results)
+    return tuple(ordered)
 
 
 async def _run_tool(

@@ -611,8 +611,13 @@ class SqliteStorage:
         def op(conn: sqlite3.Connection) -> WorkItem | None:
             with _transaction(conn):
                 row = conn.execute(
-                    "SELECT id, kind, thread_id, message_id, attempts, approval_id FROM work_in"
+                    "SELECT id, kind, thread_id, message_id, attempts, approval_id FROM work_in w"
                     " WHERE status = 'pending' AND (not_before IS NULL OR not_before <= ?)"
+                    " AND (kind = 'approval' OR NOT EXISTS ("
+                    "  SELECT 1 FROM approvals a WHERE a.thread_id = w.thread_id"
+                    "  AND (a.state = 'pending' OR a.id IN (SELECT approval_id FROM work_in r"
+                    "   WHERE r.thread_id = w.thread_id AND r.kind = 'approval'"
+                    "   AND r.status IN ('pending', 'running')))))"
                     " ORDER BY front DESC, id LIMIT 1",
                     (_ts(now),),
                 ).fetchone()

@@ -12,8 +12,10 @@ import yaml
 from pukumahi.client import AgentError
 from pukumahi.data.storage import Approval, WorkItem
 from pukumahi.harness.events import APPROVAL_REQUESTED, APPROVAL_RESOLVED, MESSAGE_OUT
-from pukumahi.harness.messages import AssistantMessage, TextBlock, ToolResultMessage
+from pukumahi.harness.messages import AssistantMessage, TextBlock, ToolCall, ToolResultMessage
 from pukumahi.harness.providers.fake import CallTool, Fail, Step
+from pukumahi.harness.provider import Context
+from pukumahi.harness.tools import Decision, Tool
 from tests.support import AgentHarness, eventually, take
 
 
@@ -317,6 +319,70 @@ async def test_a_thread_waiting_for_an_approval_does_not_take_new_messages(
 
     with pytest.raises(AgentError, match="waiting for your Approval"):
         await harness.client.send_message("hello?", sent.thread_id)
+
+
+def assert_no_dangling_calls(context: Context) -> None:
+    """What the model is sent must have every Tool call directly followed by its result."""
+    messages = list(context.messages)
+    for index, message in enumerate(messages):
+        if isinstance(message, AssistantMessage) and message.tool_calls:
+            answers = messages[index + 1 : index + 1 + len(message.tool_calls)]
+            assert {m.tool_call_id for m in answers if isinstance(m, ToolResultMessage)} == {
+                c.id for c in message.tool_calls
+            }, messages
+
+
+async def test_a_message_queued_before_the_run_parks_waits_for_the_approval(
+    harness: AgentHarness,
+) -> None:
+    release = asyncio.Event()
+    harness.provider.add(
+        CallTool("bash", {"command": "echo hi"}, id="1", gate=release), "one answer for both"
+    )
+    async with harness.client.send_and_stream("one") as first:
+        await eventually(lambda: len(harness.provider.calls) == 1)  # the model is thinking
+        async with harness.client.send_and_stream("two", first.sent.thread_id) as second:
+            release.set()  # the Run parks now; "two" was accepted before there was an Approval
+            approval = await next_approval(harness)
+            await asyncio.sleep(0.05)
+            assert len(harness.provider.calls) == 1  # "two" did not start a Run of its own
+
+            await harness.client.answer_approval(approval.id, "once")
+            assert (await first.result()).text.endswith("one answer for both")
+            assert (await second.result()).error is None
+
+    assert len(harness.provider.calls) == 2
+    for _, context in harness.provider.calls:
+        assert_no_dangling_calls(context)
+
+
+async def test_a_message_that_arrives_as_the_call_is_asked_about_leaves_no_call_dangling(
+    harness: AgentHarness,
+) -> None:
+    arrived, release = asyncio.Event(), asyncio.Event()
+    permission_gate = harness.agent.gate
+
+    async def slow_gate(item: WorkItem, call: ToolCall, tool: Tool) -> Decision:
+        arrived.set()  # the call is stored in the Thread; there is no Approval yet
+        await release.wait()
+        return await permission_gate(item, call, tool)
+
+    harness.agent.gate = slow_gate
+    harness.provider.add(CallTool("bash", {"command": "echo hi"}, id="1"), "one answer for both")
+    async with harness.client.send_and_stream("one") as first:
+        await arrived.wait()
+        async with harness.client.send_and_stream("two", first.sent.thread_id) as second:
+            release.set()
+            approval = await next_approval(harness)
+            await harness.client.answer_approval(approval.id, "once")
+            assert (await first.result()).text.endswith("one answer for both")
+            assert (await second.result()).error is None
+
+    assert len(harness.provider.calls) == 2
+    for _, context in harness.provider.calls:
+        assert_no_dangling_calls(context)
+    results = await tool_results(harness, first.sent.thread_id)
+    assert [r.text for r in results] == ["hi\n"]
 
 
 # Where the person sees it

@@ -349,7 +349,9 @@ class Storage(Protocol):
         """Take the next pending item that is due and mark it running, or return None.
 
         Order: items put back by `requeue_interrupted` first, then oldest first. An item
-        waiting for a retry (`retry_work`) is skipped until its time has come."""
+        waiting for a retry (`retry_work`) is skipped until its time has come, and so is a
+        `chat` or `run` item of a Thread whose Run waits for an Approval, or is about to continue
+        after one was answered: it goes after that Run."""
         ...
 
     async def complete_work(self, work_id: int, now: datetime) -> None: ...

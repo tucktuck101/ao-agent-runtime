@@ -49,6 +49,7 @@ class CallTool:
     arguments: dict[str, object]
     id: str | None = None
     text: str = ""
+    gate: asyncio.Event | None = None  # wait for it before answering
 
 
 # A script step: a literal reply, a computed reply, or one of the dataclasses above.
@@ -97,6 +98,8 @@ class ScriptedProvider:
             yield Done(AssistantMessage(content=(), stop_reason="error", error=step.error))
             return
         if isinstance(step, CallTool):
+            if step.gate is not None:
+                await step.gate.wait()
             call = ToolCall(
                 id=step.id if step.id is not None else f"call_{len(self.calls)}",
                 name=step.name,

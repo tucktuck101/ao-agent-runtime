@@ -1,6 +1,6 @@
 # Operations specification
 
-Budgets and accounting, migrations and upgrades, identity and secret operations, secret scrubbing, tool declarations, and observability including the run viewer. Terms in **bold** are defined in [GLOSSARY.md](../../GLOSSARY.md). Rationale for contested choices lives in the ADRs and in [the rebuttal ledger](../reviews/rebuttal-ledger.md); [ADR-0015](../adr/0015-load-target-team-tier-external-orchestration.md) sets the load target.
+Budgets and accounting, migrations and upgrades, identity and secret operations, secret scrubbing, tool declarations, and observability including `ao inspect`. Terms in **bold** are defined in [GLOSSARY.md](../../GLOSSARY.md). Rationale for contested choices lives in the ADRs and in [the rebuttal ledger](../reviews/rebuttal-ledger.md); [ADR-0015](../adr/0015-load-target-team-tier-external-orchestration.md) sets the load target.
 
 Nothing here is implemented. Names of tables, endpoints, CLI flags and files are indicative; the owner of each component finalises them in code. External facts were checked against the sources linked in [Sources](#sources); anything not checked is tagged `[INFERENCE]` or `[UNVERIFIED]`.
 
@@ -15,7 +15,7 @@ Nothing here is implemented. Names of tables, endpoints, CLI flags and files are
 | 3 | TLS boundary, secret distribution, credentials, operator principals, the secret inventory |
 | 4 | Secret scrubbing |
 | 5 | Tool declarations |
-| 6 | Observability: spans, metrics, alerts, profiles, the run viewer, Harness readiness |
+| 6 | Observability: spans, metrics, alerts, profiles, `ao inspect`, Harness readiness |
 | 7 | What operations needs from backup, restore and cluster governance (owned by [data-platform.md](data-platform.md)) |
 | 8 | Commands, files and settings |
 
@@ -42,7 +42,7 @@ These belong to other owners. If their final shape differs, only the names here 
 - **Provider limits** are per agent key: each agent's Harness holds its own provider workspace or project key, which gives attribution and per-workspace or per-project limits. Organization-level limits are shared by every agent on the account. There is no platform limiter (§1.8).
 - **Identity** is a per-agent credential exchanged for short-lived tokens. Operators are individual principals with three fixed roles; service credentials never approve (§3).
 - **TLS** is required on every connection that crosses a host boundary. On a single Compose host there is no internal PKI (§3.2).
-- **Telemetry** has two profiles: `metadata` (default) and `reference`. Content is reached through the run viewer, never exported (§6.5, §6.8).
+- **Telemetry** has two profiles: `metadata` (default) and `reference`. Content is reached through `ao inspect`, never exported (§6.5, §6.8).
 - **Migrations** are expand-only with an additive API until the first contract migration (§2).
 
 ## 1. Budgets and accounting
@@ -130,7 +130,7 @@ budget_scopes(
   primary key (scope_kind, scope_id));
 
 attempts(
-  attempt_id uuid primary key,         -- minted by the Harness; also the idempotency key; global, not partitioned
+  attempt_id uuid primary key,         -- minted by the Harness; also the idempotency key; unique across all time
   call_id uuid,                        -- the logical call this attempt belongs to
   attempt_no int,
   purpose text,                        -- run_turn | compaction | evaluator | extraction
@@ -148,7 +148,7 @@ attempts(
   provider_request_id text null, outcome text null);
 ```
 
-`attempts` is one unpartitioned table with the global primary key `attempt_id` (the idempotency key of §1.5 must be unique across all time, which a per-month partition key could not enforce). Retention is by batched delete: a maintenance job rolls attempts older than 90 days into daily totals and deletes rows older than one year in batches (a bounded number of rows per transaction, so no long lock and no large WAL burst) (requirements §6).
+`attempts` is one unpartitioned table with the global primary key `attempt_id` (the idempotency key of §1.5 must be unique across all time). Rows are retained with their Session; v1 has no purge and no rollup.
 
 ### 1.4 Attempt state machine
 
@@ -160,10 +160,9 @@ stateDiagram-v2
     open --> released: Harness proves nothing was sent, or a whitelisted unbilled error
     open --> settled: complete response with usage
     open --> settled_estimated: unknown outcome, owner dead, or timeout
-    settled_estimated --> settled_actual: late response with usage (once)
     released --> [*]
     settled --> [*]
-    settled_actual --> [*]
+    settled_estimated --> [*]
 ```
 
 There is no separate "sent" state. `open` already means "may have been sent": a crash between open and send costs one phantom charge at its worst case.
@@ -175,7 +174,6 @@ There is no separate "sent" state. `open` already means "may have been sent": a 
 | `open` | Complete response with usage | `settled` | Actual cost from usage under the pinned price version |
 | `open` | Request body not fully written (DNS, connect or TLS failure before the first byte flushed), or an HTTP status in the adapter's `unbilled_statuses` (default 400, 401, 403, 404, 413, 422, 429) with a parsed error body, received before any stream event | `released` | 0 |
 | `open` | Anything else: timeout, connection reset after the body was written, 5xx or 529, stream broken mid-way, response without usage, owner incarnation ended | `settled_estimated` | `min(worst_case_nusd, bound from observed partial usage)`, see below |
-| `settled_estimated` | Late response with usage arrives, or recovery reads the provider result | `settled_actual` | Actual; the delta (possibly negative) is applied to the attempt's scope row |
 
 *Partial observation.* If a stream delivered `message_start` (which carries input usage, per the [streaming docs](https://platform.claude.com/docs/en/build-with-claude/streaming)) but broke before the final `message_delta`, the estimated charge is the actual input cost plus the output cost at `max_tokens`, which is at most the worst case. Without any usage observation it is the full worst case. The statuses treated as unbilled are a policy of the adapter, not a provider guarantee `[UNVERIFIED]`.
 
@@ -211,10 +209,9 @@ The row lock lasts only for the transaction; nothing is held while the call is i
 
 Settlement is carried by the data-service operation that already commits the model-call Session entry: `POST /v1/runs/{id}/entries` with a `settle` section (TD-5). The spend row and the Session entry therefore commit together (requirements §6 atomicity). Memory upkeep and embedding calls settle through `POST /v1/budget/attempts/{id}/settle`.
 
-- **Idempotent.** `settle` is a compare-and-set from `open` (or from `settled_estimated` for a late response). A replay after a retry, a crash or recovery returns the stored result.
-- **Precedence of evidence:** actual usage from a response, then the estimate. A lower-precedence result never overwrites a higher one.
+- **Idempotent.** `settle` is a compare-and-set from `open`. A replay after a retry, a crash or recovery returns the stored result.
 - **Charge application.** On settlement the scope row's `spent_nusd` goes up by the charge. `estimated_nusd` goes up for estimated charges and down again on correction.
-- **Unknown stays charged.** An unknown outcome never turns into available money on its own. It is released only by actual usage from a late response.
+- **Unknown stays charged.** An unknown outcome never turns into available money. A response that arrives after the attempt settled as estimated is discarded and changes nothing.
 
 ### 1.7 Retries are Harness-owned
 
@@ -223,7 +220,7 @@ Both official Python SDKs retry by default: `DEFAULT_MAX_RETRIES = 2` in [anthro
 - Each network try is its own attempt (`attempt_no` increments, a new `attempt_id`, a new `open` record). A retry after an unknown attempt opens again while the first stays charged at its worst case.
 - Retry policy per logical call: at most 3 attempts; exponential backoff with jitter.
 - **429.** A 429 is `released` (unbilled whitelist) and does not count against the unknown breaker. The Harness honours `retry-after` with bounded backoff: it waits `retry-after` when that is at most 60 s. A longer value, or a 429 without `retry-after`, fails the call without retry. The provider's spend-cap 429 never carries `retry-after` and is recognised by `error.details.error_code = enforced_spend_limit_reached` ([rate limits](https://platform.claude.com/docs/en/api/rate-limits)); it is counted as `kind="spend_cap"` and alerts (§6.4). When retries are exhausted the Run stops with stop reason `rate_limited`. Per-agent `max_concurrent_runs` bounds the load one agent can send.
-- **Unknown-outcome circuit breaker.** After 3 `settled_estimated` attempts within 5 minutes for the same provider, the Harness stops issuing calls to that provider for 10 minutes, raises `ao_budget_provider_breaker_open`, and parks work that needs the model rather than burning Budget on phantom charges during an outage.
+- **Unknown-outcome circuit breaker.** After 3 `settled_estimated` attempts within 5 minutes for the same provider, the Harness stops issuing calls to that provider for 10 minutes and raises `ao_budget_provider_breaker_open`. Work items that need the model go back to `resumable` with `not_before` set to the end of the pause, rather than burning Budget on phantom charges during an outage; nothing is Parked and no Human request is raised.
 - Compaction, evaluator and extraction calls use the same path and the same limits.
 
 ### 1.8 Provider keys and limits
@@ -240,7 +237,7 @@ With process-incarnation ownership (§0.2) the settlement of dead-owner attempts
 2. In the same transaction, every attempt of every earlier incarnation in `open` becomes `settled_estimated` at its worst case (or at the partial-observation bound, if the Harness recorded one), the scope rows are adjusted and their `open_attempt_id` cleared. A call interrupted by a crash is therefore charged at its worst case during recovery.
 3. A clean shutdown first settles its own attempts, so a clean retire leaves no estimated charges.
 
-No timer and no expiry sweep exist. A stuck-but-alive incarnation keeps its open attempts until a successor registers, which is the same event that fences it. Late responses from the old process are impossible after that, because it is fenced and cannot write; a late *provider* response to a lost connection never reaches anyone, so those charges stay estimated.
+No timer and no expiry sweep exist. A stuck-but-alive incarnation keeps its open attempts until a successor registers, which is the same event that fences it. A response that arrives after takeover is discarded: the old process is fenced and cannot write, and a late *provider* response to a lost connection is never read, so those charges stay estimated.
 
 ### 1.10 Embedding calls
 
@@ -280,7 +277,7 @@ Derived values are arithmetic on the stated ones; anything depending on call lat
 | Spend per agent per day | about $105 `[INFERENCE]` | 10,000 x $0.0105, or 500 x $0.21 |
 | Spend per platform per day | about $2,100 `[INFERENCE]` | 20 x $105 |
 | Session bytes per agent per day | 25 to 250 MB | 500 Runs x the 50 to 500 KB per Run in requirements §2 |
-| Session bytes per platform per year | 0.18 to 1.8 TB | 20 agents x the above x 365; viewer payloads (§6.8) come on top |
+| Session bytes per platform per year | 0.18 to 1.8 TB | 20 agents x the above x 365; request payloads (§6.8) come on top |
 
 **Default `run.max_cost_usd` is $1.00.** A Run stops when its spend reaches the limit, so the limit sits above what a normal Run needs, and the most a Run can be charged is the limit plus one call's worst case. The arithmetic, at the prices of §1.2 and the prompt cap of §1.5:
 
@@ -301,6 +298,14 @@ Other defaults: `run.max_turns: 40` (twice the mean number of calls); `run.max_m
 
 Not in v1, built when an operator asks for a daily cap: an agent-day scope per local day in the agent's time zone, charged atomically with the Run scope; **per-call reservation** (holding a call's worst case against the scope before it starts, with `max_tokens` derived from the remaining Budget), which is what makes a daily cap hard instead of overshooting by a call; day-boundary rules (an attempt keeps the day it opened in); the Memory-upkeep floor with its release time and temporary boost; reconciliation of estimated charges against the provider's usage report (needs an Admin key and the per-agent keys of §1.8; the report aggregates by bucket, model and key, not per request); the restore rule that zeroes the restored day's remaining Budget; and the daily metrics and alerts. v1 carries no `local_day`, no `timezone` and no daily metric.
 
+### 1.14 No-progress guard and schedule suspension
+
+`budgets.no_progress.failed_runs_pause_after` (default 3) counts consecutive Runs of one schedule that end with an Outcome of kind `failed`, whatever the cause. A Run that ends with any other Outcome resets the count; skipped and deferred fires do not change it.
+
+When the count reaches the limit, one data-service transaction suspends the schedule and writes the alert. A suspended schedule fires nothing and queues nothing. The alert is an operator `alert` event (`schedule.suspended`: agent, schedule id, the count, the last failed Work item id and the command `ao schedule resume <id>`) delivered through the agent's `events` callbacks like `AoHumanRequestExpiredDeny` (§6.4), plus `ao_schedule_suspended{schedule}` = 1 and the `AoScheduleSuspended` alert. No Human request is raised: a suspension has no Run and no tool call to resolve.
+
+`ao schedule resume <id>` (role `admin`, audited) clears the suspension and the count. The next fire is the next cron occurrence after the resume; fires that fell due while suspended are not made up.
+
 ## 2. Migrations and upgrades
 
 ### 2.1 Scope
@@ -318,7 +323,7 @@ In Compose, the migration job is a service with `depends_on: { postgres: { condi
 
 ### 2.3 Migration files and the compatibility check
 
-TD-4's forward-only runner stays. Every migration is an engine migration; the data service never executes Application code, and an Application keeps structured data in the per-agent document store ([data-platform.md §7](data-platform.md#7-application-document-store)). Each file declares in a header the service versions that need it:
+TD-4's forward-only runner stays. Every migration is an engine migration; the data service never executes Application code, and there are no Application migrations (a per-agent document store is Later, [data-platform.md §7](data-platform.md#7-application-document-store-later)). Each file declares in a header the service versions that need it:
 
 ```sql
 -- ao:transactional: true         -- false only when statements cannot run in a transaction block
@@ -345,11 +350,11 @@ TD-4's forward-only runner stays. Every migration is an engine migration; the da
 
 Roll back by redeploying the previous images (Harness first, then service, the reverse of the upgrade). The schema stays expanded and the old binaries run on it, so a rollback never needs a restore.
 
-**Later**, built when the first migration needs it: contract migrations (drops, renames, `NOT NULL`) with their gates (backfill complete, a declared rollback floor, a recent backup); online steps with per-partition `CREATE INDEX CONCURRENTLY` and repair of interrupted builds; and a client-version table with a deprecation window.
+**Later**, built when the first migration needs it: contract migrations (drops, renames, `NOT NULL`) with their gates (backfill complete, a declared rollback floor, a recent backup); online steps with `CREATE INDEX CONCURRENTLY` and repair of interrupted builds; and a client-version table with a deprecation window.
 
-### 2.5 Partitions ahead
+### 2.5 Session tables are unpartitioned
 
-`session_entries` is range-partitioned by month with no default partition. A maintenance job pre-creates the next two months' partitions (create the table with a `CHECK` equal to the bound, attach it, drop the redundant check, as the [partitioning docs](https://www.postgresql.org/docs/18/ddl-partitioning.html) recommend, to avoid a long scan under `ACCESS EXCLUSIVE`). `ao_session_partitions_ahead_months < 1` alerts; an insert with no partition fails loudly and the Run stops with `error`.
+In v1 `session_entries` and the other Session tables are ordinary unpartitioned tables. Each agent has its own database, so one table grows by 25 to 250 MB a day, 9 to 90 GB a year `[INFERENCE]` (§1.12); the byte quotas and `AoVolumeFreeLow` watch it ([data-platform.md §2.4](data-platform.md)). Partitioning is built when a measured table needs it.
 
 ### 2.6 Planned outage window and the incarnation model
 
@@ -484,12 +489,12 @@ operator_events(id, at, principal_id null, credential_id null, auth_method text,
 
 The credential registry, the principal tables and `operator_events` are platform-level tables in `ao_control` (data-platform.md §4.2).
 
-1. **Individuals only.** `ao operator add --name … --role …` creates one principal per person. Shared and group principals do not exist. Every approval, denial, redaction, deletion, erasure, tool declaration, secret operation and view records `principal_id`, `auth_method` and the session. Operator tokens come from `ao login` and last 8 hours, which is also the viewer's browser-session limit; the 15-minute access tokens of §3.6 are issued within them. Principals and roles are created and changed with `ao operator add|disable|grant`, which need `admin`; a non-admin token cannot change roles ([orchestration-and-operators.md §8.1](orchestration-and-operators.md#81-principals-and-tokens) owns the commands and token handling). SSO (OIDC login against an identity provider) is Later.
-2. **Three fixed roles:** `viewer`, `approver`, `admin` ([orchestration-and-operators.md §8.2](orchestration-and-operators.md#82-rights-and-roles) lists the rights of each). There are no custom roles and no parameterised rights. `viewer` covers the run viewer (§6.8) and status. Erasure requires `admin`, and the platform-level rights listed in data-platform.md belong to `admin`. Each grant carries an `agent_scope`; a principal outside an agent's scope receives 404 for it.
-3. **Service credentials can never approve.** This is enforced in code, not configuration. Human-only capabilities are issued only on `operator` tokens. Creating a service credential with a human-only right is rejected, and a request with a service or runtime token on a human-only route returns 403 `principal_required` and is audited. No administrator setting changes this. Service credentials cannot approve, deny, answer, redact, delete, erase, register a callback, declare tools, administer secrets, or use the viewer.
-4. **Approvals are by people.** In v1 approve and answer are `operator`-token routes used only through `ao approve` and `ao answer`; the viewer is read-only (§6.8). There is no relay and no third-party approval path. The orchestrator receives a `human_request.opened` event, delivered like other events, and tells the person; the event carries the request ID and the `ao approve <id>` or `ao answer <id>` command (the viewer link is added once the viewer ships, M7), and the person reads and decides with the CLI, authenticating at the data service as themselves; the request is rendered from the stored Session entry ([orchestration-and-operators.md §9](orchestration-and-operators.md#9-human-requests-approval-and-question)). "Always allow" is a direct `admin` call. A web approval page with its own login and CSRF design is Later.
+1. **Individuals only.** `ao operator add --name … --role …` creates one principal per person. Shared and group principals do not exist. Every approval, denial, redaction, deletion, erasure, tool declaration, secret operation and view records `principal_id`, `auth_method` and the session. Operator tokens come from `ao login` and last 8 hours; the 15-minute access tokens of §3.6 are issued within them. Principals and roles are created and changed with `ao operator add|disable|grant`, which need `admin`; a non-admin token cannot change roles ([orchestration-and-operators.md §8.1](orchestration-and-operators.md#81-principals-and-tokens) owns the commands and token handling). SSO (OIDC login against an identity provider) is Later.
+2. **Three fixed roles:** `viewer`, `approver`, `admin` ([orchestration-and-operators.md §8.2](orchestration-and-operators.md#82-rights-and-roles) lists the rights of each). There are no custom roles and no parameterised rights. `viewer` covers `ao inspect` (§6.8) and status. Erasure requires `admin`, and the platform-level rights listed in data-platform.md belong to `admin`. Each grant carries an `agent_scope`; a principal outside an agent's scope receives 404 for it.
+3. **Service credentials can never approve.** This is enforced in code, not configuration. Human-only capabilities are issued only on `operator` tokens. Creating a service credential with a human-only right is rejected, and a request with a service or runtime token on a human-only route returns 403 `principal_required` and is audited. No administrator setting changes this. Service credentials cannot approve, deny, answer, redact, delete, erase, register a callback, declare tools, administer secrets, or use `ao inspect`.
+4. **Approvals are by people.** In v1 approve and answer are `operator`-token routes used only through `ao approve` and `ao answer`; `ao inspect` is read-only (§6.8). There is no relay and no third-party approval path. The orchestrator receives a `human_request.opened` event, delivered like other events, and tells the person; the event carries the request ID and the `ao approve <id>` or `ao answer <id>` command, and the person reads and decides with the CLI, authenticating at the data service as themselves; the request is rendered from the stored Session entry ([orchestration-and-operators.md §9](orchestration-and-operators.md#9-human-requests-approval-and-question)). "Always allow" is a direct `admin` call. A web viewer with an approval page, login and CSRF design is Later.
 5. **Lifecycle.** A principal is `active` or `disabled`. Disabling takes effect on the next request (the data service keeps the same in-memory table as §3.6) and ends its sessions. Offboarding is: disable, then review `operator_events`. Service credentials follow the §3.6 states, are created by an admin, and are rotated at least every 90 days.
-6. **Audit.** Every principal action, denial included, is an append-only `operator_events` row (not hash-chained; only the security ledger outside the databases is, [data-platform.md §5](data-platform.md)). Viewer reads are audited before they are served (§6.8).
+6. **Audit.** Every principal action, denial included, is an append-only `operator_events` row (not hash-chained; only the security ledger outside the databases is, [data-platform.md §5](data-platform.md)). `ao inspect` reads are audited before they are served (§6.8).
 7. **Orchestrator credentials.** One `service` credential per integration with the smallest scope; separate credentials for intake and for result retrieval, so a routing credential cannot do both. A `service` credential has a fixed trust ceiling of `external`: one agent's Result reaches the next as ordinary external content ([orchestration-and-operators.md §6](orchestration-and-operators.md)), and nothing an orchestrator carries can raise trust.
 
 ### 3.7 Secret inventory (what `ao deploy` creates and who holds it)
@@ -590,7 +595,7 @@ Effect classes model integrity only, and a tool whose arguments leave the host i
 
 ### 5.1 Scope
 
-Declarations are the operator-owned input of the Harness's tool policy. This section defines the record, the hash that binds it to a tool definition, what happens to undeclared or changed tools, and the approval-storm breaker. Whether an effect asks for approval is decided at the sink by the destination allowlist and `auto_effects`, not by the Run's exposure ([trust-and-egress.md §2](trust-and-egress.md)).
+Declarations are the operator-owned input of the Harness's tool policy. This section defines the record, the hash that binds it to a tool definition, what happens to undeclared or changed tools, and the approval-storm breaker. Whether an effect asks for approval is decided at the sink by the destination allowlist and `auto_effects` ([trust-and-egress.md §2](trust-and-egress.md)).
 
 ### 5.2 Declaration record
 
@@ -602,7 +607,6 @@ tools:
     definition_hash: "sha256:…"      # §5.3
     effect_class: read               # read | workspace | memory | external | destructive
     egress: true                     # arguments leave the host
-    result_trust: external           # trust of the result: the operator sets it per tool
     declared_by: alice
     declared_at: 2026-12-15T10:02:11Z
 ```
@@ -627,7 +631,7 @@ At Harness start the Harness registers its tools and computes hashes. For each t
 
 ### 5.5 Undeclared tools
 
-A tool must be declared to be offered to the model. An undeclared tool is always withheld: the model never sees it, so it can create no Human request, and there is no setting that offers it. An effect needs a canonical operation that the broker can derive from the declaration, so an undeclared tool has nothing an approval could bind ([trust-and-egress.md §2](trust-and-egress.md)).
+A tool must be declared to be offered to the model. An undeclared tool is always withheld: the model never sees it, so it can create no Human request, and there is no setting that offers it. An egress effect needs a canonical operation that the broker can derive from the declaration, so an undeclared tool has nothing an approval could bind ([trust-and-egress.md §2](trust-and-egress.md)).
 
 ### 5.6 Changing a declaration
 
@@ -643,11 +647,11 @@ The limits on parked and pending requests per source belong to the Human-in-the-
 
 ## 6. Observability operations
 
-Two telemetry profiles exist, `metadata` (default) and `reference`. This section defines what they emit, the span model, the metrics, the alert rules, the absence-based alerts, the export limits, the run viewer and Harness readiness.
+Two telemetry profiles exist, `metadata` (default) and `reference`. This section defines what they emit, the span model, the metrics, the alert rules, the absence-based alerts, the export limits, `ao inspect` and Harness readiness.
 
 ### 6.1 Scope
 
-Telemetry never carries content. An operator who needs to see what a model received or returned uses the run viewer (§6.8) or `ao inspect`, under principal authentication and inside the deletion, grant and backup boundary. Long-parking Runs are split into per-segment spans with links (§6.2); absence alerts come from last-seen records in the data service (§6.4).
+Telemetry never carries content. An operator who needs to see what a model received or returned uses `ao inspect` (§6.8), under principal authentication and inside the deletion, grant and backup boundary. Spans carry inspect references for that. Long-parking Runs are split into per-segment spans with links (§6.2); absence alerts come from last-seen records in the data service (§6.4).
 
 ### 6.2 Spans
 
@@ -662,11 +666,11 @@ A Run can park for days. The Python SDK exports a span when it ends ([span lifet
 | Span | Emitter | Interval | Key attributes (`metadata` profile) |
 |---|---|---|---|
 | `ao.trigger.intake` | Data service | Request to response | `ao.trigger.source`, `ao.trust.level`, `ao.intake.result`, `ao.work_item.id` |
-| `ao.run.segment` | Harness | Claim or resume to park, complete or drain | `ao.run.id`, `ao.work_item.id`, `ao.session.id` (opaque UUID), `ao.segment.index`, `ao.segment.kind` (`initial`, `resumed_answer`, `resumed_recovery`), `ao.segment.end_reason`, `ao.config.version`, `ao.queue.wait_ms` |
+| `ao.run.segment` | Harness | Claim or resume to park, complete or drain | `ao.run.id`, `ao.work_item.id`, `ao.session.id` (opaque UUID), `ao.segment.index`, `ao.segment.kind` (`initial`, `resumed_answer`, `resumed_recovery`), `ao.segment.end_reason`, `ao.config.version`, `ao.queue.wait_ms`, `ao.inspect.ref` |
 | `ao.run.turn` | Harness | One turn | `ao.turn.index`, `ao.stop_reason` |
-| `chat {model}` / `embeddings {model}` (GenAI) | Harness | Per attempt | `gen_ai.operation.name`, `gen_ai.request.model`, `gen_ai.response.model`, `gen_ai.usage.*`, `ao.attempt.id`, `ao.attempt.state`, `ao.budget.charged_usd`, `ao.cache.read_tokens`, `ao.cache.write_tokens` |
+| `chat {model}` / `embeddings {model}` (GenAI) | Harness | Per attempt | `gen_ai.operation.name`, `gen_ai.request.model`, `gen_ai.response.model`, `gen_ai.usage.*`, `ao.attempt.id`, `ao.attempt.state`, `ao.budget.charged_usd`, `ao.cache.read_tokens`, `ao.cache.write_tokens`, `ao.inspect.ref` |
 | `execute_tool {tool}` | Harness | Per call | `gen_ai.tool.name`, `ao.effect_class`, `ao.egress`, `ao.approval.id`, `ao.journal.status`, `ao.scrubbed` |
-| `ao.human_request` | Data service | Created to resolved | `ao.human_request.kind`, `ao.human_request.result`, `ao.human_request.wait_ms`, `ao.approver.principal` (opaque id) |
+| `ao.human_request` | Data service | Created to resolved | `ao.human_request.kind`, `ao.human_request.result`, `ao.human_request.wait_ms`, `ao.approver.principal` (opaque id), `ao.inspect.ref` |
 | `ao.compaction`, `ao.memory.job`, `ao.schedule.fire`, `ao.outbox.delivery` | Harness, data service or broker | Per occurrence | kind (for a delivery: `result`, `event`, `erasure`), source, result |
 
 `ao.session.id` is the Session's UUID, **never the thread key**: a keyed thread's key can be an email address or a user id, which is personal data.
@@ -681,7 +685,7 @@ Every metric this specification defines is named `ao_…` in Prometheus form; th
 | `ao_work_item_queue_age_seconds` | gauge | `priority` | data | Age of the oldest queued item, excluding items behind a parked thread |
 | `ao_work_item_wait_seconds` | histogram | `source`, `priority` | data | Accepted to claimed. Buckets 1 s, 5 s, 30 s, 2 min, 10 min, 1 h, 6 h, 24 h |
 | `ao_intake_total` | counter | `source`, `result` accepted, duplicate, rate_limited, rejected_full | data | Intake decisions; an overloaded intake answers 429 and nothing accepted is later dropped |
-| `ao_runs_total` | counter | `outcome`, `stop_reason`, `trust` | harness | Finished Runs |
+| `ao_runs_total` | counter | `outcome`, `stop_reason`, `trust` | harness | Finished Runs; `trust` is the Trigger's trust level |
 | `ao_run_duration_seconds` | histogram | `outcome` | harness | Active time, excluding parked time |
 | `ao_run_slots` | gauge | `state` used, total | harness | `max_concurrent_runs` use |
 | `ao_parked_runs`, `ao_parked_oldest_age_seconds` | gauge | | data | Parked Runs |
@@ -692,6 +696,7 @@ Every metric this specification defines is named `ao_…` in Prometheus form; th
 | `ao_tool_calls_total` | counter | `tool`, `effect_class`, `result` | harness | Calls |
 | `ao_tool_call_duration_seconds` | histogram | `tool` | harness | Duration |
 | `ao_approvals_pending` | gauge | | data | Open approval requests |
+| `ao_approval_notice_oldest_undelivered_age_seconds` | gauge | | data | Age of the oldest open approval whose `human_request.opened` delivery is not `delivered`, or that has no `events` callback to deliver to; 0 when there is none |
 | `ao_budget_charged_usd_total` | counter | `purpose` | data | Charged spend, estimated charges included |
 | `ao_budget_estimated_usd_total` | counter | `purpose` | data | Portion charged as estimated (unknown outcomes) |
 | `ao_budget_attempts_total` | counter | `purpose`, `state` | data | Attempts by terminal state |
@@ -701,8 +706,8 @@ Every metric this specification defines is named `ao_…` in Prometheus form; th
 | `ao_provider_429_total` | counter | `provider`, `kind` rate, spend_cap | harness | Provider 429 responses (§1.7) |
 | `ao_price_table_age_seconds` | gauge | | data | Since `valid_as_of` |
 | `ao_agent_database_state` | gauge | `agent`, `state` ok, schema_incompatible, unavailable | data | §2.8 |
-| `ao_viewer_views_total` | counter | `result` ok, denied, not_found, rate_limited, audit_failed | data | Viewer requests (§6.8) |
-| `ao_viewer_integrity_mismatch_total` | counter | | data | Reconstructed request differs from the recorded hash without a redaction to explain it |
+| `ao_inspect_requests_total` | counter | `result` ok, denied, not_found, rate_limited, audit_failed | data | `ao inspect` requests (§6.8) |
+| `ao_inspect_integrity_mismatch_total` | counter | | data | Reconstructed request differs from the recorded hash without a redaction to explain it |
 | `gen_ai.client.operation.duration` | histogram, s | GenAI attributes | harness | The standard GenAI client metric ([metrics conventions](https://github.com/open-telemetry/semantic-conventions-genai/blob/main/docs/gen-ai/gen-ai-metrics.md)) |
 | `ao_model_tokens_total` | counter | `type` input, output, cache_read, cache_write | harness | Token usage by type |
 | `ao_memory_backlog_jobs`, `ao_memory_backlog_oldest_age_seconds` | gauge | `kind` | data | §6.4 |
@@ -712,13 +717,13 @@ Every metric this specification defines is named `ao_…` in Prometheus form; th
 | `ao_component_last_seen_age_seconds` | gauge | `component` harness, scheduler, maintenance_worker, delivery | data | **Computed at scrape time from the database clock** (§6.4) |
 | `ao_agent_desired_running` | gauge | | data | 1 unless an operator stopped the agent |
 | `ao_schedule_overdue_seconds` | gauge | `schedule` | data | `max(0, now - next_fire_at)` for unclaimed due schedules |
-| `ao_schedule_missed_total`, `ao_schedule_paused` | counter, gauge | `schedule`, `policy` | data | Missed-run policy applications |
+| `ao_schedule_missed_total` | counter | `schedule`, `policy` | data | Missed-run policy applications |
+| `ao_schedule_suspended` | gauge | `schedule` | data | 1 while the schedule is suspended by the no-progress guard (§1.14) |
 | `ao_outbox_pending`, `ao_outbox_oldest_age_seconds` | gauge | `kind` result, event, erasure | data | Delivery outbox |
 | `ao_deliveries_total` | counter | `kind`, `result` | broker | Deliveries |
 | `ao_data_requests_total`, `ao_data_request_duration_seconds` | counter, histogram | `route`, `status` | data | API |
 | `ao_db_pool_in_use`, `ao_db_up` | gauge | | data | Database health |
 | `ao_schema_version` | gauge | | data | §2.3 |
-| `ao_session_partitions_ahead_months` | gauge | | data | §2.5 |
 | `ao_volume_free_ratio`, `ao_db_bytes`, `ao_blob_bytes` | gauge | `volume`, `kind` | data | Space (workspace and blobs measured by the data service and the Harness) |
 | `ao_tls_certificate_not_after_timestamp_seconds` | gauge | `role`, `subject` | all | §3.5 |
 | `ao_auth_denied_total` | counter | `reason` | data | §3.6 |
@@ -759,6 +764,9 @@ groups:
     expr: ao_schedule_overdue_seconds > 300
     for: 5m
     labels: { severity: warning }
+  - alert: AoScheduleSuspended
+    expr: ao_schedule_suspended == 1
+    labels: { severity: warning }
 - name: ao-work
   rules:
   - alert: AoQueueAgeHigh
@@ -769,8 +777,8 @@ groups:
     expr: ao_agent_database_state{state!="ok"} == 1
     for: 5m
     labels: { severity: critical }
-  - alert: AoViewerAuditFailure
-    expr: increase(ao_viewer_views_total{result="audit_failed"}[10m]) > 0
+  - alert: AoInspectAuditFailure
+    expr: increase(ao_inspect_requests_total{result="audit_failed"}[10m]) > 0
     labels: { severity: critical }
   - alert: AoJournalUnknownStale
     expr: ao_journal_unknown_oldest_age_seconds > 3600
@@ -782,6 +790,10 @@ groups:
     expr: ao_parked_runs / ao_parked_runs_limit > 0.8
     for: 10m
     labels: { severity: warning }
+  - alert: AoApprovalNoticeUndelivered        # an open approval nobody has been told about
+    expr: ao_approval_notice_oldest_undelivered_age_seconds > 300
+    for: 5m
+    labels: { severity: critical }
 - name: ao-budget
   rules:
   - alert: AoProviderSpendCap
@@ -811,9 +823,6 @@ groups:
   - alert: AoTlsCaExpiring
     expr: (ao_tls_certificate_not_after_timestamp_seconds{role="trust_anchor"} - time()) < 180 * 86400
     labels: { severity: warning }
-  - alert: AoPartitionsAheadLow
-    expr: ao_session_partitions_ahead_months < 1
-    labels: { severity: critical }
   - alert: AoVolumeFreeLow
     expr: ao_volume_free_ratio < 0.15
     for: 10m
@@ -826,7 +835,7 @@ groups:
     labels: { severity: warning }
 ```
 
-`AoHumanRequestExpiredDeny` is paired with an **alert event, not only a metric**: the data service, in the same transaction that applies the expiry deny, writes an operator-alert `event` delivery to the agent's `events` callbacks in the outbox (the parked Run's tool call is denied and the Run continues on the denial).
+The rendered rules are the **primary operator path**. The `events` callbacks are a second path and share the fate of their receiver (an alert that n8n is down would go to n8n), so no condition depends on them alone. `AoHumanRequestExpiredDeny` and `AoScheduleSuspended` are each paired with an **alert event, not only a metric**: the data service, in the same transaction that applies the expiry deny or the suspension, writes an operator-alert `event` delivery to the agent's `events` callbacks in the outbox (an expired approval's parked tool call is denied and the Run continues on the denial; the suspension is §1.14). `AoApprovalNoticeUndelivered` fires when an open approval's `human_request.opened` event has not been delivered, including when the agent has no `events` callback at all. `ao deploy` warns when an agent declares any tool that can ask for approval (an Effect class other than `read`, or `egress: true`) and has no `events` callback.
 
 **Memory backlog.** The backlog is pending extraction and embedding jobs. The data service tracks `backlog_over_threshold_since` (set when `pending_jobs > threshold` or the oldest job is older than `max_age`; cleared when both are below), and `ao_memory_backlog_over_threshold_seconds` is exported. The alert fires when it exceeds 24 hours; `/status` shows `memory: degraded`. Nothing spends automatically and jobs are never dropped (nothing is deleted automatically, ADR-0015). Job order is extraction first, then embedding and backfill. A job whose attempt is refused by its `job` scope (§1.1) stays pending and counts in the backlog.
 
@@ -835,8 +844,8 @@ groups:
 | | `metadata` (default) | `reference` |
 |---|---|---|
 | Chosen how | Any deployment that does not choose, and any unrecognised value | `telemetry.profile: reference` in `agent.yaml` |
-| Spans | Attribute allowlist (§6.2): identifiers, enumerations, counts, durations, costs, and `ao.viewer.path` (§6.8). No prompts, completions, tool arguments or results, file paths, URLs, error text | `metadata` plus `ao.entry.seq` for each request and response entry and `ao.journal.key` for tool calls (the Session id is already carried, §6.2) |
-| Content in spans | None | None; content is **fetched** through the viewer or `ao inspect` (§6.8), under principal authentication, grants, redaction and deletion |
+| Spans | Attribute allowlist (§6.2): identifiers, enumerations, counts, durations, costs, and `ao.inspect.ref`. No prompts, completions, tool arguments or results, file paths, URLs, error text | `metadata` plus `ao.entry.seq` for each request and response entry and `ao.journal.key` for tool calls (the Session id is already carried, §6.2) |
+| Content in spans | None | None; content is **fetched** through `ao inspect` (§6.8), under principal authentication, grants, redaction and deletion |
 | Deletion and erasure | Nothing to erase | Referenced entries follow erasure; an erased entry renders as erased |
 
 Neither profile exports content, so there is no telemetry exclusion from erasure and no content-bearing endpoint to account for.
@@ -868,15 +877,15 @@ The worst-case batch is checked against the receivers: gRPC's default maximum re
 - Document, per deployment: who can query it, where it persists data, retention, whether it is backed up, and which other systems receive from it.
 - A collector on another host is reached over TLS with an operator-configured CA (§3.2).
 
-### 6.8 Run viewer
+### 6.8 Inspecting Runs
 
-**What it is.** `GET /viewer/runs/{run_id}` on the platform data service: a read-only page (HTML, or JSON with `?format=json`) that shows, for every model call of a Run, exactly what was sent to the provider and what came back. It works in every telemetry profile and exports nothing: the content stays inside the deletion, grant and backup boundary, which is why `reference` plus the viewer is the way to get visibility. `ao inspect` is the CLI over the same operator API (`GET /v1/operator/inspect/…`), for scripts; it needs a principal login.
+**What it is.** `ao inspect <ref>` is the CLI over the operator API (`GET /v1/operator/inspect/…`): a read-only view that shows, for every model call of a Run, exactly what was sent to the provider and what came back. `<ref>` is a Run ID or a Human request ID (a request ID resolves to its Run and shows the request's stored view). Output is text, or JSON with `--json`. It works in every telemetry profile and exports nothing: the content stays inside the deletion, grant and backup boundary, which is why `reference` plus `ao inspect` is the way to get visibility. It needs a principal login. A web viewer is Later, with the approval page.
 
 **What is stored so that "exactly" is true.**
 
 ```sql
 attempt_payloads(attempt_id uuid primary key references attempts,
-  request_manifest jsonb,        -- ordered segment references and parameters (below)
+  request_manifest jsonb,        -- the complete ordered references and parameters (below)
   request_sha256 bytea,          -- hash of the canonical request body that was handed to the SDK
   request_bytes bigint,
   response_blob_sha256 bytea null,   -- assembled provider message; the Session response entry references the same blob
@@ -886,24 +895,24 @@ attempt_payloads(attempt_id uuid primary key references attempts,
   adapter_version text, render_version text);
 ```
 
-- **Request.** The canonical request is the adapter's request object (model, system prompt, tool definitions, messages, `max_tokens` as sent, thinking settings, cache-control markers) serialised with JCS ([RFC 8785](https://www.rfc-editor.org/rfc/rfc8785.html)); `request_sha256` is its hash. The content was already scrubbed at ingestion and on model output (§4.2), so the viewer shows what the model saw, not raw known secrets.
-- **Manifest, not copies.** `request_manifest` lists segments by reference to Session entries (entry id plus how the Context policy rendered it: as is, tool result cleared, compaction summary) and to blobs, plus the parameters. Consecutive calls of a Run share a prefix, so a manifest is stored as a delta (`base_attempt_id`, `keep_prefix`, appended segments), with a full manifest at the start of a Run and after each compaction or Context reset, and at least every 20 attempts. The viewer renders from the entries, so an **erased or redacted entry shows as erased** and the page never holds a second copy of content that erasure must chase. After rendering, the viewer re-hashes the reconstructed request: a mismatch explained by redacted or erased entries is displayed as such; any other mismatch increments `ao_viewer_integrity_mismatch_total` and is shown as an integrity warning. A blob that a restore reported missing renders as missing (data-platform.md §5).
+- **Request.** The canonical request is the adapter's request object (model, system prompt, tool definitions, messages, `max_tokens` as sent, thinking settings, cache-control markers) serialised with JCS ([RFC 8785](https://www.rfc-editor.org/rfc/rfc8785.html)); `request_sha256` is its hash. The content was already scrubbed at ingestion and on model output (§4.2), so `ao inspect` shows what the model saw, not raw known secrets.
+- **Manifest, not copies.** `request_manifest` is the complete ordered list of references for that attempt: Session entries (entry id plus how the Context policy rendered it: as is, tool result cleared, compaction summary) and blobs, plus the parameters. There are no deltas and no base attempts; each attempt stands alone. `ao inspect` renders from the entries, so an **erased or redacted entry shows as erased** and the payload row never holds a second copy of content that erasure must chase. After rendering, it re-hashes the reconstructed request: a mismatch explained by redacted or erased entries is shown as such; any other mismatch increments `ao_inspect_integrity_mismatch_total` and is shown as an integrity warning. A blob that a restore reported missing renders as missing (data-platform.md §5).
 - **Response.** The assembled provider message (content blocks including thinking blocks as returned), stop reason, usage and request id. Raw server-sent events are not kept. A failed or unknown attempt has a request and its state but no response.
-- **Size** `[INFERENCE]`: new bytes per call are the response, the appended segments (the Session's own growth) and a manifest delta of about 0.3 to 1 KB, so manifests cost about 3 to 10 MB a day per agent at 10,000 calls. The load test measures it. Retention follows the Session; deleting a Session deletes its payload rows and releases the blobs for garbage collection. Payload rows and the blobs they reference are covered by the backup of [data-platform.md §5](data-platform.md) and counted in the per-agent byte quotas ([data-platform.md §2.4](data-platform.md)).
+- **Size** `[INFERENCE]`: new bytes per call are the response, the appended segments (the Session's own growth) and one manifest of about 40 references at about 40 bytes each, 1.6 KB, so manifests cost about 16 MB a day per agent at 10,000 calls. The load test measures it. Retention follows the Session; deleting a Session deletes its payload rows and releases the blobs for garbage collection. Payload rows and the blobs they reference are covered by the backup of [data-platform.md §5](data-platform.md) and counted in the per-agent byte quotas ([data-platform.md §2.4](data-platform.md)).
 
-**The page.** Run header (agent, Work item, Trigger source, trust level, Outcome, config version, Budget used, segments). Then per segment and turn, per attempt: state (`open`, `settled`, `settled_estimated`, `settled_actual`, `released`), model requested and served, price version, `max_tokens` sent, thinking settings, latency, usage by type, charged amount and whether it is estimated, stop reason, provider request id. The request is shown as the messages new since the previous call, with an expander for the full request; the response blocks follow; tool calls link to their journal entries and approval records. Parked periods appear as gaps between segments with the Human request linked.
+**The output.** Run header (agent, Work item, Trigger source, Trigger trust level, Outcome, config version, Budget used, segments). Then per segment and turn, per attempt: state (`open`, `settled`, `settled_estimated`, `released`), model requested and served, price version, `max_tokens` sent, thinking settings, latency, usage by type, charged amount and whether it is estimated, stop reason, provider request id. The request is shown as the messages new since the previous call, and `--full-request` prints the whole request; the response blocks follow; tool calls name their journal entries and approval records. Parked periods appear as gaps between segments with the Human request named. `--attempt <attempt_id>` shows one call.
 
-**Authentication and authorisation.** A principal token (§3.6a) with role `viewer` or above whose `agent_scope` includes the Run's agent. Agent and service credentials get 403 `principal_required`. A Run outside the principal's scope, or one that does not exist, gets 404, so existence is not disclosed. The browser session cookie is `HttpOnly; Secure; SameSite=Strict`; tokens are never accepted in a query string. The route is served only on the operator API listener ([data-platform.md §3](data-platform.md)), never on one the Harness can reach. The run directory that maps `run_id` to an agent is platform-level state in `ao_control`; `?agent=` is the fallback when it is absent.
+**Authentication and authorisation.** A principal token (§3.6a) with role `viewer` or above whose `agent_scope` includes the Run's agent. Agent and service credentials get 403 `principal_required`. A Run outside the principal's scope, or one that does not exist, gets 404, so existence is not disclosed. The route is served only on the operator API listener ([data-platform.md §3](data-platform.md)), never on one the Harness can reach. The run directory that maps `run_id` to an agent is platform-level state in `ao_control`; `--agent` is the fallback when it is absent.
 
-**Audit.** Every request is appended to `operator_events` **before** any content is returned; if the append fails, the response is 503 and nothing is shown (`result = audit_failed`). Fields: time, principal, `auth_method`, session id, agent, `run_id`, `attempt_id` when given, the parts viewed (page, request, response, download), bytes returned, source address, a hash of the user agent, and the result (`ok`, `denied`, `not_found`, `rate_limited`). Denied requests are audited too. Per principal: at most 60 page views and 20 full-payload downloads a minute. `ao audit viewer --principal … --since …` lists views; an unusual volume is a review item, not a metric label (principals are not metric labels).
+**Audit.** Every request is appended to `operator_events` **before** any content is returned; if the append fails, the response is 503 and nothing is shown (`result = audit_failed`). Fields: time, principal, `auth_method`, session id, agent, `run_id`, `attempt_id` when given, the parts read (request, response, full), bytes returned, source address, and the result (`ok`, `denied`, `not_found`, `rate_limited`). Denied requests are audited too. Per principal: at most 60 requests a minute, 20 of them full-payload reads. `ao audit inspect --principal … --since …` lists reads; an unusual volume is a review item, not a metric label (principals are not metric labels).
 
-**Rendering is hostile-content safe.** Run content is attacker-influenced and operators read it. The page is server-rendered with no scripts and uses `<details>` for expanders. Content is HTML-escaped and shown as text; it is never interpreted as Markdown or HTML, links in it are not made clickable, and nothing in it is fetched. Headers: `Content-Security-Policy: default-src 'none'; style-src 'self'; img-src 'none'; frame-ancestors 'none'`, `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, `Cache-Control: no-store`. Limits: a page is at most 2 MiB, one message is rendered up to 64 KiB with a download link for the rest, and downloads are attachments of type `application/json`.
+**Terminal-safe output.** Run content is attacker-influenced and operators read it. Text output replaces control characters other than newline and tab, escape sequences included, with visible escapes; nothing in content is interpreted or fetched. JSON output escapes them as JSON does. Text output cuts one message at 64 KiB with a note, and `--full` prints it whole.
 
-**Link from traces.** Every span in the set of §6.2 that belongs to a model call or a segment carries `ao.viewer.path = /viewer/runs/{run_id}?attempt={attempt_id}` (segment spans carry the path without `attempt`), and the resource carries `ao.viewer.base_url` from `telemetry.viewer_base_url`. A path and identifiers are not content, so they are on the allowlist of both profiles. Run ids are random UUIDs and knowing one grants nothing without authentication. Trace backends that support configurable links from attributes (for example Grafana data links) can make it clickable `[UNVERIFIED]`.
+**References from traces and events.** `ao.inspect.ref` on a segment or model-call span is the Run ID (a model-call span also carries `ao.attempt.id`, so `ao inspect <run_id> --attempt <attempt_id>` opens that call); on an `ao.human_request` span it is the request ID. The `human_request.opened` event carries the request ID, which `ao inspect` also accepts. References are identifiers, not content, so they are on the allowlist of both profiles. Run IDs and request IDs are random UUIDs, and knowing one grants nothing without authentication.
 
-**Non-goals.** The viewer edits nothing, replays nothing and approves nothing: in v1 it is read-only, and approvals and answers are made only with `ao approve` and `ao answer` ([§3.6a](#36a-operator-principals-and-service-credentials)). Once the viewer ships (M7) the `human_request.opened` event also links to the viewer page so the person can read the request and the Run before deciding; until then the event carries the request ID and the `ao approve <id>` / `ao answer <id>` command; a web approval page with login and CSRF design is Later. There is no cross-Run search; that is `search_sessions` and Memory.
+**Non-goals.** `ao inspect` edits nothing, replays nothing and approves nothing: approvals and answers are made only with `ao approve` and `ao answer` ([§3.6a](#36a-operator-principals-and-service-credentials)). There is no cross-Run search; that is `search_sessions` and Memory. A web viewer, with the web approval page and its login and CSRF design, is Later.
 
-**Tests.** Audit failure returns 503 and shows nothing; a service token gets 403 and an out-of-scope principal 404; an HTML or script payload in a tool result is inert; a redacted entry renders as erased and does not raise the integrity counter; an altered stored segment raises it; trace links work under the `metadata` profile.
+**Tests.** Audit failure returns 503 and prints nothing; a service token gets 403 and an out-of-scope principal 404; an escape sequence in a tool result is printed inert; a redacted entry renders as erased and does not raise the integrity counter; an altered stored segment raises it; every `ao.inspect.ref` in a `metadata`-profile span resolves.
 
 ### 6.9 Harness health and readiness
 
@@ -936,9 +945,10 @@ Owned by [data-platform.md](data-platform.md) (§5 backup and restore, §2 resou
 | `ao secret rotate`, `ao secret revoke` | Credentials | 3 |
 | `ao tools diff` | Field diff between a declared and a registered tool definition | 5 |
 | `ao scrub test` | Check rules against a sample, per mode | 4 |
-| `ao inspect` | CLI over the viewer's operator API (§6.8); needs a principal login | 6 |
+| `ao inspect` | Read-only view of a Run's model calls, by Run ID or Human request ID (§6.8); needs a principal login | 6 |
 | `ao operator add`, `ao operator disable`, `ao operator grant` | Operator principals; each needs `admin` ([orchestration-and-operators.md §8.1](orchestration-and-operators.md#81-principals-and-tokens)) | 3 |
-| `ao audit viewer` | List viewer reads by principal and time | 6 |
+| `ao audit inspect` | List `ao inspect` reads by principal and time | 6 |
+| `ao schedule resume <id>` | Resume a schedule suspended by the no-progress guard; role `admin` | 1.14 |
 | `ao-harness health` | Compose healthcheck: read the local state file, exit 0 or 1 | 6.9 |
 
 ### 8.2 `agent.yaml` additions (starting shape)
@@ -960,14 +970,13 @@ lifecycle: { outage_window: 15m }             # shutdown timeout: execution.md
 telemetry:
   profile: metadata                           # metadata | reference
   endpoint: https://otel.internal:4317
-  viewer_base_url: https://ao.example.internal   # base for ao.viewer.path links (§6.8)
   sample_ratio: 1.0
 scrub: { entropy: off }                       # off | keyed_only
 ```
 
 ### 8.3 Roadmap placement
 
-[docs/roadmap.md](../roadmap.md) places the work. This specification assumes the following exists when the first Compose stack runs (M1): the `ao deploy` core (secrets, database provisioning, `migrate`, price-table loading), attempt records and per-Run charging at settlement with the stop rule, `attempt_payloads` manifests (stored from the start; the viewer page itself can follow), the `metadata` profile, scrubbing P1 to P3, `schema_migrations` headers, and `ao-harness health`. Tool declarations belong with M4. Operations hardening (M7): the run viewer, the `reference` profile, rotation commands, alert rules and the rollout tests of §2.10.
+[docs/roadmap.md](../roadmap.md) places the work. This specification assumes the following exists when the first Compose stack runs (M1): the `ao deploy` core (secrets, database provisioning, `migrate`, price-table loading), attempt records and per-Run charging at settlement with the stop rule, `attempt_payloads` manifests (stored from the start; `ao inspect` can follow), the `metadata` profile, scrubbing P1 to P3, `schema_migrations` headers, and `ao-harness health`. Tool declarations belong with M4. Operations hardening (M7): `ao inspect`, the `reference` profile, rotation commands, alert rules and the rollout tests of §2.10.
 
 ## 9. Unverified items
 
@@ -979,7 +988,6 @@ For the M0.5 spike or implementation, each with the milestone that resolves it:
 | Whether a replaced bind-mounted single secret file is visible to a running container (per-agent secrets never rely on it) | §3.3 | M7 (rotation tests) |
 | Whether a mounted secrets directory shows new and replaced files to a running shared service, and whether adding an agent recreates nothing (extends P24 of [data-platform.md](data-platform.md)) | §3.3 | M1 |
 | Statements verified against PostgreSQL 18 hold on 19 | §2.9 | M0.5 (major-version choice) |
-| Clickable trace links in the chosen backend | §6.8 | M7 |
 | Which providers' APIs reveal a key's workspace or project, so `ao deploy` can refuse two agents on one | §1.8 | M1 (provider adapter tests) |
 
 ## 10. Open
@@ -991,4 +999,4 @@ For the M0.5 spike or implementation, each with the milestone that resolves it:
 
 ## Sources
 
-PostgreSQL 18 documentation: [Table partitioning](https://www.postgresql.org/docs/18/ddl-partitioning.html), [ALTER TABLE](https://www.postgresql.org/docs/18/sql-altertable.html), [client settings (`lock_timeout`)](https://www.postgresql.org/docs/18/runtime-config-client.html), [SSL setup](https://www.postgresql.org/docs/18/ssl-tcp.html). Others: [pgvector README](https://github.com/pgvector/pgvector), [Compose secrets](https://docs.docker.com/compose/how-tos/use-secrets/), [Compose specification](https://github.com/compose-spec/compose-spec/blob/main/spec.md), [Anthropic pricing](https://platform.claude.com/docs/en/about-claude/pricing), [Anthropic rate limits](https://platform.claude.com/docs/en/api/rate-limits), [extended thinking](https://platform.claude.com/docs/en/build-with-claude/extended-thinking), [token counting](https://platform.claude.com/docs/en/build-with-claude/token-counting), [streaming](https://platform.claude.com/docs/en/build-with-claude/streaming), [Usage and Cost API](https://platform.claude.com/docs/en/manage-claude/usage-cost-api), [anthropic-sdk-python constants](https://github.com/anthropics/anthropic-sdk-python/blob/main/src/anthropic/_constants.py), [openai-python constants](https://github.com/openai/openai-python/blob/main/src/openai/_constants.py), [OpenAI chat completions](https://platform.openai.com/docs/api-reference/chat/create), [OpenAI reasoning guide](https://platform.openai.com/docs/guides/reasoning.md), [OpenTelemetry trace API](https://opentelemetry.io/docs/specs/otel/trace/api/), [SDK environment variables](https://github.com/open-telemetry/opentelemetry-specification/blob/main/specification/configuration/sdk-environment-variables.md), [Prometheus compatibility](https://github.com/open-telemetry/opentelemetry-specification/blob/main/specification/compatibility/prometheus_and_openmetrics.md), [GenAI spans](https://github.com/open-telemetry/semantic-conventions-genai/blob/main/docs/gen-ai/gen-ai-spans.md), [GenAI metrics](https://github.com/open-telemetry/semantic-conventions-genai/blob/main/docs/gen-ai/gen-ai-metrics.md), [collector gRPC settings](https://github.com/open-telemetry/opentelemetry-collector/blob/main/config/configgrpc/README.md), [collector HTTP settings](https://github.com/open-telemetry/opentelemetry-collector/blob/main/config/confighttp/README.md), [grpc-go `MaxRecvMsgSize`](https://pkg.go.dev/google.golang.org/grpc#MaxRecvMsgSize), [Prometheus functions](https://prometheus.io/docs/prometheus/latest/querying/functions/), [Prometheus alerting rules](https://prometheus.io/docs/prometheus/latest/configuration/alerting_rules/), [RFC 8785](https://www.rfc-editor.org/rfc/rfc8785.html), [GitHub token formats](https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/about-authentication-to-github), [detect-secrets hex entropy plugin](https://github.com/Yelp/detect-secrets/blob/master/detect_secrets/plugins/high_entropy_strings.py).
+PostgreSQL 18 documentation: [ALTER TABLE](https://www.postgresql.org/docs/18/sql-altertable.html), [client settings (`lock_timeout`)](https://www.postgresql.org/docs/18/runtime-config-client.html), [SSL setup](https://www.postgresql.org/docs/18/ssl-tcp.html). Others: [pgvector README](https://github.com/pgvector/pgvector), [Compose secrets](https://docs.docker.com/compose/how-tos/use-secrets/), [Compose specification](https://github.com/compose-spec/compose-spec/blob/main/spec.md), [Anthropic pricing](https://platform.claude.com/docs/en/about-claude/pricing), [Anthropic rate limits](https://platform.claude.com/docs/en/api/rate-limits), [extended thinking](https://platform.claude.com/docs/en/build-with-claude/extended-thinking), [token counting](https://platform.claude.com/docs/en/build-with-claude/token-counting), [streaming](https://platform.claude.com/docs/en/build-with-claude/streaming), [Usage and Cost API](https://platform.claude.com/docs/en/manage-claude/usage-cost-api), [anthropic-sdk-python constants](https://github.com/anthropics/anthropic-sdk-python/blob/main/src/anthropic/_constants.py), [openai-python constants](https://github.com/openai/openai-python/blob/main/src/openai/_constants.py), [OpenAI chat completions](https://platform.openai.com/docs/api-reference/chat/create), [OpenAI reasoning guide](https://platform.openai.com/docs/guides/reasoning.md), [OpenTelemetry trace API](https://opentelemetry.io/docs/specs/otel/trace/api/), [SDK environment variables](https://github.com/open-telemetry/opentelemetry-specification/blob/main/specification/configuration/sdk-environment-variables.md), [Prometheus compatibility](https://github.com/open-telemetry/opentelemetry-specification/blob/main/specification/compatibility/prometheus_and_openmetrics.md), [GenAI spans](https://github.com/open-telemetry/semantic-conventions-genai/blob/main/docs/gen-ai/gen-ai-spans.md), [GenAI metrics](https://github.com/open-telemetry/semantic-conventions-genai/blob/main/docs/gen-ai/gen-ai-metrics.md), [collector gRPC settings](https://github.com/open-telemetry/opentelemetry-collector/blob/main/config/configgrpc/README.md), [collector HTTP settings](https://github.com/open-telemetry/opentelemetry-collector/blob/main/config/confighttp/README.md), [grpc-go `MaxRecvMsgSize`](https://pkg.go.dev/google.golang.org/grpc#MaxRecvMsgSize), [Prometheus functions](https://prometheus.io/docs/prometheus/latest/querying/functions/), [Prometheus alerting rules](https://prometheus.io/docs/prometheus/latest/configuration/alerting_rules/), [RFC 8785](https://www.rfc-editor.org/rfc/rfc8785.html), [GitHub token formats](https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/about-authentication-to-github), [detect-secrets hex entropy plugin](https://github.com/Yelp/detect-secrets/blob/master/detect_secrets/plugins/high_entropy_strings.py).

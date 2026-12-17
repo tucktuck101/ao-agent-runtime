@@ -347,3 +347,63 @@ All accepted as recommended.
   - Secrets loaded from a directory (FB5-05).
   - Milestone retags (FB5-20).
   - The residue list (FB5-21).
+
+# Round 6
+
+Reviews: [codex-critique-6.md](codex-critique-6.md) (CX6-01..09, CX6-S1..S3) and [fable-critique-6.md](fable-critique-6.md) (FB6-01..20, FB6-S01..S12).
+
+| Reviewer | Critical | Major | Minor | Simplify-High |
+|---|---|---|---|---|
+| Codex | 0 | 5 | 4 | 0 |
+| Fable | 0 | 2 | 18 | 0 |
+
+No finding was rebutted. Six of the seven Majors are in the round-5 erasure procedure (which agents it reaches, and the unreviewed delta purge) or in restore and import edges. The seventh, cross-platform import, was closed by removing the feature.
+
+## Maintainer decisions (round 6)
+
+All accepted as recommended.
+
+| # | Source | Decision |
+|---|---|---|
+| 1 | FB6-S01 | **No per-Run Exposure:** everything a Run writes is `external`; `operator` items come only from the operator surface |
+| 2 | FB6-S02 | **Import restores the same agent on the same platform only;** no `--as`, no cross-platform bundles |
+| 3 | FB6-S03 | **No HTML viewer in v1;** `ao inspect` over the audited API |
+| 4 | FB6-S04 | **Document store to Later** |
+| 5 | FB6-S05 | **No question addressees;** any approver or admin answers |
+| 6 | FB6-S06 | **No `declared_trust` or `part_trust`;** the credential ceiling is the stamp |
+| 7 | FB6-S12 (FB5-S11) | **No coalescing:** a reused correlation ID with a different fingerprint gets 409 |
+
+## Technical resolutions
+
+- **Simplifications:**
+  - Session tables unpartitioned (CX6-S1).
+  - Full request manifests (CX6-S2, FB6-S10).
+  - No cursor mint at upgrade (FB6-S07).
+  - No `volume.delete` slot task (FB6-S08).
+  - No late-response path (FB6-S09).
+  - Tablespace quotas moved to Later (FB6-S11).
+  - No attempts purge (CX6-08).
+- **Erasure:**
+  - Areas reset on every agent (CX6-01).
+  - The delta pass runs on every agent from a platform-wide cutoff (CX6-02, FB6-02).
+  - Delta hits are revoked under the hold but purged only after confirmation (FB6-01).
+  - The hold clears at the last purge batch (FB6-05).
+  - The fence is applied per purge batch (FB6-10).
+  - Span masking (FB6-09).
+  - Staged read IDs for Extension tools (FB6-08).
+  - Separate `erased_input` and `erasure_hold` reasons, plus `effects_unknown` (FB6-11).
+  - One table-by-table inventory (FB6-19).
+  - Opaque principal IDs in audit records (CX6-06).
+- **Restore:**
+  - The runner resets its controller state when it sees a new generation (CX6-03).
+  - Restore tasks run on any slot that is not Bound (CX6-04, FB6-04).
+  - Claims are refused in recovery mode (FB6-03).
+  - Stash blobs are deleted at restore (FB6-07).
+  - Ledger replay applies the latest state per key (FB6-06).
+- **Other:**
+  - Extended lock order (FB6-12).
+  - Degraded semantic search still serves queries (CX6-07).
+  - Schedule suspension raises an operator alert (CX6-09, FB6-14).
+  - Alerting is the primary operator path (FB6-15).
+  - `git_push` gains a `cwd` argument (FB6-17).
+  - Missing schemas added (FB6-20).

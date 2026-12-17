@@ -15,7 +15,7 @@ The first real use of the template is a Software Factory: several agents, each o
 - **The first team-tier targets: 5,000 Runs and 100,000 model calls a day, 50 Triggers a second, 1M active Facts, a data service per agent.** Superseded by the round-2 capacity and topology decisions above.
 - **A shared provider rate limiter with per-agent buckets and fair queueing.** Dropped: per-agent provider keys with provider-side limits give attribution and per-workspace limits without limiter classes, buckets or a virtual clock to build and test.
 - **Reserving a call's worst-case cost before it starts.** Dropped: each call is charged when it settles with its Session entry, a call interrupted by a crash is charged at its worst case during recovery, and the overshoot is bounded by one call. Reservation returns with a daily cap (Later).
-- **Archiving Session partitions older than 6 months to object storage, with thaw.** Deferred to Later: at this load data stays hot.
+- **Archiving Session data older than 6 months to object storage, with thaw.** Deferred to Later: at this load data stays hot.
 - **Agent-to-agent handoffs or a publish-subscribe bus inside the template.** Rejected: workflow orchestration is a non-goal, and external orchestrators already do it.
 - **One shared database for all agents, kept apart by row-level security.** Rejected: multi-tenancy machinery and one failure domain.
 - **A fully separate data layer per agent.** Rejected: N Postgres servers to operate.

@@ -15,7 +15,7 @@ Decisions this document relies on that are taken elsewhere are listed in [§0.2]
 4. [Identity routed by one service](#4-identity-routed-by-one-service)
 5. [Backup and restore](#5-backup-and-restore)
 6. [Erasure inside the platform](#6-erasure-inside-the-platform)
-7. [Application document store](#7-application-document-store)
+7. [Application document store (Later)](#7-application-document-store-later)
 8. [Acceptance tests and verification plan](#8-acceptance-tests-and-verification-plan)
 9. [External facts relied on](#9-external-facts-relied-on)
 10. [Interfaces required from other designs](#10-interfaces-required-from-other-designs)
@@ -36,8 +36,7 @@ Decisions this document relies on that are taken elsewhere are listed in [§0.2]
 | Intake | Triggers come only from the orchestrator (through the data service's intake listener) and from `ao run`; Slack, GitHub and email are the orchestrator's business. Per-credential trust ceilings apply |
 | Delivery | Outbound deliveries run as a separately scheduled module in the broker process |
 | Transport | Identity by token exchange. No internal certificate authority on a single-host Compose deployment; TLS on every connection that crosses a host boundary ([§4.7](#47-transport-security)) |
-| Erasure | Complete inside the platform: every agent's database and blobs, found by the subject index and a complete scan across every agent, operator-reviewed first with no hold; then, on the agents where the subject was found, a short hold cancels their Runs, a delta rescan runs, and every area copy is reset through slot tasks; control-plane personal data of an operator subject is pseudonymised |
-| Document store | Applications get a scoped per-agent document store instead of server-side plugins |
+| Erasure | Complete inside the platform: every agent's database and blobs, found by the subject index and a complete scan across every agent, operator-reviewed first with no hold; then the affected agents are held briefly, a delta pass runs on every agent (an agent with a delta hit joins the affected set), delta hits are revoked under the hold and purged only after a post-hold confirmation, and every area copy of every agent is reset through slot tasks; control-plane personal data of an operator subject is pseudonymised |
 | Capacity | Per agent: up to 500 Runs a day, 10k model calls a day, 4 concurrent Runs, bursts of 10 Triggers a second; up to 20 agents per platform |
 | Broker | The credential broker and the egress proxy are one component, the **broker** ([trust-and-egress.md §5](trust-and-egress.md#5-the-egress-broker)); this document places it ([§1](#1-topology)) |
 
@@ -45,7 +44,7 @@ Decisions this document relies on that are taken elsewhere are listed in [§0.2]
 
 | Decision | Where it lives | Used here |
 |---|---|---|
-| Trust is stamped at intake and capped by a **ceiling** per credential; a Run carries an **Exposure**; gating is at sinks | [trust-and-egress.md §1, §2, §4](trust-and-egress.md#1-provenance-model) | §3.4, §4.3 |
+| Trust is stamped at intake from a **ceiling** per credential; everything a Run writes is `external`; gating is at sinks | [trust-and-egress.md §1, §2, §4](trust-and-egress.md#1-provenance-model) | §3.4, §4.3 |
 | Trust across agents: orchestrator (`service`) credentials have a fixed ceiling of `external`; one agent's Result reaches the next as ordinary external content; intake reads no other agent's database | [trust-and-egress.md §4](trust-and-egress.md#4-trust-across-agents), [orchestration-and-operators.md §6](orchestration-and-operators.md#6-trust-across-agents) | §3.4 |
 | One broker is the only network route of tool runners, with a tunnel listener for Harnesses | [trust-and-egress.md §5](trust-and-egress.md#5-the-egress-broker) | §1.1, §1.3, §3.1 |
 | The orchestrator contract (correlation IDs, one Result each, Standard Webhooks, lookup, artefact reads under bearer auth) and the operator principal model | [orchestration-and-operators.md](orchestration-and-operators.md) | §3, §4 |
@@ -56,12 +55,12 @@ Decisions this document relies on that are taken elsewhere are listed in [§0.2]
 | Term | Meaning |
 |---|---|
 | **Platform** | The shared Data layer deployment: `data-service`, `broker`, `postgres`, the ledger volume and the backup target. Per-agent Harnesses and tool-runner slots are not part of it. It is owned by a platform operator, not by any agent repository |
-| **Control database** | `ao_control`, a database in the same Postgres. Holds the agent registry (with each agent's cursor generation), agent networks, credentials, principals, quotas, heavy-job slots, slot tasks and the slot-volume inventory, and the recorded timeline and Postgres major (`platform_state`). Holds no agent content; its personal data is the principals' display names and contact fields and the source addresses in its audit tables ([§6.1](#61-reach)) |
-| **Agent database** | `agent_<id>`: everything one agent persists (Sessions, Work items, journal, Memory, outbox, document store). No `agent_id` column |
+| **Control database** | `ao_control`, a database in the same Postgres. Holds the agent registry (with each agent's cursor generation), agent networks, credentials, principals, quotas, heavy-job slots, slot tasks and the slot-volume inventory, and the platform ID, the recorded timeline and the Postgres major (`platform_state`), and the grants tables ([§4.8](#48-the-runtime-half-of-grantsyaml-and-the-grants-tables)). Holds no agent content; its personal data is the principals' display names and contact fields and the governed `source` address in its event tables ([§4.2](#42-principals-and-credentials), [§6.1](#61-reach)) |
+| **Agent database** | `agent_<id>`: everything one agent persists (Sessions, Work items, journal, Memory, outbox). No `agent_id` column |
 | **Ledger** | The append-only, hash-chained record of erasures and security events, outside the databases, that survives a restore (§5.4) |
 | **Recovery mode** | The fail-closed state an agent is in after a restore or import until an operator opens it (§5.6) |
-| **Cursor generation** | An opaque random token per agent (128 bits, base32) kept in `ao_control.agents`. A new one is minted when a restore is detected, on every per-agent import and by the major-upgrade procedure ([§5.3](#53-restore-procedure-fleet-to-a-point-in-time), [§5.7](#57-restoring-one-agent-logical-export-and-import), [§5.10](#510-postgres-major-upgrade)). Results and their cursors carry it; a cursor of any other generation is stale (`409 cursor_generation_stale`, [orchestration-and-operators.md §4.6](orchestration-and-operators.md#46-replay-lookup-and-reconciliation)). Restore *detection* is separate and internal: the Postgres timeline, read after a forced `CHECKPOINT`, is compared with the one in `platform_state` ([§5.6](#56-recovery-mode-fail-closed-per-agent)); no client sees it |
-| **Slot task** | A desired-state row in `ao_control` for one tool-runner slot's volumes (`area.reset`, `scratch.wipe`, `volume.delete`), executed and acknowledged by the Harness or the `ao` command ([§1.8](#18-slot-tasks-and-the-volume-inventory)) |
+| **Cursor generation** | An opaque random token per agent (128 bits, base32) kept in `ao_control.agents`. A new one is minted when a restore is detected and on every per-agent import ([§5.3](#53-restore-procedure-fleet-to-a-point-in-time), [§5.7](#57-restoring-one-agent-logical-export-and-import)); a Postgres major upgrade moves no data back in time and keeps it ([§5.10](#510-postgres-major-upgrade)). Results and their cursors carry it; a cursor of any other generation is stale (`409 cursor_generation_stale`, [orchestration-and-operators.md §4.6](orchestration-and-operators.md#46-replay-lookup-and-reconciliation)). Restore *detection* is separate and internal: the Postgres timeline, read after a forced `CHECKPOINT`, is compared with the one in `platform_state` ([§5.6](#56-recovery-mode-fail-closed-per-agent)); no client sees it |
+| **Slot task** | A desired-state row in `ao_control` for one tool-runner slot's volumes (`area.reset`, `scratch.wipe`), executed and acknowledged by the Harness ([§1.8](#18-slot-tasks-and-the-volume-inventory)) |
 
 ### 0.4 Capacity this design is sized for
 
@@ -160,17 +159,17 @@ Invariants: (1) `data-service` has no route to the internet (it never calls a mo
 Per agent `A` (idempotent, each step recorded in `ao_control.agents.provision_state`):
 
 1. **Roles.** `agent_A_owner` (DDL; used by the migration job over a direct connection, never by the data service), `agent_A` (runtime role, `LOGIN`, data rights only, no DDL, no `CREATE`), `agent_A_ro` (optional, read-only operator tooling). Passwords are 256-bit random, stored as SCRAM secrets.
-2. **Database.** `CREATE DATABASE agent_A OWNER agent_A_owner CONNECTION LIMIT n` (optionally `TABLESPACE`, [§2.4](#24-byte-quotas-what-postgres-can-and-cannot-enforce)); then `REVOKE ALL ON DATABASE agent_A FROM PUBLIC` and `GRANT CONNECT` to `agent_A`, `agent_A_owner` and, if any, `agent_A_ro` only. Extensions are created by `ao_admin`.
+2. **Database.** `CREATE DATABASE agent_A OWNER agent_A_owner CONNECTION LIMIT n`; then `REVOKE ALL ON DATABASE agent_A FROM PUBLIC` and `GRANT CONNECT` to `agent_A`, `agent_A_owner` and, if any, `agent_A_ro` only. Extensions are created by `ao_admin`.
 3. **Role defaults.** `ALTER ROLE agent_A SET statement_timeout`, `idle_in_transaction_session_timeout`, `lock_timeout`, `search_path`, `temp_file_limit` ([ALTER ROLE](https://www.postgresql.org/docs/18/sql-alterrole.html)).
 4. **Migrations.** `ao-data migrate` as `agent_A_owner`, direct connection, one database (operations §2).
 5. **Platform meta.** A singleton `platform_meta(agent_id, db_uuid)` in the agent database; the same pair in `ao_control.agents`. Used by the routing assertion ([§4.5](#45-routing-never-crosses-databases-how-it-is-enforced)).
 6. **Registry.** A row in `ao_control.agents` (`db_name`, `db_uuid`, `pool_max`, quotas, `grants_version`, `state='active'`).
 7. **Networks and volumes.** Creates and attaches the agent's external networks and records them in `ao_control.agent_networks` ([§1.3](#13-networks-and-who-may-reach-what)); records every slot volume in `ao_control.slot_volumes` ([§1.8](#18-slot-tasks-and-the-volume-inventory)).
-8. **Credentials and grants.** Issues the runtime credential ([§3.1](#31-credential-kinds-and-listeners)), loads the operator-owned `grants.yaml` into `agent_grants` (versioned) together with the agent's service credentials and callbacks ([orchestration-and-operators.md §8.3](orchestration-and-operators.md#83-grantsyaml)), and records the egress config and tool declarations in the registry ([trust-and-egress.md §2.3](trust-and-egress.md#23-the-allowlist-format)); the broker fetches them through the internal API ([§3.1](#31-credential-kinds-and-listeners)). The agent's own provider key is delivered to its Harness as a Docker secret ([operations.md §3.7](operations.md)). The runtime cannot write any of them.
+8. **Credentials and grants.** Issues the runtime credential ([§3.1](#31-credential-kinds-and-listeners)), loads the operator-owned `grants.yaml` into `agent_grants` and `ingress_grants` (versioned, [§4.8](#48-the-runtime-half-of-grantsyaml-and-the-grants-tables)) together with the agent's service credentials and callbacks ([orchestration-and-operators.md §8.3](orchestration-and-operators.md#83-grantsyaml)), and records the egress config and tool declarations in the registry ([trust-and-egress.md §2.3](trust-and-egress.md#23-the-allowlist-format)); the broker fetches them through the internal API ([§3.1](#31-credential-kinds-and-listeners)). The agent's own provider key is delivered to its Harness as a Docker secret ([operations.md §3.7](operations.md)). The runtime cannot write any of them.
 9. **Schedules and Objectives.** Registered from `agent.yaml` and Extension exports.
 10. **Routing smoke test.** As `agent_A`, connect to `agent_A` (must succeed) and to every other registered database (must fail); abort provisioning on any other result.
 
-**Retiring an agent** (`ao agent retire`): revoke its credentials, set `state='retired'` (no claims, no intake), take a final export bundle ([§5.7](#57-restoring-one-agent-logical-export-and-import)), stop the agent's stack, delete every volume of its slot inventory (`volume.delete`, [§1.8](#18-slot-tasks-and-the-volume-inventory)), detach and remove its networks, and drop the database only after the bundle's retention (30 days) unless an operator forces it. Retirement writes S-records to the ledger and counts as an erasure source for the agent's data ([§6](#6-erasure-inside-the-platform)).
+**Retiring an agent** (`ao agent retire`): revoke its credentials, set `state='retired'` (no claims, no intake), take a final export bundle ([§5.7](#57-restoring-one-agent-logical-export-and-import)), stop the agent's stack, delete every volume of its slot inventory directly ([§1.8](#18-slot-tasks-and-the-volume-inventory)), detach and remove its networks, and drop the database only after the bundle's retention (30 days) unless an operator forces it. Retirement writes S-records to the ledger and counts as an erasure source for the agent's data ([§6](#6-erasure-inside-the-platform)).
 
 ### 1.5 Connection pools and transaction scope
 
@@ -211,17 +210,16 @@ Until the last row is resolved, the supported shape is one replica.
 
 ### 1.8 Slot tasks and the volume inventory
 
-Workspace volumes belong to the Harness's tool-runner slots ([execution.md §2](execution.md#2-workspace-persistent-areas-and-scratch)); the data service has no route to them and never touches Docker. What it needs done to them (after an erasure, a restore or an import, and when a slot or an agent goes away) it records as **slot tasks**, desired-state rows in `ao_control.slot_tasks(task_id, agent_id, slot, kind, area NULL, reason, state, created_at, acked_at)`:
+Workspace volumes belong to the Harness's tool-runner slots ([execution.md §2](execution.md#2-workspace-persistent-areas-and-scratch)); the data service has no route to them and never touches Docker. What it needs done to them after an erasure, a restore or an import it records as **slot tasks**, desired-state rows in `ao_control.slot_tasks(task_id, agent_id, slot, kind, area NULL, reason, state, created_at, acked_at)`:
 
 | Kind | Meaning | Executed by |
 |---|---|---|
 | `area.reset` | One area copy, or every area of the slot when `area` is null, is reset and re-cloned at next use | The agent's Harness, through the slot's supervisor |
 | `scratch.wipe` | The slot's scratch is deleted | The agent's Harness, through the slot's supervisor |
-| `volume.delete` | A volume that no slot of the registered configuration uses is removed | The `ao` command that orphaned it (it has Docker access; the Harness has not) |
 
-An open task for the same `(agent, slot, kind, area)` is not duplicated. The Harness reads its agent's open tasks (`GET /v1/slot-tasks`, served in recovery mode too), executes each and acknowledges it (`POST /v1/slot-tasks/{id}/ack`); the `ao` command acknowledges its own `volume.delete` on the operator API. A slot with an open `area.reset` or `scratch.wipe` task is bound to no Run until it is acknowledged ([execution.md §1.5](execution.md#15-slot-state-machine-and-workspace-binding)). A task is done only on acknowledgement; nothing infers completion.
+An open task for the same `(agent, slot, kind, area)` is not duplicated. The Harness reads its agent's open tasks (`GET /v1/slot-tasks`, served in recovery mode too), executes each on any slot that is not `Bound`, and acknowledges it (`POST /v1/slot-tasks/{id}/ack`). Restore and import first revoke the old bindings and clear `slot_id` on the items they block, so those slots are never `Bound` and their tasks do not wait for the blocked items to end; unblocking a `restore_review` item starts a fresh scratch. A slot with an open task is bound to no Run until it is acknowledged ([execution.md §1.5](execution.md#15-slot-state-machine-and-workspace-binding)). A task is done only on acknowledgement; nothing infers completion.
 
-`ao deploy` records every slot volume it creates in `ao_control.slot_volumes(agent_id, slot, volume, kind)`. A deploy that removes a slot or an area, and `ao agent retire`, delete the volumes they orphan (`volume.delete`) and their inventory rows. Restore ([§5.3](#53-restore-procedure-fleet-to-a-point-in-time)) and erasure ([§6.2](#62-protocol)) report an agent `done` only when every task they created is acknowledged and every volume in the inventory is covered by one, so a volume left behind by a reduced `max_concurrent_runs`, a removed area or a retired agent cannot hide erased content.
+`ao deploy` records every slot volume it creates in `ao_control.slot_volumes(agent_id, slot, volume, kind)`. A deploy that removes a slot or an area, and `ao agent retire`, delete the volumes they orphan **directly** (the `ao` command has Docker access; the Harness has none) and then their inventory rows. Restore ([§5.3](#53-restore-procedure-fleet-to-a-point-in-time)) and erasure ([§6.2](#62-protocol)) report an agent `done` only when every task they created is acknowledged and every volume still in the inventory is covered by one or, if no slot uses it any more, deleted; an orphaned volume whose deletion failed keeps its inventory row and the agent `pending`, so a volume left behind by a reduced `max_concurrent_runs`, a removed area or a retired agent cannot hide erased content.
 
 ---
 
@@ -280,16 +278,9 @@ If the file system holding `pg_wal` fills, PostgreSQL panics and shuts down: no 
 
 **What PostgreSQL can enforce.** Nothing per database or per role. The `CREATE DATABASE` and `CREATE TABLESPACE` synopses contain no size option ([CREATE DATABASE](https://www.postgresql.org/docs/18/sql-createdatabase.html), [CREATE TABLESPACE](https://www.postgresql.org/docs/18/sql-createtablespace.html)); `temp_file_limit` bounds temporary files per process ([resource settings](https://www.postgresql.org/docs/18/runtime-config-resource.html)). A tablespace is a directory, and capacity belongs to the file system under it.
 
-**What a per-agent tablespace buys, and costs.** A database's tablespace holds its system catalogs, its objects by default and its temporary files ([tablespaces](https://www.postgresql.org/docs/18/manage-ag-tablespaces.html)). With one tablespace per agent on its own bounded file system, a full volume stops **only that agent's writes** (an `ERROR`, SQLSTATE `53100`), never the server **[INFERENCE: P11]**. `pg_wal` and shared catalogs are not in it. Costs: tablespaces are cluster-wide objects that "cannot be treated as an autonomous collection of data files", cannot be backed up individually, and `CREATE TABLESPACE` is WAL-logged with the absolute path ([tablespaces](https://www.postgresql.org/docs/18/manage-ag-tablespaces.html), [caveats](https://www.postgresql.org/docs/18/continuous-archiving.html)). Under CloudNativePG, adding or removing a tablespace makes recovery from WAL fail until a new base backup is taken ([CNPG tablespaces](https://cloudnative-pg.io/docs/1.31/tablespaces/)).
+**Decision.** The data service measures and enforces the quota (`service-quota`). A hard filesystem limit does not exist on the Docker `local` volume driver (execution §2.6 says the same of workspaces); this is stated, not claimed as hard. A physical limit per agent through a tablespace on a bounded file system is Later ([§11](#11-open)).
 
-**Decision.** Two profiles, both with service-enforced quotas:
-
-| Profile | When | Enforcement |
-|---|---|---|
-| **`service-quota` (default, compose)** | No bounded file systems available | The data service measures and enforces. A hard filesystem limit does not exist on the Docker `local` volume driver (execution §2.6 says the same of workspaces); this is stated, not claimed as hard |
-| **`tablespace-quota` (hardening)** | Each agent's tablespace is on a bounded file system (a PVC in Kubernetes, an XFS project quota, a bounded loop-mounted file system) | The service quota below, plus the physical limit as a backstop. `ao deploy` takes a new base backup after creating a tablespace |
-
-**The service quota.** Per agent, in `ao_control.agents`: `db_bytes_hard` (100 GiB), `blob_bytes_hard` (50 GiB), `doc_bytes_hard` (counted inside `db_bytes_hard`), soft at 80%.
+**The service quota.** Per agent, in `ao_control.agents`: `db_bytes_hard` (100 GiB), `blob_bytes_hard` (50 GiB), soft at 80%.
 
 | Measurement | How, every `quota_interval` (60 s) |
 |---|---|
@@ -301,7 +292,7 @@ If the file system holding `pg_wal` fills, PostgreSQL panics and shuts down: no 
 |---|---|
 | `ok` | None |
 | `warn` (above soft) | Alert `ao_quota_state{agent}` = 1 and a `/status` line |
-| `hard` (above hard) | Rejected with `507 quota_exceeded` or `503`: new Trigger intake, new Run claims, blob uploads, Memory writes that grow, document writes that grow. **Allowed** for `quota_grace` (10% above hard): the in-flight Runs' own writes (entries, journal, settlement) so they can finish or park. Beyond grace the Run stops with reason `quota_exhausted` and becomes `resumable`; nothing is lost |
+| `hard` (above hard) | Rejected with `507 quota_exceeded` or `503`: new Trigger intake, new Run claims, blob uploads, Memory writes that grow. **Allowed** for `quota_grace` (10% above hard): the in-flight Runs' own writes (entries, journal, settlement) so they can finish or park. Beyond grace the Run stops with reason `quota_exhausted` and becomes `resumable`; nothing is lost |
 | Recovery | An operator frees space (`ao delete`, raise quota) and the state returns to `ok` at the next measurement |
 
 **Overshoot is bounded.** The most an agent can write between two measurements is `write_rate × (quota_interval + admission delay)` = 4 MiB/s × 65 s ≈ 260 MiB. Admission therefore requires `Σ hard quotas × 1.0 + 20 agents × 260 MiB ≤ 0.7 × data volume`; `ao deploy --plan` prints it and refuses otherwise unless `quota.oversubscribe: true`, which turns the free-space alerts of §2.3 into the real protection. For 20 agents at 150 GiB that is a data volume of about 4.3 TB. Bloat from dead tuples counts in `pg_database_size`, so the quota sees it; autovacuum is cluster-wide and not tunable per database (see §2.5).
@@ -314,14 +305,14 @@ Postgres has no per-database CPU or I/O budget. The platform schedules the heavy
 
 | Kind | Capacity (*proposal*) | Jobs (Memory MEM-11.4 and others) |
 |---|---|---|
-| `index_build` | 1 | HNSW and other `CREATE INDEX CONCURRENTLY`, REINDEX |
+| `index_build` | 1 | HNSW and other `CREATE INDEX CONCURRENTLY`, `REINDEX` of an index rebuild |
 | `migration` | 1 | `ao-data migrate` |
 | `rebuild` | 2 | Embedding backfill, search-corpus rebuild, `memory rebuild` |
-| `purge` | 2 | Deletion purge, blob GC |
+| `purge` | 2 | Deletion purge, blob GC, and the `VACUUM` and BM25 `REINDEX` that follow an erasure purge (MEM-2.4) |
 | `export_import` | 1 | Logical export, import, `pg_restore` post-data |
 | `backup` | 1 | Base backup ([§5.2](#52-backup-base-backups-wal-archive-and-blob-copy)); blob copy runs continuously outside the slots |
 
-- **Windows.** Each kind may have a UTC window (`maintenance_windows`); `index_build` and `export_import` default to the platform's quiet hours.
+- **Windows.** Each kind may have a UTC window (`maintenance_windows`); `index_build` and `export_import` default to the platform's quiet hours; `purge` is exempt from every window, so an erasure is never held back by quiet hours.
 - **Memory.** `maintenance_work_mem` is set with `SET LOCAL` inside the build transaction by the leasing job, within a platform budget `maint_mem_budget` shared by the leases ([maintenance_work_mem](https://www.postgresql.org/docs/18/runtime-config-resource.html)).
 - **Parallelism.** `max_parallel_maintenance_workers` and `max_parallel_workers_per_gather` are set per role (`ALTER ROLE … SET`); `autovacuum_max_workers` is cluster-wide and not per database, so a vacuum backlog in one agent is visible (`pg_stat_progress_vacuum`, dead-tuple ratio per agent) and alerted, not isolated.
 - **Statement discipline.** `statement_timeout`, `lock_timeout`, `idle_in_transaction_session_timeout` are role defaults; maintenance statements override with `SET LOCAL`.
@@ -371,14 +362,14 @@ The service holding database credentials and the operator API is not a public su
 
 | Kind | Held by | Bound to | Listener (network; audience) | Rights (closed list) | Can never | Trust ceiling |
 |---|---|---|---|---|---|---|
-| `runtime` | One Harness | one agent | **agent API** (`harness-net-<agent>`; `ao-data`) | The runtime API: every domain operation of TD-5, the document store, incarnation registration, token exchange | Call the intake or operator listener; read another agent | n/a |
+| `runtime` | One Harness | one agent | **agent API** (`harness-net-<agent>`; `ao-data`) | The runtime API: every domain operation of TD-5, incarnation registration, token exchange | Call the intake or operator listener; read another agent | n/a |
 | `operator` token | One named person | a principal; roles per agent ([§4.2](#42-principals-and-credentials)) | **operator API** (`ao-operator`; `ao-operator`) | The operator API as the principal's roles allow, including `ao run` (role `admin` only) | Act beyond the principal's roles | `operator` |
 | `service` | The orchestrator, a monitoring system or a script | exactly one agent (the target of its Triggers; a Trigger has no agent field) | **intake listener** (`ao-orchestrator`; `ao-intake`) | `trigger.submit`, `blobs.upload`, `work.cancel_own`, `results.read:own` or `results.read:agent`, `artefacts.read` | Approve, answer, read audit, register a callback, erase, restore, open recovery, change egress config. Enforced at issuance (the registry refuses) and per request | `external`, fixed; never `operator` |
 | `internal` | The `broker` | the platform | **internal API** (`ao-internal`; `ao-internal`, role `broker`) | The broker's authorise, log and binding calls ([trust-and-egress.md §5.6](trust-and-egress.md#56-request-lifecycle)), the fetch of tool declarations and egress config, and the delivery claim and outcome report ([§3.5](#35-delivery-in-the-broker-process)) | Be issued to a person, a Harness or an orchestrator | n/a |
 
 Route sets:
 
-- **agent API:** `/v1/auth`, `/v1/work`, `/v1/runs`, `/v1/journal`, `/v1/memory`, `/v1/blobs`, `/v1/docs`, `/v1/slot-tasks` (runtime grants).
+- **agent API:** `/v1/auth`, `/v1/work`, `/v1/runs`, `/v1/journal`, `/v1/memory`, `/v1/blobs`, `/v1/slot-tasks` (runtime grants).
 - **intake listener:** `/v1/triggers`, `/v1/blobs` (attachments only), `/v1/results`, `/v1/work/{cid}/cancel`, `/v1/artefacts`, `/v1/result-schema`.
 - **operator API:** `/v1/operator/**`, including the operator forms of Trigger submit and Result reads (`ao run`, `ao results`): approve, answer, delete, erase, unblock, retry, backup, restore, export, import, recovery open, quotas, credentials, egress config.
 - **internal API:** the broker's authorise, log and binding calls, `GET /v1/egress-config` (tool declarations and egress config for the broker's slots and destinations; refetched on the registry rescan), `POST /v1/deliveries/claim` and `POST /v1/deliveries/{id}/outcome`.
@@ -407,16 +398,16 @@ Every inbound path is on the data service, and the Harness opens no inbound port
 
 ### 3.4 Trust stamping at intake
 
-Trust is stamped by the data service from the authenticated credential, never from the request, and the ceiling can only lower ([trust-and-egress.md §4.3](trust-and-egress.md#43-intake-stamping-and-the-minimum-rule)):
+Trust is stamped by the data service from the authenticated credential, never from the request ([trust-and-egress.md §4.3](trust-and-egress.md#43-intake-stamping)):
 
 | Caller | How a Trigger is authenticated | Trust stamped |
 |---|---|---|
-| **Orchestrator** (`service`) | Its credential on the intake listener. The body carries `declared_trust`, which can only lower the ceiling | `trust_ingress`: the minimum of the credential's fixed ceiling (`external`) and the declared trust. Another agent's Result that the orchestrator passes on is ordinary external content in the Trigger; intake opens only the target agent's database ([trust-and-egress.md §4.3](trust-and-egress.md#43-intake-stamping-and-the-minimum-rule)) |
+| **Orchestrator** (`service`) | Its credential on the intake listener | `trust_ingress` is the credential's fixed ceiling (`external`); nothing in the body changes it. Another agent's Result that the orchestrator passes on is ordinary external content in the Trigger; intake opens only the target agent's database ([trust-and-egress.md §4.3](trust-and-egress.md#43-intake-stamping)) |
 | **Operator** (`ao run`) | An operator token on the operator API | `operator` |
 
 Work submitted from the runtime (follow-ups, schedule firings) is capped at the trust of the Run it originates from; the Harness cannot raise it.
 
-**Envelope.** Every Trigger carries the immutable ingress envelope of [orchestration-and-operators.md §2.3](orchestration-and-operators.md#23-trust-stamping) and memory.md MEM-7.1: the authenticating credential, source, correlation ID, declared trust and receive time. The data service records it on the Work item; Memory takes `trust_ceiling` from it (MEM-7.1).
+**Envelope.** Every Trigger carries the immutable ingress envelope of [orchestration-and-operators.md §2.3](orchestration-and-operators.md#23-trust-stamping) and memory.md MEM-7.1: the authenticating credential, source, correlation ID and receive time. The data service records it on the Work item; Memory takes `trust_ceiling` from it (MEM-7.1).
 
 ### 3.5 Delivery in the broker process
 
@@ -458,7 +449,7 @@ For every request, the database used is a function of the **verified token** and
 **Individual operator principals** and **service credentials with scoped rights**. The credential kinds, their listeners and rights are the table of [§3.1](#31-credential-kinds-and-listeners). All kinds share one table in `ao_control` (the service needs it before it knows which database to open). Roles are the three fixed roles of [orchestration-and-operators.md §8.2](orchestration-and-operators.md#82-rights-and-roles): `viewer`, `approver`, `admin`. This document adds the platform rights `platform.backup`, `platform.restore`, `platform.export`, `platform.recovery_open`, `platform.quotas`, `platform.retire`, `credentials.issue` and `data.erase`, which attach to `admin` (assigned for all agents when the action is platform-wide). A `service` credential can never hold an operator or platform right.
 
 ```sql
-principals(principal_id, kind, display_name, contact, state)            -- operator and service principals
+principals(principal_id, kind, display_name, contact, state)            -- operator and service principals; principal_id is opaque and is the only way audit names a person
 principal_roles(principal_id, role, agent_scope text[] NULL)            -- role in (viewer, approver, admin); NULL = all agents
 agent_credentials(credential_id, principal_id NULL, agent_id NULL, kind, secret_sha256, state,
                   generation, created_at, activate_at, not_after, revoked_at, revoked_by, reason)
@@ -467,7 +458,7 @@ auth_events(id, at, credential_id, incarnation_id, source, result, token_jti, to
 
 A person is recorded by `principal_id` on every approval, answer, erasure, restore and recovery-open (audited). A person approves or answers only with *that person's* operator token (`ao approve`, `ao answer`); a service credential's call is never an approval. Operator authentication is pluggable (an identity-provider JWT or an `ao login` token); the approver recorded is the individual principal.
 
-**Personal data in the control plane** is limited to `display_name`, `contact` and the `source` address of `auth_events` and `operator_events`; everything else is an opaque ID. Erasing an operator subject ([§6.1](#61-reach)) pseudonymises the first two and clears `source` on the principal's events, keeping `principal_id` and `credential_id` so audit and revocation stay intact.
+**Personal data in the control plane** is limited to `display_name` and `contact` in `principals` and one governed address field, `source`, in `auth_events`, `operator_events` and `audit_events` (in an audit actor it is `actor.network.source`). Every other value in those tables is an opaque ID, hash or length, and an audit actor names a person only by `principal_id`. Erasing an operator subject ([§6.1](#61-reach)) pseudonymises `display_name` and `contact` and clears `source` wherever it appears (`ao_control` and the `audit_events` of every agent), keeping `principal_id` and `credential_id` so audit and revocation stay intact. Audit rows need no other rewriting: they hold no name, contact field or address outside that field.
 
 ### 4.3 Tokens, binding and revocation
 
@@ -519,11 +510,44 @@ With a database per agent, `agent_id` columns, the per-transaction `SET LOCAL ao
 
 Identity is by token exchange (a secret for a 15-minute token) on every listener; there is no internal certificate authority. On a single-host Compose deployment the platform networks are private Docker networks and traffic on them is not TLS-wrapped. **TLS is required on every connection that crosses a host boundary:** any Kubernetes deployment, a remote Postgres, the backup target over a network, an intake or operator listener published to another host (operator-supplied certificate), and all provider and egress traffic from the broker (public CAs). `ao deploy` refuses a configuration that publishes a listener off-host without a certificate. Volume encryption is unchanged (operations §3).
 
+### 4.8 The runtime half of `grants.yaml` and the grants tables
+
+`grants.yaml` is operator-owned ([orchestration-and-operators.md §8.3](orchestration-and-operators.md#83-grantsyaml)); its reserved key `runtime:` is defined here. Grants are deny-by-default and the schema is closed: `ao deploy` and `ao grants check` refuse an unknown key.
+
+```yaml
+runtime:
+  coder:                              # agent ID; one entry per registered agent
+    sessions: own                     # the only value in v1: the agent's own Sessions
+    blobs: own                        # the only value in v1: the agent's own blob namespace
+    queues: own                       # the only value in v1: the agent's own Work queue
+    memory:
+      scopes:                         # the most the Harness may ever read or write; a Run's envelope is intersected with it
+        - { kind: agent,     read: true, write: true }
+        - { kind: thread,    read: true, write: true }
+        - { kind: objective, read: true, write: true }
+        - { kind: subject, key: acme, read: true, write: false }
+      default_write_scope: agent      # scope kind used when an envelope names none (memory.write_scope)
+    ingress_scopes:                   # operator-owned mapping: which scopes an ingress credential or source adds to a Run's envelope
+      - { credential: n8n-coder, source: n8n-factory,
+          read:  [{ kind: subject, key: acme }],
+          write: [{ kind: subject, key: acme }] }
+```
+
+`ao deploy` loads the file into two tables of `ao_control` (versioned; the runtime cannot write them):
+
+```sql
+agent_grants(agent_id, version, file_sha256, runtime jsonb, state, loaded_at, loaded_by)     -- state in (active, superseded); one active row per agent
+ingress_grants(agent_id, grants_version, credential_id NULL, source_id NULL,
+               read_scopes jsonb, write_scopes jsonb)       -- the rows of ingress_scopes; CHECK (credential_id IS NOT NULL OR source_id IS NOT NULL)
+```
+
+At Trigger intake the data service builds the Work item's envelope (memory.md MEM-7.1): the default scopes (the agent scope, the Session's thread scope, the linked Objective's scope) plus the union of the `ingress_grants` rows that match the authenticated credential or the Trigger's source, all intersected with the active `agent_grants.runtime.memory.scopes`; subject scopes enter only through an `ingress_scopes` row. The resolved scopes are stored on the Work item and are immutable; a new grants version applies to Triggers accepted after it becomes active. Validation refuses an `ingress_scopes` entry that names a scope outside `memory.scopes`, a credential or source that does not exist for the agent, or a `write` scope that is not also readable by the Harness.
+
 ---
 
 ## 5. Backup and restore
 
-Backup never pauses anything. Postgres is backed up by base backups and a continuous WAL archive, blobs are copied continuously, and a restore enters recovery mode that blocks every unfinished item until an operator reviews it. This section satisfies operations R-B1 to R-B7.
+Backup never pauses anything. Postgres is backed up by base backups and a continuous WAL archive, blobs are copied continuously, and a restore enters recovery mode that blocks every item that had started (queued items stay queued, and nothing is claimed) until an operator reviews it. This section satisfies operations R-B1 to R-B7.
 
 ### 5.1 The units, stated
 
@@ -556,9 +580,9 @@ Nothing is paused for a backup: no agent, Harness or runner is touched. Workspac
 2. **Start `data-service` in restore mode** with every listener closed.
 3. **Enter recovery mode** for every agent (`agents.state = 'recovery'`, `agent_state.mode = 'recovery'`, execution §3.1; detection in [§5.6](#56-recovery-mode-fail-closed-per-agent) does this at start if the operator has not) and mint a new cursor generation for every agent in the restored `ao_control`: a client presenting a cursor of any other generation gets `409 cursor_generation_stale`, re-reads from the start of the new generation and deduplicates by `result_id` ([orchestration-and-operators.md §4.6](orchestration-and-operators.md#46-replay-lookup-and-reconciliation)).
 4. **Invalidate tokens:** bump every credential's `rg`; Harnesses re-exchange. Credentials issued after the restore point are unknown to the restored registry: that agent cannot authenticate until an operator issues a new one (fails closed).
-5. **Restore blobs** from the blob copy and compare each agent's blob rows with the store; blobs referenced but absent (written in the last copy interval, or lost) go into the recovery report.
+5. **Restore blobs** from the blob copy and compare each agent's blob rows with the store; blobs referenced but absent (written in the last copy interval, or lost) go into the recovery report. Then **delete every stash blob**: a stash is an unscanned tar of a parked Run's scratch, and unblocking starts a fresh scratch (execution §5).
 6. **Replay the ledger's E and S records** ([§5.9](#59-erasure-and-security-replay)).
-7. **Block started items, keep queued items queued, hold questions, invalidate approvals.** Each Work item `running`, `resumable`, `parked` or `blocked` at the restore point becomes `blocked(restore_review)` (execution §5.6); `queued` items stay `queued` (recovery mode claims nothing). Open questions of parked Runs are **held**, not expired; every open or answered approval is **invalidated** ([trust-and-egress.md §3.6](trust-and-egress.md#36-permits)); no record of consumed approvals is kept, and operators re-approve what they release. **Reset** every area and wipe the scratch of every slot with slot tasks ([§1.8](#18-slot-tasks-and-the-volume-inventory)), since the restored database no longer describes them; the restore reports an agent `done` only after every task is acknowledged.
+7. **Block started items, keep queued items queued, hold questions, invalidate approvals.** Each Work item `running`, `resumable`, `parked` or `blocked` at the restore point becomes `blocked(restore_review)` (execution §5.6); `queued` items stay `queued` (recovery mode claims nothing). Open questions of parked Runs are **held**, not expired; every open or answered approval is **invalidated** ([trust-and-egress.md §3.6](trust-and-egress.md#36-permits)); no record of consumed approvals is kept, and operators re-approve what they release. Revoke every old slot binding and clear `slot_id` on the items it blocks, then **reset** every area and wipe the scratch of every slot with slot tasks that run on any slot that is not `Bound` ([§1.8](#18-slot-tasks-and-the-volume-inventory)), since the restored database no longer describes them; unblocking a `restore_review` item starts a fresh scratch. The restore reports an agent `done` only after every task is acknowledged.
 8. **Write the recovery report** (`ao restore report`): the restore point, the new cursor generation, missing blobs, blocked items with their last journal entry, replayed records and any `no_target`. Effects that Runs finished after the restore point had already made are not listed: nothing outside the database records them.
 9. **Operator review and open** ([§5.6](#56-recovery-mode-fail-closed-per-agent)).
 
@@ -570,14 +594,14 @@ The ledger (M7) holds what a restored database cannot know: **erasures and secur
 |---|---|
 | Format | JSON Lines segments, `{seq, class, at, agent, key_hmac, body, prev_hash, hash}`; `hash = H(prev_hash ‖ canonical record)` |
 | Keys | Every identifying value (subject tokens) is an HMAC-SHA-256 under `ao_ledger_key`, a secret held outside every database. The ledger therefore never holds an erased subject |
-| Classes | **E** erasure and redaction (two records per erasure, [lifecycle below](#e-record-lifecycle); hashed subject keys, scope, `erasure_id`); **S** security (credentials revoked or rotated, Memory `held` and `rejected` review decisions, retirements) |
+| Classes | **E** erasure and redaction (two records per erasure, [lifecycle below](#e-record-lifecycle); hashed subject keys, scope, `erasure_id`); **S** security (credentials revoked or rotated, Memory `held` and `rejected` review decisions, retirements, imports) |
 | Write order | **Ledger first, then the database commit that makes the change visible.** A crash between the two leaves a record for a change the database never saw, which replay applies idempotently |
 | Failure | If the ledger cannot be written, the operation fails closed (erasure not started). Exception: a **restrictive** security action (revoke, erase) may be applied locally first with the operator flag `--force-local`, recorded as `ledger_pending`, and ledgered as soon as the ledger is back, alerted until then |
 | Durability and independence | A volume separate from every database volume, `fsync` per record. **Shipped** to the backup target with the WAL on the same cadence (segments of 1 MiB or 60 s, `ao_ledger_ship_lag`), with object lock where the target supports it: the loss of the Postgres volume does not take the ledger with it, and the loss of the host does not either once shipped |
 | Retention | Indefinitely (tiny, hashed) |
 | Verification | The chain is verified at service start and before every replay; a gap or a broken hash stops the start and pages |
 
-<a id="e-record-lifecycle"></a>**E-record lifecycle (defined here; used by [§5.9](#59-erasure-and-security-replay) and [§6.2](#62-protocol)).** An erasure appends two E-records under one `erasure_id`: the **request** record, written before any `erasure_jobs` row exists (subject HMACs, selectors, scope, requester), and a **finalisation** record, appended after the confirmed items and the delta rescan are done and before the commit that finalises the erasure (per-agent confirmed content keys, status, and for an operator subject the affected principal IDs, which are opaque). Nothing else is ledgered per erasure. Replay applies a finalised erasure again by content key and **reopens an unfinalised request as a pending erasure**: a new erasure job per agent, so scan, review and finalisation run again; replay never deletes what an operator did not confirm.
+<a id="e-record-lifecycle"></a>**E-record lifecycle (defined here; used by [§5.9](#59-erasure-and-security-replay) and [§6.2](#62-protocol)).** An erasure appends two E-records under one `erasure_id`: the **request** record, written before any `erasure_jobs` row exists (subject HMACs, selectors, scope, requester), and a **finalisation** record, appended after the confirmed items are purged and the delta hits have been confirmed or rejected, and before the commit that finalises the erasure (per-agent confirmed content keys, including the confirmed delta hits, status, and for an operator subject the affected principal IDs, which are opaque). Nothing else is ledgered per erasure. Replay applies a finalised erasure again by content key and **reopens an unfinalised request as a pending erasure**: a new erasure job per agent, so scan, review and finalisation run again. The record holds only HMAC tokens, not the alias text the scan matches, so the operator re-enters the selectors (`ao delete --resume <erasure_id>`) and the service accepts them only if their HMAC tokens equal the record's; replay never deletes what an operator did not confirm.
 
 **The ledger is the only hash chain.** The tables inside the databases (`audit_events`, `auth_events`, `operator_events`, `egress_log`, `memory_decisions`) are ordinary append-only tables: rows are inserted, and no code path updates or deletes one except retention and erasure. They carry no hash chain, so a role that owns a database can rewrite them undetected; tamper evidence is claimed for the ledger alone, which holds the erasure and security records.
 
@@ -591,7 +615,7 @@ Nothing in the platform records accepted Triggers, schedule fires, deliveries or
 | A schedule fire in the window | The fire time is eligible again | Recovery mode disables fires; after open the missed-run policy applies, so a fire can repeat |
 | An outbox delivery completed in the window | The row is `pending` again and is re-sent | Receivers already deduplicate on `delivery_id` ([§3.5](#35-delivery-in-the-broker-process)) |
 | Spend in the window | Unknown to the platform | The per-agent provider workspace limits bound it ([operations.md](operations.md)); the operator can compare with the provider's usage report |
-| External effects after the restore point | Not recorded outside the database: the broker keeps no receipts file, so effects made by Runs that finished after the restore point are not listed and cannot be reconciled automatically | The recovery report lists blocked items; every unfinished item stays blocked until an operator decides |
+| External effects after the restore point | Not recorded outside the database: the broker keeps no receipts file, so effects made by Runs that finished after the restore point are not listed and cannot be reconciled automatically | The recovery report lists blocked items; every blocked item stays blocked until an operator decides |
 
 ### 5.6 Recovery mode: fail-closed, per agent
 
@@ -604,7 +628,7 @@ Entered automatically; left only by an operator act.
 | Surface | Behaviour |
 |---|---|
 | Intake | Rejected `503 recovery_mode` with `Retry-After`; no obligation is accepted |
-| Run claims | None. No model calls, so no spending |
+| Run claims | None: the claim transaction refuses while `agent_state.mode = 'recovery'` (execution §4.1). A Harness that re-registers does not change `mode` (its start-up has its own flag); only `ao recovery open` clears it. No model calls, so no spending |
 | Schedules | Fire is disabled; catch-up is disabled |
 | Outbox delivery | The broker's delivery module receives no claims for this agent |
 | Maintenance, Memory | Disabled until the restore checks of MEM-11.1 pass (HNSW validity and rebuild) and the ledger replay is done |
@@ -619,26 +643,26 @@ Entered automatically; left only by an operator act.
 
 ### 5.7 Restoring one agent: logical export and import
 
-Two routes, both documented and tested:
+An import restores **the same agent on the same platform**. A bundle records the platform ID (from `platform_state`) and the agent ID, and import refuses a bundle whose platform ID or agent ID differs from the target's: there is no rename and no move to another platform. Two routes produce a bundle, both documented and tested:
 
-**A. From the live platform (planned moves, periodic per-agent safety copies).** `ao export --agent A` pauses nothing:
+**A. From the live platform (periodic per-agent safety copies).** `ao export --agent A` pauses nothing:
 
 1. In one held-open `REPEATABLE READ` session, call `pg_export_snapshot()` and read the blob manifest ([snapshot synchronisation](https://www.postgresql.org/docs/18/functions-admin.html): the snapshot is available "only until the end of the transaction that exported it").
 2. Run `pg_dump -Fd -j 4 --snapshot=<id>` over a direct connection under the `export_import` heavy slot. `pg_dump` makes consistent exports while the database is in use and does not block readers or writers ([pg_dump](https://www.postgresql.org/docs/18/app-pgdump.html)); `-j` opens `njobs + 1` connections (counted in §2.1). The exporting session is held for at most `export_max` (4 h); it holds back vacuum in that database only.
-3. Bundle: dump directory, blob manifest and blobs, the agent's registry row (no credentials), the schema version and extension versions, the source cluster id, the timestamp, a manifest of hashes. Retention follows the 30-day backup rule and is listed in the erasure inventory. The bundle carries no workspace data.
+3. Bundle: dump directory, blob manifest and blobs, the agent's registry row (no credentials), the platform ID and agent ID, the schema version and extension versions, the timestamp, a manifest of hashes. Retention follows the 30-day backup rule and is listed in the erasure inventory ([§6.1](#61-reach)). The bundle carries no workspace data.
 
 **B. From the fleet backup (agent A is damaged; the others are fine).** `ao restore --agent A --to <time> --scratch`: start a scratch Postgres of the same major version and extensions, restore the base backup, replay to `recovery_target_time` with archiving disabled, `pg_dump` database `agent_A`, destroy the scratch cluster. The bundle is imported like any other. **Scratch capacity is the size of the whole cluster** (physical recovery cannot take a subset) plus WAL replay space; time is a full restore. This is the supported way to extract one agent from a backup, and the only per-agent point in time; it exists so a single agent never forces a fleet rewind.
 
-**Import** (`ao import --bundle B [--as agent_A2]`, role `admin`):
+**Import** (`ao import --bundle B`, role `admin`):
 
-1. **Create the database and the target roles** only, as §1.4 steps 1 to 3 (a new name, or the same name after the old database was retired). No migrations run, and no `platform_meta` or registry row exists yet.
+1. **Create the database and the target roles** only, as §1.4 steps 1 to 3, under the agent's own ID. The agent's previous database must not exist: the operator drops a damaged database, or a retired one after its retention, first. No migrations run, and no `platform_meta` or registry row exists yet.
 2. **Restore the dump in three passes** as the target owner role: `pg_restore --no-owner --no-acl --exit-on-error` with `--section=pre-data`, then `--section=data`, then `--section=post-data`, using a `-L` list that omits the data of `platform_meta` (its `db_uuid` belongs to the source database) and the extension comments. No source role is needed: nothing in the dump names one, and every object belongs to the target owner. Post-data runs under the `index_build` slot: indexes, including HNSW, are **rebuilt** from definitions (logical restore does not carry index pages).
 3. Write a fresh `platform_meta(agent_id, db_uuid)` with a new `db_uuid`.
 4. **Grant the target roles explicitly:** the runtime role's data rights on every table and sequence and the owner's default privileges, the same grants the migration job gives a fresh schema.
 5. Run `ao-data migrate` forward to the current schema, then `ANALYZE`. Memory's channels stay off until MEM-11.1's checks pass.
-6. Restore the blob set. No area data is carried: areas start empty, and `area.reset` slot tasks ([§1.8](#18-slot-tasks-and-the-volume-inventory)) clear any volumes left under the same slot names.
+6. Restore the blob set, then **delete every stash blob** (unblocking a `restore_review` item starts a fresh scratch). No area data is carried: areas start empty, and `area.reset` and `scratch.wipe` slot tasks ([§1.8](#18-slot-tasks-and-the-volume-inventory)) clear any volumes left under the same slot names.
 7. **Register** as §1.4 steps 6 to 8 with `state='recovery'`: the registry row with the new `db_uuid`, networks, new credentials (the bundle carries none) and grants; mint a new cursor generation for the agent.
-8. **Replay the whole ledger for the agent**: every E and S record, idempotently ([§5.9](#59-erasure-and-security-replay)); an erasure whose request has no finalisation reopens as a pending erasure for review. Invalidate every open or answered approval. The agent stays in **recovery mode** (§5.6): a per-agent import is a rewind of that agent against the rest of the platform, so the same blocking and review apply.
+8. **Replay the ledger for the agent** ([§5.9](#59-erasure-and-security-replay)). First append an import S-record (agent ID, bundle hash) so that an earlier retirement of the agent is superseded; then apply every E and S record in sequence order, latest state per key. An erasure whose request has no finalisation reopens as a pending erasure and the operator re-enters its selectors. Block started items as in [§5.3](#53-restore-procedure-fleet-to-a-point-in-time) step 7 (old slot bindings revoked, `slot_id` cleared) and invalidate every open or answered approval. The agent stays in **recovery mode** (§5.6): a per-agent import is a rewind of that agent against the rest of the platform, so the same blocking and review apply.
 
 ### 5.8 RPO and RTO (targets until measured)
 
@@ -655,20 +679,20 @@ The numbers are targets, to be replaced by the monthly drill (P9). Disk sizes: 3
 
 ### 5.9 Erasure and security replay
 
-Restore and import replay **all** security state: revoked credentials and secrets, Memory `held` and `rejected` review decisions, retirements, and erasures. An import replays the agent's whole ledger, not a suffix; the E-record lifecycle is in [§5.4](#e-record-lifecycle). Control-plane erasures (the pseudonymisation of operator principals, [§6.1](#61-reach)) are E-records too and are re-applied to the restored `ao_control` by principal ID. Replay is **durable** (the ledger is not changed by it), **idempotent** (keyed by `(class, key_hmac)`) and happens **before** any listener, job or delivery for that agent is enabled. Where a replayed record refers to an ID the restored database no longer has or has reused, the record is applied by content key (subject token, source entry key) rather than row id and logged `no_target` if nothing matches. Approvals are not replayed: every approval is invalidated at restore or import instead.
+Restore and import replay **all** security state: revoked credentials and secrets, Memory `held` and `rejected` review decisions, retirements, and erasures. An import replays the agent's whole ledger, not a suffix. Replay applies records in **sequence order** and the latest state per key decides, so an import S-record supersedes an earlier retirement of the same agent; the E-record lifecycle is in [§5.4](#e-record-lifecycle), and an unfinalised erasure request needs its selectors re-entered by the operator, verified against the record's HMAC tokens. Control-plane erasures (the pseudonymisation of operator principals, [§6.1](#61-reach)) are E-records too and are re-applied to the restored `ao_control` by principal ID. Replay is **durable** (the ledger is not changed by it), **idempotent** (keyed by `(class, key_hmac)`) and happens **before** any listener, job or delivery for that agent is enabled. Where a replayed record refers to an ID the restored database no longer has or has reused, the record is applied by content key (subject token, source entry key) rather than row id and logged `no_target` if nothing matches. Approvals are not replayed: every approval is invalidated at restore or import instead.
 
 ### 5.10 Postgres major upgrade
 
-An upgrade to a new Postgres major (`pg_upgrade`, or a dump and restore into a new cluster) is **not a restore**: no agent's data moves back in time. But the new cluster's timeline need not differ from the recorded one, and the old major's base backups and WAL archive cannot restore onto it. So every cursor generation must be replaced explicitly, and the start check of [§5.6](#56-recovery-mode-fail-closed-per-agent) must not mistake the upgrade for a restore. One operator runs this once for the platform:
+An upgrade to a new Postgres major (`pg_upgrade`, or a dump and restore into a new cluster) is **not a restore**: no agent's data moves back in time. Cursor generations are therefore kept and no cursor goes stale. But the old major's base backups and WAL archive cannot restore onto the new cluster, and the start check of [§5.6](#56-recovery-mode-fail-closed-per-agent) must neither mistake the upgrade for a restore nor start on an unrecorded major. One operator runs this once for the platform:
 
 1. **Plan.** `ao deploy --plan` checks every registered agent's extensions against the target major (operations R-G8). Take a final base backup and the per-agent export bundles the operator wants as a separate way back ([§5.7](#57-restoring-one-agent-logical-export-and-import)).
 2. **Stop** `data-service`. Nothing then reads or writes any database; Harnesses and runners are untouched and see the data layer as down.
 3. **Upgrade** Postgres. Point WAL archiving at a new archive location: an archive belongs to one major.
-4. **Finish** with `ao upgrade finish` (role `admin`, run through `ao-provision` with `ao_admin`; audited). It forces a `CHECKPOINT`, then in one transaction on `ao_control` writes the new `timeline_id` and the new major as the baseline in `platform_state` and mints a new cursor generation for every agent. Because the baseline equals the live timeline, the next start does not enter recovery mode; because every generation was replaced, every cursor of every agent is stale.
+4. **Finish** with `ao upgrade finish` (role `admin`, run through `ao-provision` with `ao_admin`; audited). It forces a `CHECKPOINT`, then in one transaction on `ao_control` writes the new `timeline_id` and the new major as the baseline in `platform_state`. It mints nothing and rewinds nothing. Because the baseline equals the live timeline, the next start does not enter recovery mode.
 5. **Migrate and repair.** `ao-data migrate` for each agent, `ALTER EXTENSION … UPDATE`, and the MEM-11.1 checks with any HNSW rebuild under the `index_build` slot.
 6. **Start** `data-service`, then take a full base backup of the new cluster. It is the first `restorable` backup of the new major; until then there is no restore point on it.
 
-Orchestrators see one `409 cursor_generation_stale` per credential and re-read the new generation, deduplicating by `result_id`. The old archive and backups are kept for their retention as the way back to the old major; a restore from them is a fleet restore with the old major's binaries ([§5.3](#53-restore-procedure-fleet-to-a-point-in-time)). Skipping step 4 fails closed: a different major or timeline stops the start.
+Orchestrators notice nothing: their cursors stay valid. The old archive and backups are kept for their retention as the way back to the old major; a restore from them is a fleet restore with the old major's binaries ([§5.3](#53-restore-procedure-fleet-to-a-point-in-time)). Skipping step 4 fails closed: a different major or timeline stops the start.
 
 ---
 
@@ -678,26 +702,46 @@ The guarantee is complete **inside the platform**; the boundary is documented in
 
 ### 6.1 Reach
 
-`ao delete --subject S` (role `admin`; a `service` credential can never erase) erases across **every** agent database on the platform, not only the one that received the request, because the subject may be in any agent's Sessions, Memory, Work items, outbox, document store or blobs. Content reached another agent only through the orchestrator, so no platform record links the copies: the subject index and the complete scan of each agent are what find them.
+`ao delete --subject S` (role `admin`; a `service` credential can never erase) erases across **every** agent database on the platform, not only the one that received the request, because the subject may be in any agent's Sessions, Memory, Work items, outbox or blobs. Content reached another agent only through the orchestrator, so no platform record links the copies: the subject index and the complete scan of each agent are what find them. Area files cannot be scanned, so the reset of area copies is not limited to the agents where the subject was found.
 
-| Store | How it is reached |
-|---|---|
-| Agent databases (Sessions, Work-item payloads, Facts, Observations, embeddings, decision logs, idempotency results, delivery records, config and prompt snapshots, **documents**) | One erasure job per agent database (agents in recovery mode and retired agents whose database still exists included), run by the data service under its own `AgentTx`, using that agent's subject index and a complete streaming scan of its retained content (MEM-9) |
-| Blobs | Deleted per agent; erasure overrides expiry and pins **except** the backup copy ([§6.5](#65-the-guarantee-and-its-boundary)); GC removes the bytes |
-| Workspaces: scratch, stashes and areas | On each affected agent, cancelling every non-terminal Run deletes its scratch and stashes ([§6.2](#62-protocol) step 3); after finalisation every area copy of every slot is reset by slot tasks ([§1.8](#18-slot-tasks-and-the-volume-inventory)), and the agent is `done` only when all are acknowledged. Area files are neither scanned nor reviewed one by one; areas are rebuilt from their sources at next use |
-| The **control database** | Holds no agent content. Its personal data is the principals' `display_name` and `contact` and the `source` address in `auth_events` and `operator_events`: erasing an operator subject pseudonymises the first two and clears the third, keeping opaque principal and credential IDs. This is a control-plane step of the erasure, ledgered and replayed like the rest |
-| The ledger | Hashed keys only ([§5.4](#54-the-ledger)). It records that an erasure happened, not whom |
+**The erasure inventory.** One table, every store that can hold text, `jsonb` or bytes. Table names are indicative; the handler classes are: *scan* (found by the complete scan, MEM-9.4), *cascade* (a derived copy deleted by the registry of MEM-9.5), *erased form* (the row stays as a marker), *clear* (one field is emptied), *content-free* (IDs, hashes, lengths and counts only; no handler). Each agent's inventory is run by one erasure job per agent database (agents in recovery mode and retired agents whose database still exists included), executed by the data service under its own `AgentTx`.
+
+| Store | Holds | Handler |
+|---|---|---|
+| `session_entries`, `session_chunks` | Session entries; derived chunk text | Scan; an entry is redacted (the erased item's span is masked inside a read-result entry), chunks deleted by the cascade (MEM-9.1, MEM-9.5) |
+| `facts`, `fact_sources`, `fact_usage`, `entities`, `entity_aliases`, `fact_entities`, `memory_embeddings`, Observations, `objective_*` | Memory items and their derivations | Cascade registry (MEM-9.5) |
+| `memory_tombstones`, `memory_decisions` | Source keys and subject HMACs; no subject text | Content-free; kept |
+| `work_items` payload parts (Trigger input, `client_context`), config and prompt snapshots | Trigger text, parts, rendered prompts | Scan; the payload is erased, a queued item whose payload is erased fails `erased_input` |
+| `results` | Fields, summary, outcome, usage, artefact references | Erased form ([orchestration-and-operators.md §3.7](orchestration-and-operators.md#37-retention-tombstones-and-erasure)) |
+| `deliveries` | Rendered at claim time from the stored Result or event; `last_error` can echo a receiver's text | The erased Result form applies at the next claim; `last_error` cleared |
+| `human_requests` (`view`, question and answer text) | `view` copies tool arguments and is otherwise immutable | Scan; the view is **redactable**: erasure replaces the affected content with an erased marker and keeps `view_digest` and `args_hash`; answer text is redacted |
+| Idempotency store (`idempotency_keys`: key, request hash, stored response) | The stored response of an idempotent write | Scan; a matching row is deleted |
+| `egress_log` | Destination and request path of effect rows; a path can contain personal data | Cascade by Run; a path that matches the subject is cleared |
+| `journal`, `run_bindings`, `run_segments`, `incarnations`, `session_locks`, `attempts`, `attempt_payloads` | IDs, hashes, `args_hash`, `result_ref`, manifests of references to Session entries and blobs, allowlisted headers | Content-free (the referenced entries and blobs are covered by their own rows) |
+| `audit_events`, `auth_events`, `operator_events` (agent databases and `ao_control`) | IDs, hashes, lengths; the governed `source` address | Content-free except `source`: *clear* for an operator subject's `principal_id` |
+| `principals` | `display_name`, `contact` | Pseudonymised for an operator subject; `principal_id` and `credential_id` kept; ledgered and replayed ([§5.9](#59-erasure-and-security-replay)) |
+| Blob store and `blobs` | Uploads, artefacts, stashes, request and response payload blobs | Deleted per agent; erasure overrides expiry and pins **except** the backup copy ([§6.5](#65-the-guarantee-and-its-boundary)); GC removes the bytes. A stash blob is deleted when it is unpinned, and restore and import delete every stash blob |
+| Workspaces: scratch, stashes | Files of running or parked Runs | Deleted when the hold cancels the Run ([§6.2](#62-protocol) step 3) |
+| Workspaces: area copies | Cloned repositories and files; neither scanned nor reviewed | Reset on **every** agent of the platform by `area.reset` slot tasks that run when a slot is not `Bound` ([§1.8](#18-slot-tasks-and-the-volume-inventory)) |
+| Per-agent export bundles and fleet backups | Everything above | Outside the guarantee until expiry ([§6.5](#65-the-guarantee-and-its-boundary)) |
+| The ledger | Hashed keys only ([§5.4](#54-the-ledger)) | Records that an erasure happened, not whom |
+
+The conformance test (P28) enumerates every table of the agent databases and of `ao_control` that has a `text`, `jsonb` or `bytea` column and fails unless the table is in this inventory with a registered handler or a `content-free` classification. The Memory registry (MEM-9.5) supplies the cascade handlers of the Memory and Session tables.
 
 ### 6.2 Protocol
 
-1. **Request.** The operator API computes the subject's token set (normalised alias tokens and bigrams, HMAC'd as in MEM-9.4) and writes the request **E-record** to the ledger first ([§5.4](#e-record-lifecycle); `erasure_id`, `subject_hmacs`, scope, requester principal), then an `erasure_jobs` row in `ao_control`. If the subject matches operator principals, the control-plane step of §6.1 is run.
-2. **Scan and review, no hold.** One child job per registered agent, as a leased maintenance Work item of kind `erasure` in that agent's database (so it follows execution §4.7: epochs, one writer per scope), **executed by the data service itself**: it runs in any agent state, recovery mode included, and the Harness's incarnation does not touch it (execution §3.3). Each job lists its candidates: subject-index hits and scan hits. The operator reviews the candidates per agent and confirms. The **affected agents** are those where the subject index or the scan found the subject. Nothing is held yet.
-3. **Hold on the affected agents.** Stop claims and cancel every non-terminal Run of each (running, parked, blocked, resumable); the correlated Work items become `failed` with reason `erased_input` (any other item `cancelled`), and cancelling deletes the Runs' scratch and stashes ([memory.md MEM-9.3](memory.md), [execution.md §2](execution.md#2-workspace-persistent-areas-and-scratch)). Unaffected agents are untouched. There is no human step inside the hold, and `ao_erasure_hold_age` alerts at 15 minutes.
-4. **Rescan the delta.** Only content written since the first scan is scanned again; the confirmed items and the delta hits are erased through the Memory mechanisms (MEM-9), with their cascade.
-5. **Finalise.** The finalisation E-record is written to the ledger, then the finalising commit; then every area copy of every slot of each affected agent is reset by slot tasks ([§1.8](#18-slot-tasks-and-the-volume-inventory)), and the hold is cleared when all are acknowledged.
-6. **Callbacks** ([§6.3](#63-callbacks-and-governed-references)): `erasure.requested` is sent at step 1, `erasure.completed` at the end.
-7. **Completion** is reported per agent (`done`, `done_with_exclusions: [...]`) and for the erasure as a whole. An agent is `done` only when its job is finalised and every slot task and volume of its inventory is acknowledged; it is `pending` while its job has not finished or a task is outstanding (for example its Harness is stopped), and the erasure is not `complete`. A retired agent holds nothing pending: its volumes were deleted at retirement ([§1.4](#14-provisioning-by-ao-deploy)).
-8. **Re-run after restore.** The E-records are replayed ([§5.9](#59-erasure-and-security-replay)).
+The procedure is Memory's ([MEM-9.7](memory.md)); this is the platform coordination.
+
+1. **Request.** The operator API computes the subject's token set (normalised alias tokens and bigrams, HMAC'd as in MEM-9.4) and writes the request **E-record** to the ledger first ([§5.4](#e-record-lifecycle); `erasure_id`, `subject_hmacs`, scope, requester principal), then an `erasure_jobs` row in `ao_control` that records the **cutoff**, the start of the first scan. If the subject matches operator principals, the control-plane step of §6.1 is run.
+2. **Scan and review, no hold.** One child job per registered agent, as a leased maintenance Work item of kind `erasure` in that agent's database (so it follows execution §4.7: epochs, one writer per scope), **executed by the data service itself**: it runs in any agent state, recovery mode included, and the Harness's incarnation does not touch it (execution §3.3). Each job lists its candidates: subject-index hits and scan hits. The operator reviews the candidates per agent and confirms. The **affected agents** are those where the subject index or the scan found the subject. Agents without a database hit are not held. Nothing is held yet.
+3. **Hold on the affected agents.** Stop claims and cancel every non-terminal Run of each (running, parked, blocked, resumable) with the cancel reasons of [MEM-9.7](memory.md); cancelling deletes the Runs' scratch and stashes ([execution.md §2](execution.md#2-workspace-persistent-areas-and-scratch)). There is no human step inside the hold, and `ao_erasure_hold_age` alerts at 15 minutes.
+4. **Delta pass on every agent.** With the affected agents held, scan the content written since the cutoff on **every** agent, including agents registered since the cutoff. A hit on an agent that is not yet held adds it to the affected set: it is held, its Runs are cancelled and its delta is scanned. Repeat until a pass adds no agent. A delta hit is **revoked** (tombstoned, hidden from reads) and not purged. Then create the `area.reset` slot tasks for every slot of every agent ([§1.8](#18-slot-tasks-and-the-volume-inventory)); each runs when its slot is not `Bound`.
+5. **Purge and release.** The items confirmed in step 2 are purged in batches with their cascade (MEM-9.5). The hold on an agent clears when its last purge batch commits; it does not wait for the delta confirmation. `VACUUM` and the BM25 `REINDEX` then run under the `purge` heavy slot ([§2.5](#25-maintenance-and-heavy-jobs)), which is exempt from quiet-hours windows, and still gate `done`.
+6. **Confirm the delta.** After the hold the operator reviews the revoked delta hits per agent: a confirmed hit is purged, a rejected hit's tombstone is lifted.
+7. **Finalise.** The finalisation E-record is written to the ledger (confirmed content keys, delta hits included), then the finalising commit.
+8. **Callbacks** ([§6.3](#63-callbacks-and-governed-references)): `erasure.requested` is sent at step 1, `erasure.completed` at the end.
+9. **Completion** is reported per agent (`done`, `done_with_exclusions: [...]`) and for the erasure as a whole. An agent is `done` only when its job is finalised, its `VACUUM` and `REINDEX` have finished, and every slot task and volume of its inventory is acknowledged; it is `pending` while its job has not finished or a task is outstanding (for example its Harness is stopped), and the erasure is not `complete`. This holds for unaffected agents too: they are `done` when their area tasks are acknowledged. A retired agent holds nothing pending: its volumes were deleted at retirement ([§1.4](#14-provisioning-by-ao-deploy)).
+10. **Re-run after restore.** The E-records are replayed ([§5.9](#59-erasure-and-security-replay)).
 
 ### 6.3 Callbacks and governed references
 
@@ -722,20 +766,9 @@ Inside the platform, access to erased data is revoked at once (tombstone filters
 
 ---
 
-## 7. Application document store
+## 7. Application document store (Later)
 
-Server-side Application plugins are dropped; applications get a scoped per-agent document store instead.
-
-| Aspect | Design |
-|---|---|
-| Model | Collections of JSON documents per agent, in the agent database (`app_docs`), no cross-agent access. Document identity `(collection, key)`; `version` integer; `etag` |
-| Operations | `PUT /v1/docs/{collection}/{key}` with `If-Match` (create with `If-None-Match: *`), `GET`, `DELETE` (`If-Match`), `GET /v1/docs/{collection}?prefix=&limit=&cursor=`, `POST /v1/docs/{collection}:batch` (≤ 100 operations in one transaction). Optimistic concurrency by ETag (TD-6); conflicts are `412` |
-| Grants | A grant names collections with `read`, `write`, `delete`. A collection is created by an operator in `grants.yaml`, never by the runtime. A Run's authorisation envelope (MEM-7) applies to documents that carry a scope label |
-| Limits | Document ≤ 256 KiB; collection count, documents per collection and bytes per collection set at deploy; all counted in the agent's byte quota and write rate ([§2.4](#24-byte-quotas-what-postgres-can-and-cannot-enforce)) |
-| Indexes | Declared in `agent.yaml` (`docs.collections[].indexes` on named JSON paths); created by `ao deploy` through the migration job (DDL never runs in the service). Undeclared queries are key and prefix only |
-| Provenance and trust | Each document records the writing principal and the writing Run's trust and provenance (as Objective checklist entries do, MEM-8.3), so a tainted Run's writes are labelled |
-| Erasure, backup, export | Documents are in the subject index, the complete scan, the logical export and the fleet backup like every other table |
-| Not provided | Triggers, stored procedures, server-side code, cross-document transactions across collections of different agents |
+Later: a scoped per-agent store of JSON documents under grants, for Applications that need structured data of their own. It is not part of the current design: no table, endpoint, grant, quota or erasure path exists for it, and it is not in the roadmap's milestones. It is designed when an Application needs it.
 
 ---
 
@@ -753,22 +786,20 @@ Each is a named test; failures change the design, not the test. "Real Postgres" 
 | P7 | Abusive-agent load test (R-G6): one agent at 10× its limits (writes, intake, vector queries, index build) while 19 run at target; none of the 19 exceeds its stated degradation limit; the abuser hits quota or `429` |
 | P8 | Blob copy: kill the copier mid-interval and restore; blobs written in the last interval are reported missing, all others verify by checksum; a long base backup does not delay the copy; a base backup whose start time is ahead of the blob high-water mark is not offered by `ao restore`; GC and erasure leave the backup copy until retention |
 | P9 | Restore drill (monthly): `ao restore --to <time>` into a new cluster; per-agent route B; per-agent import with the HNSW rebuild; measure RTO; confirm recovery mode, the new cursor generation, blocked items, invalidated approvals and reset areas |
-| P10 | Restore state: after a restore no intake, claim, schedule fire or delivery happens before open; a Result cursor of the old generation gets `409 cursor_generation_stale` and the new generation re-read dedupes by `result_id`; a second restore, from a backup older than the first, yields a generation different from the first; a per-agent import replaces that agent's generation and stales its cursors; every approval open or answered at the restore point is invalid afterwards and the item must be re-approved; open questions are still held; `queued` items are still queued; a Trigger accepted in the lost window can be accepted again |
-| P11 | Tablespace full: fill one agent's tablespace volume; only that agent's writes fail with `53100`; others continue; no PANIC **[INFERENCE]** |
+| P10 | Restore state: after a restore no intake, claim, schedule fire or delivery happens before open; a Result cursor of the old generation gets `409 cursor_generation_stale` and the new generation re-read dedupes by `result_id`; a second restore, from a backup older than the first, yields a generation different from the first; a per-agent import replaces that agent's generation and stales its cursors; every approval open or answered at the restore point is invalid afterwards and the item must be re-approved; open questions are still held; `queued` items are still queued and a Harness that re-registers after the restore claims nothing until `ao recovery open`; a Trigger accepted in the lost window can be accepted again |
 | P12 | `pg_wal` pressure: fail the archive; stage cutoffs 1 to 3 fire at their thresholds; runway alert fires first |
 | P13 | Ledger: kill the data service between ledger append and database commit of an erasure and of a revocation; chain verification; a corrupted record stops start; shipping lag alert |
 | P14 | Detection: a PITR restore changes the timeline; the data service enters recovery mode for every agent before any listener serves; an import enters it too |
-| P15 | Erasure: a subject present in A and B with no platform link between them and absent from C; both found by subject index and scan, shown for review with no hold; then A and B (not C) are held, their parked and blocked Runs cancelled with scratch and stashes deleted, and the correlated items `failed(erased_input)`; content written to A after the first scan is found by the delta rescan; blobs; every area of A and B reset by slot tasks and the erasure is `done` only after their acknowledgements (a stopped Harness leaves it `pending`); the hold clears; a hold older than 15 minutes alerts; erasure of an operator subject pseudonymises the principal's display name and contact and clears source addresses, keeping IDs; callback payload contains no subject; a restore replays all of it |
+| P15 | Erasure: a subject present in A and B with no platform link between them and absent from C, and C holding an area copy of a repository that contains it; A and B are found by subject index and scan and shown for review with no hold; then A and B (not C) are held, their Runs cancelled with scratch and stashes deleted; after the cutoff A's still-running Run produced a Result that the orchestrator forwarded to C, and the delta pass on every agent finds it, so C joins the affected set, is held and its delta scanned, and a further pass adds no agent; a delta hit is revoked (hidden from reads) and not purged until the operator confirms it after the hold, a rejected hit's tombstone is lifted, and the finalisation record lists the confirmed delta hits; an agent registered after the cutoff is covered by the delta pass; the hold on an agent clears when its last purge batch commits, without waiting for the delta confirmation; `VACUUM` and `REINDEX` run afterwards under the `purge` slot, also during quiet hours, and the erasure is `done` only after they finish; every area of every agent, C included, is reset by `area.reset` tasks that run when each slot is not `Bound`, and the erasure is `done` only after their acknowledgements (a stopped Harness leaves it `pending`); a hold older than 15 minutes alerts; erasure of an operator subject pseudonymises the principal's display name and contact and clears `source` in `ao_control` and in every agent's `audit_events`, keeping IDs; callback payload contains no subject; a restore replays all of it |
 | P16 | Intake: a flood on the intake listener does not slow the agent listener; a `service` token is refused on every approve, erase, restore and recovery route; a runtime token is refused on intake and operator; each audience refuses the others' tokens; the trust stamp is the credential's ceiling and nothing the sender claims |
 | P17 | Delivery module: a `failed` Result is delivered with the Harness stopped; duplicate delivery is harmless to a deduplicating receiver; a broker restart re-claims lapsed deliveries; a slow receiver does not delay tool proxying |
-| P18 | Document store: ETag conflicts, quota counting, grants, erasure and export |
 | P22 | The Harness opens no inbound port (a port scan of every Harness container finds none), and an Extension that tries to bind a listener or register an inbound path is refused at `ao deploy` |
 | P23 | Delivery rendering: a redaction applied after a Result was delivered takes effect on a replay; the claim response is the final request, and the broker's container holds no database credential and no template engine; `event` and `erasure` deliveries are rendered the same way |
 | P24 | Runtime network attach: `ao deploy` of a new agent connects `data-service` and `broker` with `docker network connect` and neither restarts; existing Harness streams and tokens survive; the agent listener binds only on registered `harness-net-*` subnets; a recreate followed by `ao deploy` restores every attachment; an agent added with new secrets (role passwords, broker secrets) is picked up from the shared secrets directories on rescan with no container recreated **[INFERENCE: Compose behaviour]** |
-| P25 | Postgres major upgrade: after the procedure of §5.10 the start does not enter recovery mode, every agent's cursor generation has been replaced and every cursor gets `409 cursor_generation_stale` once; starting without `ao upgrade finish` stops the start; the first base backup of the new major becomes `restorable` |
-| P26 | Logical import: an import under a new name from a bundle of another platform runs with `--no-owner --no-acl --exit-on-error` in three passes and needs no source role; objects belong to the target owner and the runtime role holds every grant, sequences and default privileges included; the bundle's `db_uuid` and the extension comments are left out and a fresh `db_uuid` is in; a bundle whose schema is older is migrated forward after the restore; replaying the whole ledger re-applies an erasure finalised before or after the bundle was taken, reopens a request without finalisation as a pending erasure, and changes nothing when run twice; every import ends in recovery mode with a new cursor generation |
-| P27 | Slot tasks: an erasure or restore is `done` only after the Harness acknowledges every `area.reset` and `scratch.wipe`; with the Harness stopped it stays `pending`; a slot with an open task is bound to no Run; a deploy that lowers the slot count or removes an area, and `ao agent retire`, delete the orphaned volumes and their inventory rows |
-
+| P25 | Postgres major upgrade: after the procedure of §5.10 the start does not enter recovery mode, every agent's cursor generation is unchanged and no cursor is stale; starting without `ao upgrade finish` stops the start; the first base backup of the new major becomes `restorable` |
+| P26 | Logical import: an import of a bundle of the same platform and agent runs with `--no-owner --no-acl --exit-on-error` in three passes and needs no source role; objects belong to the target owner and the runtime role holds every grant, sequences and default privileges included; the bundle's `db_uuid` and the extension comments are left out and a fresh `db_uuid` is in; a bundle with a different platform ID or agent ID is refused; a bundle whose schema is older is migrated forward after the restore; every stash blob is deleted; replaying the ledger in sequence order re-applies an erasure finalised before or after the bundle was taken, does not re-apply the retirement of an agent that the import S-record superseded, reopens a request without finalisation as a pending erasure that needs the selectors re-entered (a selector whose HMAC tokens differ from the record's is refused), and changes nothing when run twice; every import ends in recovery mode with a new cursor generation |
+| P27 | Slot tasks: an erasure or restore is `done` only after the Harness acknowledges every `area.reset` and `scratch.wipe`; with the Harness stopped it stays `pending`; a slot with an open task is bound to no Run; after a restore or import the tasks run on slots of items now `blocked(restore_review)` without those items ending, and `ao recovery open` is then possible; a deploy that lowers the slot count or removes an area, and `ao agent retire`, delete the orphaned volumes directly and their inventory rows, and a volume whose deletion failed keeps the agent `pending` |
+| P28 | Erasure inventory: the conformance test fails when a table with a `text`, `jsonb` or `bytea` column in an agent database or `ao_control` is absent from the inventory of §6.1; erasure reaches `human_requests.view`, `egress_log` paths and the idempotency store of a seeded subject, and redaction leaves `view_digest` and `args_hash` |
 ---
 
 ## 9. External facts relied on
@@ -778,19 +809,18 @@ Each is a named test; failures change the design, not the test. "Real Postgres" 
 | `SET LOCAL` lasts only till the end of the current transaction | [SET](https://www.postgresql.org/docs/18/sql-set.html) |
 | `NOTIFY` queue (8 GB): a full queue fails `NOTIFY` transactions at commit; a listening session in a long transaction blocks cleanup | [NOTIFY](https://www.postgresql.org/docs/18/sql-notify.html) |
 | Advisory locks at session and transaction level; `pg_locks.database` | [explicit locking](https://www.postgresql.org/docs/18/explicit-locking.html), [pg_locks](https://www.postgresql.org/docs/18/view-pg-locks.html) |
-| Continuous archiving restores an entire cluster, not a subset; a full `pg_wal` file system causes a PANIC shutdown; archive failure accumulates WAL; `archive_timeout`; incremental backups; recovery targets; a new timeline after recovery; tablespace caveats | [continuous archiving](https://www.postgresql.org/docs/18/continuous-archiving.html), [WAL config](https://www.postgresql.org/docs/18/runtime-config-wal.html) |
+| Continuous archiving restores an entire cluster, not a subset; a full `pg_wal` file system causes a PANIC shutdown; archive failure accumulates WAL; `archive_timeout`; incremental backups; recovery targets; a new timeline after recovery | [continuous archiving](https://www.postgresql.org/docs/18/continuous-archiving.html), [WAL config](https://www.postgresql.org/docs/18/runtime-config-wal.html) |
 | `pg_export_snapshot` is valid until the exporting transaction ends; `pg_database_size` | [admin functions](https://www.postgresql.org/docs/18/functions-admin.html) |
 | `pg_dump` is consistent under concurrent use, `-j` uses `njobs + 1` connections, `--snapshot` | [pg_dump](https://www.postgresql.org/docs/18/app-pgdump.html) |
-| Tablespaces: a database's tablespace holds its catalogs and temp files; tablespaces are not autonomous and cannot be backed up individually | [tablespaces](https://www.postgresql.org/docs/18/manage-ag-tablespaces.html) |
 | `CREATE DATABASE` and `CREATE TABLESPACE` synopses have no size limit; `CONNECTION LIMIT` is approximate and not applied to superusers or background workers | [CREATE DATABASE](https://www.postgresql.org/docs/18/sql-createdatabase.html), [CREATE TABLESPACE](https://www.postgresql.org/docs/18/sql-createtablespace.html) |
 | `max_connections` default 100; `reserved_connections`; `temp_file_limit`; `maintenance_work_mem` | [connection](https://www.postgresql.org/docs/18/runtime-config-connection.html), [resource](https://www.postgresql.org/docs/18/runtime-config-resource.html) |
 | `max_slot_wal_keep_size` default `-1` (unlimited retention by slots) | [replication settings](https://www.postgresql.org/docs/18/runtime-config-replication.html) |
 | `ALTER ROLE … SET` applies a configuration default to a role | [ALTER ROLE](https://www.postgresql.org/docs/18/sql-alterrole.html) |
 | A running container can be connected to a further network | [docker network connect](https://docs.docker.com/reference/cli/docker/network/connect/) |
-| CloudNativePG recovery bootstraps a **new** cluster, not in place; physical backups only, `pg_dump` is not managed; tablespace add or remove needs a new base backup; a separate `walStorage` volume; a single cluster per database is the vendor recommendation | [recovery](https://cloudnative-pg.io/docs/1.31/recovery/), [backup](https://cloudnative-pg.io/docs/1.31/backup/), [tablespaces](https://cloudnative-pg.io/docs/1.31/tablespaces/), [storage](https://cloudnative-pg.io/docs/1.31/storage/), [FAQ](https://cloudnative-pg.io/docs/1.31/faq/) |
+| CloudNativePG recovery bootstraps a **new** cluster, not in place; physical backups only, `pg_dump` is not managed; a separate `walStorage` volume; a single cluster per database is the vendor recommendation | [recovery](https://cloudnative-pg.io/docs/1.31/recovery/), [backup](https://cloudnative-pg.io/docs/1.31/backup/), [storage](https://cloudnative-pg.io/docs/1.31/storage/), [FAQ](https://cloudnative-pg.io/docs/1.31/faq/) |
 | `pg_checkpoint` is a predefined role that may run `CHECKPOINT`; `pg_restore` has `--exit-on-error` and `-L` list files that select which archive entries are restored | [predefined roles](https://www.postgresql.org/docs/18/predefined-roles.html), [pg_restore](https://www.postgresql.org/docs/18/app-pgrestore.html) |
 
-Not verified against a primary source (**[INFERENCE]**), each a test in §8: that a full tablespace volume produces a per-agent `ERROR` and never a server stop (P11); the full-page-write multiplier of the WAL volume; the shared notification queue's cross-database coupling (the no-`LISTEN` rule is conservative either way); that Compose keeps runtime network attachments across a restart, does not recreate an unchanged container, and shows files added to a mounted secrets directory to the running container (P24); that `pg_restore --no-owner --no-acl` with a `-L` list that omits extension comments restores without any source role or extension-owner privilege (P26); HNSW build time at 1M vectors; Docker Desktop on macOS network behaviour for runtime attachment.
+Not verified against a primary source (**[INFERENCE]**), each a test in §8: the full-page-write multiplier of the WAL volume; the shared notification queue's cross-database coupling (the no-`LISTEN` rule is conservative either way); that Compose keeps runtime network attachments across a restart, does not recreate an unchanged container, and shows files added to a mounted secrets directory to the running container (P24); that `pg_restore --no-owner --no-acl` with a `-L` list that omits extension comments restores without any source role or extension-owner privilege (P26); HNSW build time at 1M vectors; Docker Desktop on macOS network behaviour for runtime attachment.
 
 ---
 
@@ -798,9 +828,9 @@ Not verified against a primary source (**[INFERENCE]**), each a test in §8: tha
 
 | From | Needed | Used in |
 |---|---|---|
-| Execution (§5.6, §3.1, §3.3, §2) | The `restore_review` block reason and `agent_state.mode = 'recovery'`; the runner operations `area.reset` and scratch wipe that slot tasks drive, and the rule that a slot with an open task is bound to no Run; scratch and stash deletion when a Run is cancelled; the exclusion of data-service-executed job kinds from the incarnation predicate | §1.8, §5.3, §5.6, §6.1 |
+| Execution (§5.6, §3.1, §3.3, §2) | The `restore_review` block reason and `agent_state.mode = 'recovery'`, which the claim transaction refuses while set and which only `ao recovery open` clears; the runner operations `area.reset` and scratch wipe that slot tasks drive, their execution on any slot that is not `Bound`, and the rule that a slot with an open task is bound to no Run; the runner's `hello` carrying the agent's cursor generation, so that a restored or imported agent resets the runner's controller state; scratch and stash deletion when a Run is cancelled; the exclusion of data-service-executed job kinds from the incarnation predicate | §1.8, §5.3, §5.6, §6.1 |
 | Execution (§4.7) | The maintenance Work-item kind `erasure` | §6.2 |
-| Memory (MEM-9, MEM-11.1) | The erasure job entry points (subject index, complete scan), the restore checks | §5.6, §6 |
+| Memory (MEM-9, MEM-11.1) | The erasure procedure (MEM-9.7) and its job entry points: subject index, complete scan, delta revoke and purge, `VACUUM` and `REINDEX`; the cascade handlers of the inventory; the restore checks | §5.6, §6 |
 | Orchestration | Results and Result cursors that carry the agent's opaque cursor generation, compared for equality, and `409 cursor_generation_stale` on the Results API; the `deliveries` transport table with kinds `result`, `event` and `erasure` | §3.5, §5.3, §5.10 |
 | Operations (§6) | The alert rules of §2.7 rendered by `ao deploy` | §2.7 |
 | Trust and egress (§5, §2, §3.6) | The broker, its listeners and the per-slot and per-agent networks of §1.3, the broker's authorise, log and binding calls and its fetch of tool declarations and egress config on the internal API (approval consumption is checked by the data service when the broker presents a call), the rule that authenticated outbox delivery is not subject to tool sink rules, and the invalidation of every open or answered approval at restore and import | §1.3, §3.1, §3.5, §5.3 |
@@ -819,5 +849,7 @@ Not verified against a primary source (**[INFERENCE]**), each a test in §8: tha
 | HNSW rebuild time at 1M vectors and the per-agent import RTO | M7 | A target, not a number (§5.8) |
 | Erasure outside the platform (orchestrator stores, recipients) | M7 | The callback contract is defined; whether n8n or Kestra integrations are shipped is not decided |
 | Postgres major version | M0.5 | TD-2; [operations.md §2.9](operations.md#29-extensions-and-the-postgres-version): pgvector 1.0.0 is available for PostgreSQL 18 and 19 on CloudNativePG, so the major version is chosen on its own merits. Links here are to PostgreSQL 18 |
-| High availability of Postgres; tablespace-per-agent profile on Kubernetes | Later | Compose has single instances; CloudNativePG gives replicas and failover, not defined here |
+| High availability of Postgres | Later | Compose has single instances; CloudNativePG gives replicas and failover, not defined here |
+| `tablespace-quota` profile: a tablespace per agent on a bounded file system (a PVC, an XFS project quota) as a physical backstop to the service quota | Later | Its test: a full tablespace volume stops only that agent's writes (`53100`) and never the server **[INFERENCE]**; `ao deploy` takes a new base backup after creating a tablespace, and under CloudNativePG recovery fails until it does |
+| Application document store | Later | A scoped per-agent store of JSON documents ([§7](#7-application-document-store-later)); not designed until an Application needs it |
 | Capacity numbers | M7 | The load test; §0.4 is arithmetic and defaults are proposals |

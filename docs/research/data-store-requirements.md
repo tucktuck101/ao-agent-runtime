@@ -32,7 +32,7 @@ The append-only history of every message, model response, tool call, tool result
 | Atomicity | Each entry is appended atomically. Appending a tool result and completing its journal record happen as one step. |
 | Access | Append; read a whole Session in order; read the latest N entries; look up a Session by its thread key. |
 | Volume | The largest item, dominated by tool results. Illustrative: 50–500 KB per Run, roughly 11–113 GB a year per agent at 500 Runs a day. Large tool results go to separate blob storage and are referenced from the log. |
-| Retention | Session text is kept indefinitely as evidence for **Memory** ([ADR-0011](../adr/0011-memory-architecture.md)) and stays hot; archival is Later. Entries are never updated, with one audited exception: an operator redaction replaces or removes one entry to honour an erasure. Whole Sessions are removed only by a deliberate deletion or erasure, never entries from the middle. |
+| Retention | Session text is kept indefinitely as evidence for **Memory** ([ADR-0011](../adr/0011-memory-architecture.md)) and stays hot in unpartitioned tables; archival is Later. Entries are never updated, with one audited exception: an operator redaction replaces or removes one entry to honour an erasure. Whole Sessions are removed only by a deliberate deletion or erasure, never entries from the middle. |
 | Concurrency | Up to 4 concurrent Runs per agent, one per Session; later, parallel **Sub-runs** write their own Sessions. |
 | Latency | Appends under 10 ms (every turn); rebuilding a Context happens once per Run. |
 | Query | Inspect and replay a Run; usage and cost totals; full-text search (**should**; keyword search over indexed chunks for `search_sessions`). |
@@ -87,7 +87,7 @@ Statement, status, `done_when` check, JSON progress checklist, review schedule a
 
 ### 6. Schedule bookkeeping and Budget spend ledger
 
-For each schedule: when it last fired, when it fires next, its failure streak, and whether it is paused (definitions live in agent.yaml and Extensions). The spend ledger has one row per model or embedding attempt, charged when it settles: tokens in, out and cached, cost in USD, model, price version, and links to Run, Objective and schedule. A payload manifest per attempt lets the Run viewer show what was sent and received.
+For each schedule: when it last fired, when it fires next, its failure streak, and whether it is paused (definitions live in agent.yaml and Extensions). The spend ledger has one row per model or embedding attempt, charged when it settles: tokens in, out and cached, cost in USD, model, price version, and links to Run, Objective and schedule. A full manifest of the references behind each attempt lets `ao inspect` show what was sent and received.
 
 | Property | Requirement |
 |---|---|
@@ -95,13 +95,13 @@ For each schedule: when it last fired, when it fires next, its failure streak, a
 | Atomicity | **Must** record a firing and create its Work item in one step; each model call is charged in the same step as its model-call Session entry. |
 | Access | Find due schedules; the Run's total spend before every call, so the total must be cheap (a running total or an indexed sum). A daily cap is Later. |
 | Volume | Spend ledger: about 10,000 attempts a day per agent plus retries, about 200 bytes each. |
-| Retention | Spend rows kept 1 year, rolled up into daily totals after 90 days; schedule state lasts as long as its schedule. |
+| Retention | Attempt rows are kept with their Session, with no purge or rollup; schedule state lasts as long as its schedule. |
 | Query | Cost per day, Objective, schedule, model and Trust level; cache-hit rate over time. |
 | Time | All times stored in UTC; each schedule carries its own time zone for evaluating cron, including daylight-saving changes. |
 
 ### 7. Intake and delivery bookkeeping
 
-Dedup and coalescing keys with rate-limit counters; one **Result** per Work item (the **Outcome**, typed fields, artefact references) plus a delivery outbox (one record per callback delivery, with retries, claimed by the broker's delivery module); correlation bindings; config versions (a hash mapped to a snapshot of agent.yaml, prompts and tool definitions).
+Dedup keys with rate-limit counters; one **Result** per Work item (the **Outcome**, typed fields, artefact references) plus a delivery outbox (one record per callback delivery, with retries, claimed by the broker's delivery module); correlation bindings; config versions (a hash mapped to a snapshot of agent.yaml, prompts and tool definitions).
 
 | Property | Requirement |
 |---|---|
@@ -122,7 +122,7 @@ The workspace has persistent **areas** (declared per agent and instantiated as o
 | Volume | Workspace: quotas per area, per scratch and per agent (120 GiB by default). Blobs: likely larger than the Session logs; a quota per agent. |
 | Retention | Areas: managed by the Application and the agent, never pruned by the Harness; an area copy over its quota is reset; provenance comes from the Run bindings and journal records. Blobs: expire after 90 days unless cited by Memory; garbage-collected once nothing refers to them. |
 | Backup | Blobs are copied continuously; workspaces are not backed up. After a restore, persistent areas are wiped and re-created (re-clone). Blobs written in the last copy interval may be missing; the restore reports them. |
-| Security | **Must** keep the state store, blobs and credentials outside the workspace, where tools cannot reach them. Erasure resets every area copy of the affected agents and cancels their Runs, which deletes their scratch, so no scan of workspace files is needed. |
+| Security | **Must** keep the state store, blobs and credentials outside the workspace, where tools cannot reach them. Erasure resets every area copy on every agent of the platform (areas cannot be scanned) and cancels the Runs of the affected agents, which deletes their scratch, so no scan of workspace files is needed. |
 
 ### 9. Memory
 
@@ -137,22 +137,9 @@ The workspace has persistent **areas** (declared per agent and instantiated as o
 | Retention | Kept indefinitely; removed only by a deletion cascade. Superseded Observations are kept for audit unless purged by deletion. |
 | Concurrency | Maintenance jobs are leased rows with one writer per scope and run alongside Runs; Observation updates are versioned. |
 | Latency | Building the briefing must take under about 200 ms before a Run starts; recall within a Run is under 1 s. |
-| Security | External-derived items are labelled with their trust and shown quoted as data; reading one marks the Run's Exposure. Items held for deletion reasons are never returned. Scope filters **must** be enforced by the store query and re-checked at hydration, not only after it. |
+| Security | Everything a Run writes is `external`, labelled with its trust and shown quoted as data; `operator` items come only from the operator surface. Items held for deletion reasons are never returned. Scope filters **must** be enforced by the store query and re-checked at hydration, not only after it. |
 
-### 10. Application documents
-
-JSON documents in collections per agent, with versioned updates, replacing server-side plugins. Each records the writing principal and the writing Run's trust and provenance.
-
-| Property | Requirement |
-|---|---|
-| Durability | **Must** be durable; they are application state. |
-| Atomicity | Versioned writes (`If-Match`); a batch of up to 100 operations commits as one transaction within one collection set of one agent. |
-| Access | Get by key, list by prefix, indexes on declared JSON paths only. |
-| Volume | Documents up to 256 KiB; counts and bytes limited per collection and counted in the agent's quota. |
-| Retention | Kept until deleted by the Application or by erasure. |
-| Security | Access only through collections named in `grants.yaml`; in the subject index, the deletion cascade, the export and the backup like every other table. |
-
-### 11. Platform control state and the ledger
+### 10. Platform control state and the ledger
 
 The agent registry, credentials and their generations, operator principals, quotas, heavy-job slots, the erasure job table and each agent's opaque result-cursor generation token live in the control database. Restore detection compares the Postgres timeline internally against the platform's recorded baseline. The ledger (M7), outside every database, holds only erasure and security records (revocations, retirements), kept there so that erasures are re-applied after a restore.
 
@@ -164,7 +151,7 @@ The agent registry, credentials and their generations, operator principals, quot
 | Retention | Indefinitely (small and hashed). |
 | Security | **Must** hold no content: IDs, hashed subject keys and counters only. Hash-chained. |
 
-**Retention, settled.** Session text is kept indefinitely as evidence (item 2, changed from 90 days). Blobs expire after 90 days unless Memory cites them (item 8). Finished Work items still expire after 90 days (item 1).
+**Retention, settled.** Application documents (a per-agent document store) are Later and have no state here. Session text is kept indefinitely as evidence (item 2, changed from 90 days). Blobs expire after 90 days unless Memory cites them (item 8). Finished Work items still expire after 90 days (item 1).
 
 ## Cross-cutting requirements
 
@@ -174,14 +161,14 @@ These apply to the store as a whole. The R-numbers refer to [data-store-prior-ar
 |---|---|---|
 | R13 | Several writers (concurrent Runs of one agent, and many agents on one server) coordinate safely: Work items are claimed under epochs and fencing by an owning Incarnation, and shared objects use versioned updates. Replaces the single-writer requirement ([ADR-0015](../adr/0015-load-target-team-tier-external-orchestration.md)) | Must |
 | R16 | The schema is versioned and migrated forward, expand-only with an additive API until the first contract migration, with N and N-1 versions of the service and Harness both supported and the previous version recoverable | Must |
-| R20 | All durable state can be backed up without pausing any agent (base backups, a continuous WAL archive and continuous blob copy), and restored to a point in time, with a tested restore and a ledger (M7) that re-applies erasures and security records. After a restore every item that was running or parked is blocked for operator review (queued items stay queued), questions are held and every open or answered approval is invalidated. Restoring one agent is a logical export and import that replays the agent's whole ledger. Deleted data stays in backups until they expire (30 days by default) | Must |
+| R20 | All durable state can be backed up without pausing any agent (base backups, a continuous WAL archive and continuous blob copy), and restored to a point in time, with a tested restore and a ledger (M7) that re-applies erasures and security records. After a restore every item that was running or parked is blocked for operator review (queued items stay queued), questions are held and every open or answered approval is invalidated. Restoring one agent is a logical export and import that replays the agent's whole ledger and restores the same agent on the same platform only. Deleted data stays in backups until they expire (30 days by default) | Must |
 | R3 | Each entry has a fixed type and timestamp plus a flexible JSON body; entries of unknown types are kept, not rejected | Should |
 | R21 | Growth is measured per kind of data and per agent against a byte quota, and old Sessions are compressed (separate from Context compaction); archival is Later | Should |
 | R22 | High-volume diagnostic writes do not share the write path with Session, journal and queue writes | Should |
-| R23 | Status pages, the CLI and viewers can read while the agent writes | Should |
+| R23 | Status pages, the CLI and `ao inspect` can read while the agent writes | Should |
 | R24 | One set of conformance tests runs against every storage backend | Should |
 | R28 | A Session can be exported to a documented, human-readable line format, and imported for test fixtures | Should |
-| R29 | Erasure is complete inside the platform: live stores at once, and derived copies in every agent found through the subject index and a complete scan; the boundary outside is documented | Must |
+| R29 | Erasure is complete inside the platform: live stores at once, derived copies in every agent found through the subject index and a complete scan, and every area copy on every agent reset; the boundary outside is documented | Must |
 | R30 | One agent cannot take the others down: per-agent connection allocation, byte quota, write rate and heavy-job slots | Must |
 
 ## Scale and topology

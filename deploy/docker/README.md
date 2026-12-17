@@ -8,7 +8,7 @@ Two compose files: one **platform** per factory (`deploy/platform/` once split o
 
 | Service | Contents | Database credentials |
 |---|---|---|
-| `data-service` | Domain operations for every agent, routed by the caller's credential; four listeners (agent, intake, operator, internal); blobs; schedules; erasure coordinator; backup jobs; the ledger writer (M7); the read-only Run viewer | Yes |
+| `data-service` | Domain operations for every agent, routed by the caller's credential; four listeners (agent, intake, operator, internal); blobs; schedules; erasure coordinator; backup jobs; the ledger writer (M7); the audited inspect API behind `ao inspect` | Yes |
 | `broker` | Credential broker and egress proxy: the only network route of tool runners and the Harness's tunnel to its model provider; plus the delivery module that sends signed Result callbacks from the outbox | No |
 | `postgres` | One server: `ao_control` and a database per agent; pgvector and `pg_textsearch`; `pg_wal` on its own volume; WAL archiving. No pooler: the data service holds bounded pools per agent | n/a |
 | ledger volume (M7), backup target | An append-only record of erasures and security events outside every database; base backups, the WAL archive and copied blobs on a separate disk | n/a |
@@ -39,7 +39,7 @@ Per-agent networks (`harness-net-<agent>` and the per-slot `egress-<agent>-<slot
 
 ## `ao deploy`
 
-`ao deploy [--plan]` provisions the deployment from `agent.yaml` and the operator-owned files: the agent's roles and database, credentials and secrets, expand migrations, grants, schedules and Objectives, tool declarations, prices, alert rules, and the generated slot services and networks. `--plan` shows the effect on every registered agent and refuses a 21st agent or an unsupported engine version.
+`ao deploy [--plan]` provisions the deployment from `agent.yaml` and the operator-owned files: the agent's roles and database, credentials and secrets, expand migrations, grants, schedules and Objectives, tool declarations, prices, alert rules, and the generated slot services and networks. `ao deploy` and `ao agent retire` delete the orphaned volumes of a removed slot or retired agent directly; the only slot tasks are `area.reset` and `scratch.wipe`. `--plan` shows the effect on every registered agent and refuses a 21st agent or an unsupported engine version.
 
 ## Planned properties
 

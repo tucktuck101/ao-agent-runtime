@@ -23,7 +23,7 @@ A unit of work the runtime hands to the agent because of a **Trigger**. It has a
 _Avoid_: Task, job, request
 
 **Correlation ID**:
-The name every **Trigger** submitted to the intake or operator API carries for one logical operation across retries: chosen by the caller, or minted by `ao run`. Internal items (schedule firings from `agent.yaml`) have none. It binds to exactly one **Work item** and one **Result**. A repeat with the same content returns the existing **Work item**; the same ID with different content is refused (`409`). **Triggers** are never merged or coalesced.
+The name every **Trigger** submitted to the intake or operator API carries for one logical operation across retries: chosen by the caller, or minted by `ao run`. Schedule firings have none. It binds to exactly one **Work item** and one **Result**. A repeat with the same content returns the existing **Work item**; the same ID with different content is refused (`409`). **Triggers** are never merged or coalesced.
 _Avoid_: Request ID, idempotency key
 
 **Run**:
@@ -47,11 +47,11 @@ The rule that builds the **Context** from a **Session**: clearing old tool resul
 _Avoid_: Compaction (as the general term), memory management
 
 **Extension**:
-A unit of **Application** code that registers tools and hooks with the **Harness**; it cannot register schedules (those come only from `agent.yaml`) or inbound paths. It holds no secrets.
+A unit of **Application** code that registers tools and hooks with the **Harness**; it cannot register schedules (those come only from `agent.yaml` and from approved **Objectives**) or inbound paths. It holds no secrets.
 _Avoid_: Plugin, module, add-on
 
 **Human request**:
-A request the agent needs a person to resolve before it can continue, of exactly two kinds: an `approval` of one tool call (`allow_once`, `always_allow` or `deny`; `always_allow` only for an `admin`, and never for a skill install, an **Objective** approval or a destructive effect), answerable only by an **Operator principal** whose role is `approver` or `admin` through `ao approve`, or a `question`, answered through `ao answer` by any `approver` or `admin` (it has no addressee; one per-agent cap bounds the open questions), whose answer is information and never authority (it is stamped at the answering credential's ceiling, `operator`). It falls back to a default when it expires. A blocked **Work item** is not a **Human request**: an operator resolves it with `ao work` or `ao recovery review`.
+A request the agent needs a person to resolve before it can continue, of exactly two kinds: an `approval` of one tool call (`allow_once`, `always_allow` or `deny`; `always_allow` only for an `admin`, and never for a skill install, an **Objective** approval or a destructive effect), answerable only by an **Operator principal** whose role is `approver` or `admin` through `ao approve`, or a `question`, answered through `ao answer` by any `approver` or `admin` (it has no addressee; one per-agent cap bounds the open questions), whose answer is information and never authority (it is stamped at the answering credential's ceiling, `operator`). It falls back to a default when it expires. A blocked **Work item** is not a **Human request**: an operator resolves it with `ao work` or `ao recovery review`, and an **Erasure hold** also ends it.
 _Avoid_: Prompt, ask, interrupt, HITL request
 
 **Parked run**:
@@ -59,7 +59,7 @@ A **Run** suspended while it waits on a **Human request**. The answer moves the 
 _Avoid_: Paused, blocked, waiting run
 
 **Objective**:
-A standing goal the agent pursues across many **Runs**. It has a status, a progress checklist and an optional review schedule. The agent can only propose that it is done; an independent check confirms it.
+A standing goal the agent pursues across many **Runs**. It has a status, a progress checklist and, once approved, an optional review schedule. The agent can only propose that it is done; an independent check confirms it.
 _Avoid_: Goal, task, mission, target
 
 **Budget**:
@@ -170,7 +170,7 @@ _Avoid_: Node, subject (except as a **Memory** scope), object
 The typed IDs of everything the data service served to one **Run** through a governed read (**Facts**, **Session** entries, **Objective** checklist entries and blobs), recorded in the read's `tool_result` **Session** entry (`origin.items`) in the transaction that serves the read. It is a property of **Session** entries, not a separate table. An erasure's deletion cascade follows those entries (a **Run** is never traced by what it read: the **Erasure hold** cancels every non-terminal **Run** of the agent).
 
 **Erasure hold**:
-The state an erasure of any kind (subject, `--session` or redaction) puts one agent in. A subject erasure holds an agent only after an operator has confirmed hits on it, during a pass of its reviewed loop (the scan and the review run with no hold; an agent with no confirmed hits is never held); a `--session` erasure or redaction holds the one agent it names. In the hold transaction the confirmed set is revoked, deliveries are paused, new claims stop and every non-terminal **Run** of the agent is cancelled with the one reason `erased` (with `effects_unknown` when an external or destructive effect had started), which deletes its **Scratch area** and stashes; a correlated **Work item** ends `failed` with that reason, and the orchestrator may retry it at once (a held agent queues the retry, and a later pass may cancel it again). The hold is released when that agent's purge commits. The subject loop ends when a review closes with no confirmed hit, every **Private area** copy of every agent has been reset and acknowledged, and every **Run** that was non-terminal when the area reset tasks were created has ended (a fixed set). Areas mirror upstream sources: a refill from an upstream that still contains the subject is new ingestion, outside the erasure. The hold has no human step and alerts after 15 minutes. One erasure is active per platform; further requests queue.
+The state an erasure of any kind (subject, `--session` or redaction) puts one agent in. A subject erasure holds an agent only after an operator has confirmed hits on it, during a pass of its reviewed loop (the scan reads every registered agent, held or not, and the review runs with no hold; an agent with no confirmed hits is never held); a `--session` erasure or redaction holds the one agent it names. In the hold transaction the confirmed set is revoked, deliveries are paused, new claims stop, an area reset is created for each slot of the agent, and every non-terminal **Run** of the agent is cancelled with the one reason `erased` (with `effects_unknown` when an external or destructive effect had started), which deletes its **Scratch area** and stashes; a correlated **Work item** ends `failed` with that reason, and the orchestrator may retry it at once unless its **Result** carries `input_erased` (a held agent queues the retry, and a later pass may cancel it again). The hold is released when that agent's purge commits. The subject loop ends when a review closes with no confirmed hit, every **Private area** copy of every agent has been reset and acknowledged (a slot that a Run of the fixed wait set unbinds from or ends on is reset again), and every **Run** that was non-terminal when the area reset tasks were created has ended (a fixed set). Areas hold copies of upstream sources and what **Runs** wrote there: a refill from an upstream that still contains the subject is new ingestion, outside the erasure. The hold has no human step and alerts after 15 minutes. One erasure is active per platform; further requests queue.
 
 ### Data platform and operations
 
@@ -187,7 +187,7 @@ An explicit permission for one credential to read or write something in the **Da
 _Avoid_: Permission, role, ACL, access
 
 **Delivery module**:
-The part of the **Broker** process that sends **Results**, events and erasure notices to **Callbacks**, delivering at least once: a delivery is complete on a `2xx` answer or when the 72-hour delivery window ends.
+The part of the **Broker** process that sends **Results** and events to **Callbacks**, delivering at least once: a delivery is complete on a `2xx` answer or when the 72-hour delivery window ends.
 
 **Callback**:
 An operator-registered HTTPS destination to which the **Delivery module** posts **Results**, signed as Standard Webhooks.
@@ -197,12 +197,16 @@ _Avoid_: Webhook (on its own)
 The `generation` half of a **Result** cursor `(generation, seq)`. It is an opaque random token per agent, minted when a restore is detected and on every per-agent import; clients compare it only for equality. A client presenting a cursor whose generation differs from the current one gets `409 cursor_generation_stale`, re-reads from the start and dedupes by `result_id`.
 
 **Operator principal**:
-A named person known to the **Platform**, identified by an Ed25519 key pair (`ao keygen`; an `admin` registers the public key; the CLI obtains each 15-minute token by signing a stateless, server-HMAC'd, timestamped challenge bound to the platform ID, with no database row), with one of three fixed roles per agent: `viewer` (read-only, through `ao inspect`), `approver` or `admin`. Removing a key stops new tokens and outstanding tokens expire; disabling the principal is the immediate cut-off. Approvals, erasures, `always_allow` answers and role changes (the last three need `admin`) and config changes are recorded against an **Operator principal**.
+A named person known to the **Platform**, identified by an Ed25519 key pair (`ao keygen`; an `admin` registers the public key; the CLI obtains each 15-minute token by signing a stateless, server-HMAC'd, timestamped challenge bound to the platform ID, with no database row, and pins the platform ID per server), with one of three fixed roles per agent: `viewer` (read-only, through `ao inspect`), `approver` or `admin`. A token carries its key ID and every request checks that the key is still registered, so removing a key cuts access at once; disabling the principal is the full cut-off. Approvals, erasures, `always_allow` answers and role changes (the last three need `admin`) and config changes are recorded against an **Operator principal**.
 _Avoid_: Admin, operator account
 
 **Service credential**:
-A credential held by a system (the orchestrator or a script) with scoped rights. It can never approve a **Human request**.
+A credential held by a system (the orchestrator or a script) with scoped rights. It belongs to a **Service principal**, and it can never approve a **Human request**.
 _Avoid_: API key, bot account
+
+**Service principal**:
+The stable identity of one agent's orchestrator integration, distinct from any single credential. **Service credentials** belong to it, and rotating one issues a new credential for the same **Service principal**. Correlations, cancelling its own work and reading its own **Results** are by **Service principal**, so they survive rotation, a parked **Run** and a router restart; the ID of the issuing credential stays on records for audit.
+_Avoid_: Service account, bot user
 
 **Recovery mode**:
 The fail-closed state an agent is in after a restore or import until an operator opens it. Every **Work item** that had started is blocked, queued items stay queued, no claim is made (the claim transaction refuses while the mode is set), every open or answered approval is invalidated, open questions are held and **Private areas** are reset. It is the value `agent_state.mode = 'recovery'`, the only recovery flag; only `ao recovery open` ends it, and the Harness start-up does not. After a fleet restore it is refused until policy has been re-applied with `ao deploy`.

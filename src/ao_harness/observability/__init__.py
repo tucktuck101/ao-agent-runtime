@@ -1,1 +1,4 @@
-"""Observability: structured logs, the health check, status reporting and OpenTelemetry profiles."""
+"""Observability: structured logs, the health check and status reporting.
+
+OpenTelemetry spans carry opaque references, never content.
+"""

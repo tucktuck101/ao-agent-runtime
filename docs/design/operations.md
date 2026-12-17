@@ -15,7 +15,7 @@ Nothing here is implemented. Names of tables, endpoints, CLI flags and files are
 | 3 | TLS boundary, secret distribution, credentials, operator principals, the secret inventory |
 | 4 | Secret scrubbing |
 | 5 | Tool declarations |
-| 6 | Observability: spans, metrics, alerts, profiles, `ao inspect`, Harness readiness |
+| 6 | Observability: spans, metrics, alerts, `ao inspect`, Harness readiness |
 | 7 | What operations needs from backup, restore and cluster governance (owned by [data-platform.md](data-platform.md)) |
 | 8 | Commands, files and settings |
 
@@ -42,7 +42,7 @@ These belong to other owners. If their final shape differs, only the names here 
 - **Provider limits** are per agent key: each agent's Harness holds its own provider workspace or project key, which gives attribution and per-workspace or per-project limits. Organization-level limits are shared by every agent on the account. There is no platform limiter (§1.8).
 - **Identity** is a per-agent credential exchanged for short-lived tokens. Operators are individual principals with three fixed roles; each 15-minute token is obtained by signing a stateless challenge with the operator's Ed25519 key; service credentials never approve (§3).
 - **TLS** is required on every connection that crosses a host boundary. On a single Compose host there is no internal PKI (§3.2).
-- **Telemetry** has two profiles: `metadata` (default) and `reference`. Content is reached through `ao inspect`, never exported (§6.5, §6.8).
+- **Telemetry** has one profile, with no setting: spans carry identifiers, enumerations, counts, durations, costs and the opaque entry and journal references that `ao inspect` resolves. Content is reached through `ao inspect`, never exported (§6.5, §6.8).
 - **Migrations** are expand-only with an additive API until the first contract migration (§2).
 
 ## 1. Budgets and accounting
@@ -109,7 +109,7 @@ Rules:
 3. **Worst case of one call** uses the worst-case rate per token across the categories a request could incur: `max(input, cache_write for the configured cache_ttl)` for every prompt token up to `prompt_cap.tokens`, at the highest tier that cap reaches, plus `max_tokens` at the output rate, times modifiers that are configured on. The cache TTL is configured per source and defaults to 5 minutes. This is the charge for an unknown outcome and the unit of the overshoot bound (§1.5).
 4. **Output bound proof.** A model is usable under a Budget only if its adapter declares `output_bound_enforced: true`. For Anthropic, `max_tokens` is the hard limit and thinking tokens count toward it ([extended thinking](https://platform.claude.com/docs/en/build-with-claude/extended-thinking)). For OpenAI, the reasoning guide's example treats running out of reasoning as hitting `max_output_tokens` ([reasoning](https://platform.openai.com/docs/guides/reasoning.md)). An OpenAI-compatible server that ignores the limit, or whose limit excludes hidden reasoning, does not get the flag and is refused for budgeted work.
 5. **Missing usage is unknown, not zero.** An OpenAI-compatible stream only reports usage when `stream_options.include_usage` is set ([chat completions](https://platform.openai.com/docs/api-reference/chat/create)); the adapter always sets it. A completed response without a usage block is treated as an unknown outcome (§1.4).
-6. **Versions.** Each attempt pins the `price_version` current when it opens. A new version affects only new attempts. `ao deploy` records the seed's `valid_as_of`; `ao_price_table_age_seconds` drives an alert at 90 days, because vendors change prices and multipliers per model.
+6. **Versions.** Each attempt pins the `price_version` current when it opens. A new version affects only new attempts. Versions are history: a row is never changed or removed, because attempts reference it for the life of their Session. Which version is current is the agent's `deploy_current` row of kind `prices` ([data-platform.md §1.4](data-platform.md#deploy-loaded-state)), set only by `ao deploy` registration. A restore or import brings back every version with its ID and leaves the pointer to the next registration ([data-platform.md](data-platform.md#14-provisioning-by-ao-deploy)), so a bundle's old prices are never silently current and no attempt's reference dangles; no attempt opens before registration, because the agent is not active. `ao deploy` records the seed's `valid_as_of`; `ao_price_table_age_seconds` drives an alert at 90 days, because vendors change prices and multipliers per model.
 7. **Money type.** Integer nano-dollars (1e-9 USD). Cost of a line is `ceil(tokens * nano_usd_per_token * modifier)`, rounding up, so rounding can only overstate.
 8. **Operator ceilings.** `grants.yaml` may carry `budget_ceilings` that clamp the values in `agent.yaml`. The effective limit is the minimum, so an Application cannot raise its own Budget.
 
@@ -363,7 +363,7 @@ A data-service restart during an upgrade is seconds long. The Harness treats any
 | Phase | Duration | Harness behaviour |
 |---|---|---|
 | `paused` | Up to `outage_window` (default 15 minutes) | No new claims, no new model attempts (none can be opened), no new tool calls. Tool calls already running finish. Their journal completions and settlements are held in memory and retried with their original idempotency keys. The Run's wall-clock Budget is paused. Readiness reports `degraded` (§6.9) |
-| `abandoned` | After the window | Runs stop with stop reason `data_unavailable`; remaining tool subprocesses are killed (process group), so their calls become `unknown` at recovery. The Harness stays up and registered and retries registration with backoff; it does not exit |
+| `abandoned` | After the window | Runs stop with stop reason `data_unavailable`; the Harness stops waiting for tool calls still in flight and sweeps their slots ([execution.md §3.4](execution.md#34-fencing)), so their calls become `unknown` at recovery. The Harness stays up and registered and retries registration with backoff; it does not exit |
 | `resumed` | When the service returns | The Harness re-exchanges its credential (tokens do not survive a data-service restart, below), checks that its incarnation is still current, posts held completions, and resumes through the normal recovery path |
 
 - **Not a crash.** An outage never increments a Work item's crash count. Only an incarnation that ends uncleanly does (counting rules: [execution.md §5.2](execution.md)).
@@ -423,7 +423,7 @@ Two kinds of container receive secrets, and they are handled differently.
 - A secret's `uid`, `gid` and `mode` are **not implemented** for file sources, because the bind mount does not allow uid remapping; the default mode is world-readable (0444) ([spec](https://github.com/compose-spec/compose-spec/blob/main/spec.md)). The permissions inside the container are the permissions of the host file.
 - Compose bind-mounts a single file per secret. `[UNVERIFIED]` whether a replaced host file (new inode) is seen by a running container; therefore **rotation of a per-agent secret never relies on live replacement** (§3.4): the agent's Harness is recreated.
 
-**Shared services** (`data-service`, `broker`, and the `ao-data migrate` job) serve every agent, so their secret list must not change when an agent is added: a changed secret list recreates the container, which would drop every provider stream and token the service carries. Each shared service therefore mounts **one secrets directory** (a read-only bind mount of a host directory, for example `/run/ao-secrets/`) instead of one Compose secret per file, and the platform's compose file never names a per-agent secret. The directory holds only that service's secrets: the data service's holds the agents' runtime Postgres role passwords; the migration job's holds the owner passwords; the broker's holds effect credentials and callback signing secrets. `ao deploy` of a new agent writes the agent's files into these directories (to a temporary name, then renamed, so a reader never sees a partial file) and asks the service to rescan its registry; the service loads the new files on that rescan and nothing is recreated. A replaced file is read on the next rescan in the same way. That a directory mount shows new and replaced files to a running container is verified by the runtime-attach spike P24, extended to an agent with new secrets ([data-platform.md §8](data-platform.md)); `ao deploy` also confirms after the rescan that the service reports the new secret's fingerprint, and fails the deploy if it does not.
+**Shared services** (`data-service`, `broker`, and the `ao-data migrate` job) serve every agent, so their secret list must not change when an agent is added: a changed secret list recreates the container, which would drop every provider stream and token the service carries. Each shared service therefore mounts **one secrets directory** (a read-only bind mount of a host directory, for example `/run/ao-secrets/`) instead of one Compose secret per file, and the platform's compose file never names a per-agent secret. The directory holds only that service's secrets: the data service's holds the agents' runtime Postgres role passwords and each agent's `agent_key`; the migration job's holds the owner passwords; the broker's holds effect credentials and callback signing secrets. `ao deploy` of a new agent writes the agent's files into these directories (to a temporary name, then renamed, so a reader never sees a partial file) and asks the service to rescan its registry; the service loads the new files on that rescan and nothing is recreated. A replaced file is read on the next rescan in the same way. That a directory mount shows new and replaced files to a running container is verified by the runtime-attach spike P24, extended to an agent with new secrets ([data-platform.md §8](data-platform.md)); `ao deploy` also confirms after the rescan that the service reports the new secret's fingerprint, and fails the deploy if it does not.
 
 So `ao deploy`:
 
@@ -442,6 +442,7 @@ So `ao deploy`:
 | Callback signing secrets | `ao callbacks rotate`, 24 h overlap ([orchestration-and-operators.md](orchestration-and-operators.md)); the broker rescans its directory | None |
 | Operator-supplied TLS certificates (hops that cross hosts) | Replace the files and recreate the container. Postgres reads its SSL files at start and on reload ([SSL setup](https://www.postgresql.org/docs/18/ssl-tcp.html)): write the new files in place (same inode), then `SELECT pg_reload_conf()` | None if the reload works; otherwise a recreate |
 | Data-service JWT signing key | None; in memory (§2.6) | One re-exchange |
+| `agent_key` | None: it is never rotated, because every stored keyed hash would stop matching (§3.7) | None |
 
 ### 3.5 Expiry visibility
 
@@ -452,10 +453,10 @@ Expiry of an operator-supplied certificate is a silent outage unless something w
 The credential registry (`agent_credentials`) and `auth_events` are tables in `ao_control`, defined once in [data-platform.md §4.2](data-platform.md#42-principals-and-credentials). A credential's state is `pending`, `active`, `retiring` or `revoked`, and it carries a generation, `activate_at`, `not_after` and the revocation fields. `auth_events` is append-only; its `result` is `issued`, `denied_unknown`, `denied_revoked`, `denied_expired` or `rate_limited`.
 
 - **Generation.** `ao deploy` creates the secret with 256 random bits and stores only its SHA-256. A secret with this entropy needs no slow hash.
-- **Token.** `POST /v1/auth/token` presents the secret. The 15-minute JWT (TD-8) carries `sub` (agent or principal), `kind`, `cid` (credential id), `gen` (generation), `rg` (revocation generation), `inc` (incarnation id, runtime tokens only), `jti`, `aud=ao-data`. It carries identity only; grants are evaluated per request.
+- **Token.** `POST /v1/auth/token` presents the secret. The 15-minute JWT (TD-8) carries `sub` (the agent, or the service principal for a `service` credential), `kind`, `cid` (credential id), `gen` (generation), `rg` (revocation generation), `inc` (incarnation id, runtime tokens only), `jti`, `aud=ao-data`. It carries identity only; grants are evaluated per request.
 - **Bound to the credential, checked per request.** Every request verifies signature and expiry, then looks up `cid` in the in-memory credential table and requires state `active` or `retiring` and an unchanged `gen` and `rg`. The table is the single process's own cache of `agent_credentials` and is updated synchronously by the same operations that change a credential, so revocation takes effect on the next request, with no cache delay. This holds for the Kubernetes provider later: the token binds to the workload identity's revocation generation.
 - **Revocation.** `ao secret revoke <credential_id> --reason …` (operator API): the event is written to the security ledger outside the database **before** the revocation commits ([data-platform.md §5](data-platform.md)), so a restore cannot resurrect the credential; then state becomes `revoked` in the same transaction as the audit row. All its tokens fail on their next request with 401 `credential_revoked`. A Harness holding a revoked credential cannot continue; revoke it only after the replacement is distributed, except under compromise.
-- **Rotation with overlap.** `ao secret rotate`: create credential B as `pending`; `ao deploy` delivers it (recreating the Harness container with the new secret file); on B's first successful exchange B becomes `active` and A becomes `retiring` with `not_after = now + overlap` (default 24 hours); A turns `revoked` when `not_after` passes (evaluated at request time, so no timer). Both are accepted during the overlap only.
+- **Rotation with overlap.** `ao secret rotate`: create credential B for the same principal as `pending`; `ao deploy` delivers it (recreating the Harness container with the new secret file); on B's first successful exchange B becomes `active` and A becomes `retiring` with `not_after = now + overlap` (default 24 hours); A turns `revoked` when `not_after` passes (evaluated at request time, so no timer). Both are accepted during the overlap only. Ownership follows the principal, not the credential (§3.6a item 7).
 - **Audit.** Every exchange, success or failure, is an append-only `auth_events` row; the rows are not hash-chained (only the security ledger outside the databases is, [data-platform.md §5](data-platform.md)). Steady state is about 100 exchanges a day per agent.
 - **Rate limits.** At most 10 failed exchanges per minute per source, and 60 successful exchanges per credential per hour; beyond that, `rate_limited` and `ao_auth_denied_total{reason}` alerts. A normal Harness exchanges about 4 times an hour.
 - **Identity of the process.** The incarnation id is minted by the data service at registration (not self-declared), as §0.2 assumes.
@@ -472,13 +473,13 @@ operator_events(id, at, principal_id null, credential_id null, auth_method text,
 
 `operator_events` is a platform-level table in `ao_control`.
 
-1. **Individuals only.** One principal per person; shared and group principals do not exist. A person authenticates with an Ed25519 key pair: `ao keygen` creates it on the person's machine, an `admin` registers the public key with the principal (`ao operator add`), and the CLI obtains each 15-minute access token (§3.6) by signing a stateless challenge on the operator listener (no stored secret, no database row, no longer-lived operator token). Removing a key stops new tokens; tokens already issued expire within 15 minutes. After a lost key an admin registers a new one; `ao deploy` registers the bootstrap admin's key. `ao deploy` is run by an `admin` principal with their own key; there is no deploy credential, and unattended deploy from CI is Later. The commands, the challenge and token handling are owned by [orchestration-and-operators.md §8.1](orchestration-and-operators.md#81-principals-and-tokens), and a non-admin token cannot change roles. Every approval, denial, redaction, deletion, erasure, tool declaration, secret operation and view records `principal_id`, `auth_method` and the key ID. SSO is Later.
-2. **Three fixed roles:** `viewer`, `approver`, `admin` ([orchestration-and-operators.md §8.2](orchestration-and-operators.md#82-rights-and-roles) lists the rights of each). There are no custom roles and no parameterised rights. `viewer` covers `ao inspect` (§6.8) and status. Erasure requires `admin`, and the platform-level rights listed in data-platform.md belong to `admin`. Each role grant carries an agent scope; a principal outside an agent's scope receives 404 for it.
+1. **Individuals only.** One principal per person; shared and group principals do not exist. A person authenticates with an Ed25519 key pair: `ao keygen` creates it on the person's machine, an `admin` registers the public key with the principal (`ao operator add`), and the CLI obtains each 15-minute access token (§3.6) by signing a stateless challenge on the operator listener (no stored secret, no database row, no longer-lived operator token). The token's claims are `sub`, `aud`, `jti`, `exp`, `rg` and `kid` (the key ID), and every request checks that the key is still registered, so removing a key takes effect at once: its tokens are refused on the next request and no new token is issued. After a lost key an admin registers a new one; `ao deploy` registers the bootstrap admin's key. `ao deploy` is run by an `admin` principal with their own key; there is no deploy credential, and unattended deploy from CI is Later. The commands, the challenge and token handling are owned by [orchestration-and-operators.md §8.1](orchestration-and-operators.md#81-principals-and-tokens), and a non-admin token cannot change roles. Every approval, denial, redaction, deletion, erasure, tool declaration, secret operation and view records `principal_id`, `auth_method` and the key ID. SSO is Later.
+2. **Three fixed roles:** `viewer`, `approver`, `admin` ([orchestration-and-operators.md §8.2](orchestration-and-operators.md#82-rights-and-roles) lists the rights of each). There are no custom roles and no parameterised rights. `viewer` covers `ao inspect` (§6.8) and status. Erasure requires `admin`, and the platform-level rights listed in data-platform.md belong to `admin`. Redaction and `ao delete --session` hold the agent and cancel its Runs, so both accept `--plan` (list the Runs they would cancel and change nothing) and otherwise print that list and ask for confirmation ([memory.md](memory.md)). Each role grant carries an agent scope; a principal outside an agent's scope receives 404 for it.
 3. **Service credentials can never approve.** This is enforced in code, not configuration. Human-only capabilities are issued only on tokens of kind `operator`. Creating a service credential with a human-only right is rejected, and a request with a service or runtime token on a human-only route returns 403 `principal_required` and is audited. No administrator setting changes this. Service credentials cannot approve, deny, answer, redact, delete, erase, register a callback, declare tools, administer secrets, or use `ao inspect`.
 4. **Approvals are by people.** In v1 approve and answer are `operator`-token routes used only through `ao approve` and `ao answer`; `ao inspect` is read-only (§6.8). There is no relay and no third-party approval path. The orchestrator receives a `human_request.opened` event, delivered like other events, and tells the person; the event carries the request ID and the `ao approve <id>` or `ao answer <id>` command, and the person reads and decides with the CLI, authenticating at the data service as themselves; the request is rendered from the stored Session entry ([orchestration-and-operators.md §9](orchestration-and-operators.md#9-human-requests-approval-and-question)). `always_allow` is an `admin` operator-API call, never offered for skill-install or Objective approvals. A web viewer with an approval page, login and CSRF design is Later.
-5. **Lifecycle.** A principal is `active` or `disabled`. Disabling is the immediate cut-off: the principal's state and revocation generation are checked on every request ([data-platform.md §4.3](data-platform.md#43-tokens-binding-and-revocation)), so its tokens are refused on the next request and no new token is issued; removing only a key lets tokens already issued expire within 15 minutes. Offboarding is: disable, then review `operator_events`. Service credentials follow the §3.6 states, are created by an admin, and are rotated at least every 90 days.
+5. **Lifecycle.** A principal is `active` or `disabled`. Disabling is the immediate cut-off for every key: the principal's state and revocation generation are checked on every request ([data-platform.md §4.3](data-platform.md#43-tokens-binding-and-revocation)), so its tokens are refused on the next request and no new token is issued. Removing one key cuts off the tokens signed with it at once (item 1). Offboarding is: disable, then review `operator_events`. Service credentials follow the §3.6 states, are created by an admin, and are rotated at least every 90 days.
 6. **Audit.** Every principal action, denial included, is an append-only `operator_events` row (not hash-chained; only the security ledger outside the databases is, [data-platform.md §5](data-platform.md)). `ao inspect` reads are audited before they are served (§6.8).
-7. **Orchestrator credentials.** One `service` credential per integration and per agent (a service credential is bound to exactly one `agent_id`), with the smallest set of rights; one credential may hold both intake and result rights. A Trigger submitted with a service credential is always `external`: one agent's Result reaches the next as ordinary external content ([orchestration-and-operators.md §6](orchestration-and-operators.md)), and nothing an orchestrator carries can raise trust.
+7. **Orchestrator credentials.** One `service` principal per integration and per agent (a service principal is bound to exactly one `agent_id`), with the smallest set of rights; one principal may hold both intake and result rights. Its credentials rotate (§3.6): a rotation issues a new credential for the same principal. Correlation bindings, own-work cancellation and `results.read:own` are by principal, so they survive rotation, a park and a router restart; each record also keeps the issuing credential ID for audit ([orchestration-and-operators.md §2.5](orchestration-and-operators.md#25-correlation-and-dedup)). A Trigger submitted with a service credential is always `external`: one agent's Result reaches the next as ordinary external content ([orchestration-and-operators.md §6](orchestration-and-operators.md)), and nothing an orchestrator carries can raise trust.
 
 ### 3.7 Secret inventory (what `ao deploy` creates and who holds it)
 
@@ -490,10 +491,11 @@ operator_events(id, at, principal_id null, credential_id null, auth_method text,
 | Effect credentials: git, registry, Slack, other API | Operator | `broker` only | The broker's secrets directory (§3.3), never mounted elsewhere; records in `egress.yaml` ([trust-and-egress.md §2.3](trust-and-egress.md#23-the-allowlist-format)) | Per provider policy | The effect fails; neither the Harness nor a runner ever held it |
 | Callback signing secrets | `ao callbacks create` | `broker` (delivery module) | The broker's secrets directory | `ao callbacks rotate`, 24 h overlap | Deliveries fail 401 until the receiver is updated |
 | Callback header credentials | Operator | `broker` | Records in `egress.yaml` | Per receiver | Delivery fails |
-| Operator private key | `ao keygen`, on the operator's machine | Individual operators | The operator's keychain or a `0600` file; only the public key is registered ([orchestration-and-operators.md §8.1](orchestration-and-operators.md#81-principals-and-tokens)) | The operator generates a new key; an admin registers it | Key removed; no new tokens; issued tokens expire within 15 minutes |
-| `service` credentials | An administrator | The integration | Operator-held | At most 90 days | The integration loses access; a service credential could not approve in any case |
+| Operator private key | `ao keygen`, on the operator's machine | Individual operators | The operator's keychain or a `0600` file; only the public key is registered ([orchestration-and-operators.md §8.1](orchestration-and-operators.md#81-principals-and-tokens)) | The operator generates a new key; an admin registers it | Key removed; its tokens are refused on the next request and no new tokens are issued |
+| `service` credentials (of a service principal) | An administrator | The integration | Operator-held | At most 90 days; each rotation issues a new credential for the same principal (§3.6a item 7) | The integration loses access; a service credential could not approve in any case |
 | Postgres owner and runtime passwords (per agent) | `ao deploy` | Owner passwords: `ao-data migrate`. Runtime passwords: data service | The migration job's and the data service's secrets directories (§3.3); `scram-sha-256` | `ALTER ROLE … PASSWORD` plus a registry rescan | Service or migration cannot connect |
 | Ledger key and other platform key material | See [data-platform.md §4.4](data-platform.md) | | | | |
+| `agent_key` (per-agent HMAC key for correlation IDs, fingerprints and session and thread-scope keys) | `ao deploy`, 256 random bits at agent registration | Data service only | The data service's secrets directory (§3.3); in no database, backup bundle, Harness or broker | Not rotated in v1: every stored keyed hash would stop matching. Kept in the operator's secret escrow with `ao_ledger_key`; a restore needs it present | A lost key leaves stored hashes unmatchable (correlation dedupe, own-correlation lookup, keyed session lookup); an exposed key lets someone holding the database test guessed IDs against its hashes |
 | TLS certificates and keys (only on hops that cross hosts, §3.2) | Operator | The process that serves them | Docker or Kubernetes secrets | Operator policy (§3.4) | Connection fails |
 | Data-service JWT signing key | Data service | Data service | Memory | Every start | Tokens die |
 | Scrub key (HMAC for placeholders, §4.3) | Harness | Harness | Memory, derived per incarnation | Every start | Placeholders change |
@@ -533,7 +535,7 @@ The rules are in §4.3. Two modes apply:
 | P2 Model output | Tool-call arguments emitted by the model, before policy, approval, journal and execution | `exact` | A model that learned a value elsewhere cannot export it through an argument |
 | P2 Model output | `remember` text, Run notes, Human-request text | `full` | These are stored or shown to people, never executed |
 | P3 Data service | Session entries, blob text, Facts at write, in the mode of the entry's kind | as P1/P2 | Defence in depth if the Harness is bypassed or buggy; a second pass costs microseconds |
-| P4 Telemetry export | Attributes the profile allows (§6.5), with a stricter pass | `full` | Telemetry leaves the boundary; patterns are redacted here even though they are only flagged on workspace paths |
+| P4 Telemetry export | Attributes on the export allowlist (§6.5), with a stricter pass | `full` | Telemetry leaves the boundary; patterns are redacted here even though they are only flagged on workspace paths |
 | P5 Logs | Exception messages and tracebacks, truncated to 512 characters; log records carry identifiers, not content | `full` | Validation errors often echo their input |
 
 Git adapter streams are not scrubbed ([trust-and-egress.md](trust-and-egress.md)). Large results are scrubbed in segments of 64 KiB that overlap by 4 KiB, so a token or a PEM block (an RSA-4096 private key is about 3.2 KiB) split at a boundary is still seen. Binary blobs are not scrubbed (stated, not hidden). A scrubbed result records `scrub_version` and the number of hits per rule and action on the entry.
@@ -578,11 +580,11 @@ Effect classes model integrity only, and a tool whose arguments leave the host i
 
 ### 5.1 Scope
 
-Declarations are the operator-owned input of the Harness's tool policy. This section defines the record, the hash that binds it to a tool definition, what happens to undeclared or changed tools, and the approval-storm breaker. Whether an effect asks for approval is decided at the sink by the destination allowlist and `auto_effects` ([trust-and-egress.md §2](trust-and-egress.md)).
+Declarations are the operator-owned input of the Harness's tool policy. This section defines the record, the hash that binds it to a tool definition, what happens to undeclared or changed tools, and how approval volume is bounded. Whether an effect asks for approval is decided at the sink by the destination allowlist and `auto_effects` ([trust-and-egress.md §2](trust-and-egress.md)).
 
 ### 5.2 Declaration record
 
-Declarations are operator-owned (`tool-declarations.yaml`, loaded by `ao deploy` into the data service with an audit row). The Harness reads them as input and cannot edit them.
+Declarations are operator-owned (`tool-declarations.yaml`, loaded by `ao deploy` into the data service with an audit row). The Harness reads them as input and cannot edit them. Declaration versions are history: a restore or import brings them back as recorded, and which declarations are current is set only by deploy registration ([data-platform.md](data-platform.md#14-provisioning-by-ao-deploy)).
 
 ```yaml
 tools:
@@ -620,17 +622,15 @@ A tool must be declared to be offered to the model. An undeclared tool is always
 
 A changed definition (a new `definition_hash`) is undeclared until the operator declares it. `ao deploy --plan` lists registered tools with no matching declaration and declarations that match no registered tool; `ao tools diff` prints the field diff between a declared and a registered definition. A new definition is raised **once per change**, not per call: `ao_tool_declaration_drift_total{tool}`, an alert, and a single operator alert event listing the changed tools. It does not create a Human request.
 
-### 5.7 Preventing an approval storm
+### 5.7 Bounding approval volume
 
 1. **Undeclared tools are withheld** (§5.5), so an unreviewed definition creates no Human requests.
 2. **Drift is raised once** (§5.6).
-3. **Storm breaker.** If more than 10 Human requests for the same tool arrive within 10 minutes, the data service coalesces them into one operator alert event with a count, and denies further requests for that tool with `reason = storm_breaker` until an operator acts or 60 minutes pass. Both thresholds are settings.
-
-The limits on parked and pending requests per source belong to the Human-in-the-loop spec; this breaker is specific to tool declarations.
+3. **Caps.** The per-agent open-request cap, which is the parked-Run cap (`max_parked_runs`, [execution.md §6.5](execution.md); every open approval belongs to a parked Run) together with `questions.max_open` ([orchestration-and-operators.md §9](orchestration-and-operators.md#9-human-requests-approval-and-question)), bounds how many requests can be open at once, so a tool that asks on every call cannot flood operators.
 
 ## 6. Observability operations
 
-Two telemetry profiles exist, `metadata` (default) and `reference`. This section defines what they emit, the span model, the metrics, the alert rules, the absence-based alerts, the export limits, `ao inspect` and Harness readiness.
+One telemetry profile exists and it has no setting. This section defines what it emits, the span model, the metrics, the alert rules, the absence-based alerts, the export limits, `ao inspect` and Harness readiness.
 
 ### 6.1 Scope
 
@@ -646,15 +646,17 @@ A Run can park for days. The Python SDK exports a span when it ends ([span lifet
 - **Parking is a span with explicit timestamps.** The data service emits `ao.human_request` when the request resolves (answered, denied, expired to deny, expired to default, cancelled), with `start = created_at` and `end = resolved_at` set explicitly. The span exists only after resolution, so nothing stays open for days. It links to the parked segment and to the resuming Work item.
 - **Span set.**
 
-| Span | Emitter | Interval | Key attributes (`metadata` profile) |
+| Span | Emitter | Interval | Key attributes |
 |---|---|---|---|
 | `ao.trigger.intake` | Data service | Request to response | `ao.trigger.source`, `ao.trust.level`, `ao.intake.result`, `ao.work_item.id` |
 | `ao.run.segment` | Harness | Claim or resume to park, complete or drain | `ao.run.id`, `ao.work_item.id`, `ao.session.id` (opaque UUID), `ao.segment.index`, `ao.segment.kind` (`initial`, `resumed_answer`, `resumed_recovery`), `ao.segment.end_reason`, `ao.config.version`, `ao.queue.wait_ms`, `ao.inspect.ref` |
-| `ao.run.turn` | Harness | One turn | `ao.turn.index`, `ao.stop_reason` |
-| `chat {model}` / `embeddings {model}` (GenAI) | Harness | Per attempt | `gen_ai.operation.name`, `gen_ai.request.model`, `gen_ai.response.model`, `gen_ai.usage.*`, `ao.attempt.id`, `ao.attempt.state`, `ao.budget.charged_usd`, `ao.cache.read_tokens`, `ao.cache.write_tokens`, `ao.inspect.ref` |
-| `execute_tool {tool}` | Harness | Per call | `gen_ai.tool.name`, `ao.effect_class`, `ao.egress`, `ao.approval.id`, `ao.journal.status`, `ao.scrubbed` |
+| `ao.run.turn` | Harness | One turn | `ao.turn.index`, `ao.stop_reason`, `ao.inspect.ref` |
+| `chat {model}` / `embeddings {model}` (GenAI) | Harness | Per attempt | `gen_ai.operation.name`, `gen_ai.request.model`, `gen_ai.response.model`, `gen_ai.usage.*`, `ao.attempt.id`, `ao.attempt.state`, `ao.budget.charged_usd`, `ao.cache.read_tokens`, `ao.cache.write_tokens`, `ao.inspect.ref`, `ao.entry.seq` (the request and response entries) |
+| `execute_tool {tool}` | Harness | Per call | `gen_ai.tool.name`, `ao.effect_class`, `ao.egress`, `ao.approval.id`, `ao.journal.status`, `ao.scrubbed`, `ao.journal.key` |
 | `ao.human_request` | Data service | Created to resolved | `ao.human_request.kind`, `ao.human_request.result`, `ao.human_request.wait_ms`, `ao.approver.principal` (opaque id), `ao.inspect.ref` |
-| `ao.compaction`, `ao.memory.job`, `ao.schedule.fire`, `ao.outbox.delivery` | Harness, data service or broker | Per occurrence | kind (for a delivery: `result`, `event`, `erasure`), source, result |
+| `ao.compaction`, `ao.memory.job`, `ao.schedule.fire`, `ao.outbox.delivery` | Harness, data service or broker | Per occurrence | kind (for a delivery: `result`, `event`), source, result |
+
+Every span that belongs to a Run carries the opaque references `ao inspect` resolves: `ao.inspect.ref`, and on model-call and tool spans the entry sequence numbers and journal key above. They are identifiers, not content.
 
 `ao.session.id` is the Session's UUID, **never the thread key**: a keyed thread's key can be an email address or a user id, which is personal data.
 
@@ -702,7 +704,7 @@ Every metric this specification defines is named `ao_…` in Prometheus form; th
 | `ao_schedule_overdue_seconds` | gauge | `schedule` | data | `max(0, now - next_fire_at)` for unclaimed due schedules |
 | `ao_schedule_missed_total` | counter | `schedule`, `policy` | data | Missed-run policy applications |
 | `ao_schedule_suspended` | gauge | `schedule` | data | 1 while the schedule is suspended by the no-progress guard (§1.14) |
-| `ao_outbox_pending`, `ao_outbox_oldest_age_seconds` | gauge | `kind` result, event, erasure | data | Delivery outbox |
+| `ao_outbox_pending`, `ao_outbox_oldest_age_seconds` | gauge | `kind` result, event | data | Delivery outbox |
 | `ao_deliveries_total` | counter | `kind`, `result` | broker | Deliveries |
 | `ao_data_requests_total`, `ao_data_request_duration_seconds` | counter, histogram | `route`, `status` | data | API |
 | `ao_db_pool_in_use`, `ao_db_up` | gauge | | data | Database health |
@@ -712,7 +714,6 @@ Every metric this specification defines is named `ao_…` in Prometheus form; th
 | `ao_auth_denied_total` | counter | `reason` | data | §3.6 |
 | `ao_tools{state}`, `ao_tool_declaration_drift_total` | gauge, counter | `tool`, `state` declared, withheld, drifted | harness | §5 |
 | `ao_scrub_hits_total` | counter | `rule`, `point`, `action` redact, flag | harness, data | §4 |
-| `ao_telemetry_profile{profile}` | gauge | `profile` metadata, reference | harness | 1 for the active profile |
 | `ao_telemetry_dropped_total` | counter | `signal`, `reason` | harness | Spans or batches dropped (queue full, oversize) |
 | `ao_harness_data_outage_exceeded_total` | counter | | harness | §2.6 |
 
@@ -822,20 +823,19 @@ The rendered rules are the **primary operator path**. The `events` callbacks are
 
 **Memory backlog.** The backlog is pending extraction and embedding jobs. The data service tracks `backlog_over_threshold_since` (set when `pending_jobs > threshold` or the oldest job is older than `max_age`; cleared when both are below), and `ao_memory_backlog_over_threshold_seconds` is exported. The alert fires when it exceeds 24 hours; `/status` shows `memory: degraded`. Nothing spends automatically and jobs are never dropped (nothing is deleted automatically, ADR-0015). Job order is extraction first, then embedding and backfill. A job whose attempt is refused by its `job` scope (§1.1) stays pending and counts in the backlog.
 
-### 6.5 The two profiles
+### 6.5 What telemetry carries
 
-| | `metadata` (default) | `reference` |
-|---|---|---|
-| Chosen how | Any deployment that does not choose, and any unrecognised value | `telemetry.profile: reference` in `agent.yaml` |
-| Spans | Attribute allowlist (§6.2): identifiers, enumerations, counts, durations, costs, and `ao.inspect.ref`. No prompts, completions, tool arguments or results, file paths, URLs, error text | `metadata` plus `ao.entry.seq` for each request and response entry and `ao.journal.key` for tool calls (the Session id is already carried, §6.2) |
-| Content in spans | None | None; content is **fetched** through `ao inspect` (§6.8), under principal authentication, grants, redaction and deletion |
-| Deletion and erasure | Nothing to erase | Referenced entries follow erasure; an erased entry renders as erased |
+| | |
+|---|---|
+| Spans | An attribute allowlist (§6.2): identifiers, enumerations, counts, durations, costs and the opaque references (`ao.inspect.ref`, `ao.entry.seq`, `ao.journal.key`). No prompts, completions, tool arguments or results, file paths, URLs, error text |
+| Content in spans | None; content is **fetched** through `ao inspect` (§6.8), under principal authentication, grants, redaction and deletion |
+| Deletion and erasure | Nothing to erase in telemetry: the references are identifiers and sequence numbers. An entry they point to follows erasure and renders as erased |
 
-Neither profile exports content, so there is no telemetry exclusion from erasure and no content-bearing endpoint to account for.
+Telemetry exports no content, so there is no telemetry exclusion from erasure and no content-bearing endpoint to account for.
 
 **Names follow the pinned conventions.** The GenAI conventions are in `Development` status and put content on span attributes gated by one explicit configuration option ([GenAI spans](https://github.com/open-telemetry/semantic-conventions-genai/blob/main/docs/gen-ai/gen-ai-spans.md)). The Harness never sets that option. TD-20 keeps the attribute names in `ao_harness.observability.genai`, pinned to a conventions version recorded in the resource attribute `ao.semconv.version`; moving the pin updates the allowlist.
 
-**No ambient exporter.** The Harness builds its exporters itself from `telemetry.endpoint` and the explicit CA setting for a remote collector (§3.2). It ignores `OTEL_EXPORTER_OTLP_*` and `OTEL_TRACES_EXPORTER` variables from the environment, so a stray variable cannot redirect spans. An allowlist exporter wrapper applies the profile's attribute allowlist at the **export boundary** of every exporter, not in instrumentation, because auto-instrumentation libraries add attributes such as `url.full` and header values that this design does not control.
+**No ambient exporter.** The Harness builds its exporters itself from `telemetry.endpoint` and the explicit CA setting for a remote collector (§3.2). It ignores `OTEL_EXPORTER_OTLP_*` and `OTEL_TRACES_EXPORTER` variables from the environment, so a stray variable cannot redirect spans. An allowlist exporter wrapper applies the attribute allowlist at the **export boundary** of every exporter, not in instrumentation, because auto-instrumentation libraries add attributes such as `url.full` and header values that this design does not control.
 
 **Error text and metrics.** Error spans carry an error class and code, not messages. Metrics never carry content.
 
@@ -843,7 +843,7 @@ Neither profile exports content, so there is no telemetry exclusion from erasure
 
 Defaults, so that export cannot silently drop or balloon. The SDK defaults are "no limit" for attribute value length and 128 attributes, events and links ([SDK env vars](https://github.com/open-telemetry/opentelemetry-specification/blob/main/specification/configuration/sdk-environment-variables.md)), and the batch processor counts spans, not bytes.
 
-| Limit | `metadata` and `reference` |
+| Limit | Value |
 |---|---|
 | Max attribute value length | 256 characters |
 | Max attributes, events, links per span | 64, 16, 8 |
@@ -856,13 +856,13 @@ The worst-case batch is checked against the receivers: gRPC's default maximum re
 
 ### 6.7 Collector exposure, persistence and retention (document for operators)
 
-- The collector is operator-owned infrastructure outside the data layer. It holds identifiers, enumerations, counts, durations and costs, and in `reference` entry sequence numbers.
+- The collector is operator-owned infrastructure outside the data layer. It holds identifiers, enumerations, counts, durations, costs and entry sequence numbers.
 - Document, per deployment: who can query it, where it persists data, retention, whether it is backed up, and which other systems receive from it.
 - A collector on another host is reached over TLS with an operator-configured CA (§3.2).
 
 ### 6.8 Inspecting Runs
 
-**What it is.** `ao inspect <ref>` is the CLI over the operator API (`GET /v1/operator/agents/{a}/inspect/…`): a read-only view that shows, for every model call of a Run, exactly what was sent to the provider and what came back. `<ref>` is a Run ID or a Human request ID (a request ID resolves to its Run and shows the request's stored view). Output is text, or JSON with `--json`. It works in every telemetry profile and exports nothing: the content stays inside the deletion, grant and backup boundary, which is why `reference` plus `ao inspect` is the way to get visibility. It needs an operator principal with the `viewer` role. A web viewer is Later, with the approval page.
+**What it is.** `ao inspect <ref>` is the CLI over the operator API (`GET /v1/operator/agents/{a}/inspect/…`): a read-only view that shows, for every model call of a Run, exactly what was sent to the provider and what came back. `<ref>` is a Run ID or a Human request ID (a request ID resolves to its Run and shows the request's stored view). Output is text, or JSON with `--json`. It exports nothing: the content stays inside the deletion, grant and backup boundary, which is why the span references plus `ao inspect` are the way to get visibility. It needs an operator principal with the `viewer` role. A web viewer is Later, with the approval page.
 
 **What is stored so that "exactly" is true.**
 
@@ -891,11 +891,11 @@ attempt_payloads(attempt_id uuid primary key references attempts,
 
 **Terminal-safe output.** Run content is attacker-influenced and operators read it. Text output replaces control characters other than newline and tab, escape sequences included, with visible escapes; nothing in content is interpreted or fetched. JSON output escapes them as JSON does. Text output cuts one message at 64 KiB with a note, and `--full` prints it whole.
 
-**References from traces and events.** `ao.inspect.ref` on a segment or model-call span is the Run ID (a model-call span also carries `ao.attempt.id`, so `ao inspect <run_id> --attempt <attempt_id>` opens that call); on an `ao.human_request` span it is the request ID. The `human_request.opened` event carries the request ID, which `ao inspect` also accepts. References are identifiers, not content, so they are on the allowlist of both profiles. Run IDs and request IDs are random UUIDs, and knowing one grants nothing without authentication.
+**References from traces and events.** `ao.inspect.ref` on a segment or model-call span is the Run ID (a model-call span also carries `ao.attempt.id`, so `ao inspect <run_id> --attempt <attempt_id>` opens that call); on an `ao.human_request` span it is the request ID. The `human_request.opened` event carries the request ID, which `ao inspect` also accepts. References are identifiers, not content, so they are on the export allowlist. Run IDs and request IDs are random UUIDs, and knowing one grants nothing without authentication.
 
 **Non-goals.** `ao inspect` edits nothing, replays nothing and approves nothing: approvals and answers are made only with `ao approve` and `ao answer` ([§3.6a](#36a-operator-principals-and-service-credentials)). There is no cross-Run search; that is `search_sessions` and Memory. A web viewer, with the web approval page and its login and CSRF design, is Later.
 
-**Tests.** Audit failure returns 503 and prints nothing; a service token gets 403 and an out-of-scope principal 404; an escape sequence in a tool result is printed inert; a redacted entry renders as erased and does not raise the integrity counter; an altered stored segment raises it; every `ao.inspect.ref` in a `metadata`-profile span resolves.
+**Tests.** Audit failure returns 503 and prints nothing; a service token gets 403 and an out-of-scope principal 404; an escape sequence in a tool result is printed inert; a redacted entry renders as erased and does not raise the integrity counter; an altered stored segment raises it; every `ao.inspect.ref` in a span resolves.
 
 ### 6.9 Harness health and readiness
 
@@ -911,6 +911,8 @@ The data service has its own listeners and answers `/health` (process up) and `/
 Owned by [data-platform.md](data-platform.md) (§5 backup and restore, §2 resource governance). Operations requires these of it:
 
 - Everything this specification adds to the per-agent databases (`attempts`, `attempt_payloads` with the blobs they reference, `run_segments`, `auth_events`, `operator_events`, `component_heartbeats`) and to `ao_control` (credential registry, principals) is inside the backup and is restored consistently with the agent it describes.
+- Deploy-loaded tables (price versions, tool declarations, egress config versions, schedules, callbacks) come back as history with their IDs and references; what is current is set only by registration after the restore ([data-platform.md §5](data-platform.md)).
+- `agent_key` and the other key material live in the secrets directory, outside the databases. A restore needs them present: hashed correlation IDs and session keys in the restored data match only under the same key (§3.7).
 - After a restore the agent is in recovery mode, so no Run spends against a stale view ([data-platform.md §5](data-platform.md)). Spend after the restore point is lost with the database; the provider-side workspace limits (§1.8) bound what could have been spent.
 - Revocations and rotations are security records written to the ledger outside the databases before the database commit (§3.6), so a restore cannot resurrect a revoked credential.
 - The data service is a single process with in-memory state (the JWT signing key and the credential and principal tables). Exactly one instance runs; a restart means token re-exchange with jitter (§2.6), and its recovery objective is every agent's.
@@ -952,7 +954,6 @@ budgets:
 cache: { ttl: 5m }                            # per source overridable; 1h doubles the write price
 lifecycle: { outage_window: 15m }             # shutdown timeout: execution.md
 telemetry:
-  profile: metadata                           # metadata | reference
   endpoint: https://otel.internal:4317
   sample_ratio: 1.0
 scrub: { entropy: off }                       # off | keyed_only
@@ -960,7 +961,7 @@ scrub: { entropy: off }                       # off | keyed_only
 
 ### 8.3 Roadmap placement
 
-[docs/roadmap.md](../roadmap.md) places the work. This specification assumes the following exists when the first Compose stack runs (M1): the `ao deploy` core (secrets, database provisioning, `migrate`, price-table loading), attempt records and per-Run charging at settlement with the stop rule, `attempt_payloads` manifests (stored from the start; `ao inspect` can follow), the `metadata` profile, scrubbing P1 to P3, `schema_migrations` headers, and `ao-harness health`. Tool declarations belong with M4. Operations hardening (M7): `ao inspect`, the `reference` profile, rotation commands, alert rules and the rollout tests of §2.10.
+[docs/roadmap.md](../roadmap.md) places the work. This specification assumes the following exists when the first Compose stack runs (M1): the `ao deploy` core (secrets, database provisioning, `migrate`, price-table loading), attempt records and per-Run charging at settlement with the stop rule, `attempt_payloads` manifests (stored from the start; `ao inspect` can follow), the telemetry allowlist exporter with span references, scrubbing P1 to P3, `schema_migrations` headers, and `ao-harness health`. Tool declarations belong with M4. Operations hardening (M7): `ao inspect`, rotation commands, alert rules and the rollout tests of §2.10.
 
 ## 9. Unverified items
 
@@ -978,7 +979,7 @@ For the M0.5 spike or implementation, each with the milestone that resolves it:
 
 | Item | What is open | Written to work either way | Milestone |
 |---|---|---|---|
-| Erasure outside the platform | Orchestrator-side and downstream copies | Receivers learn of an erasure through the `erasure` callback ([orchestration-and-operators.md §4.1](orchestration-and-operators.md)) | M7 |
+| Erasure outside the platform | Orchestrator-side and downstream copies | Receivers learn of an erasure through the `ao.result.erased` event for each erased Result and the operator alert event ([orchestration-and-operators.md §3.7](orchestration-and-operators.md#37-retention-tombstones-and-erasure)) | M7 |
 | Postgres major version | Chosen on its merits | Statements here are verified against 18 and `[UNVERIFIED]` for 19 (§2.9) | M0.5 |
 
 ## Sources

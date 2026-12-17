@@ -81,13 +81,13 @@ Statement, status, `done_when` check, JSON progress checklist, review schedule a
 | Access | List active Objectives on every Run; look up by ID; read checklist history. |
 | Volume | Tiny: tens of Objectives, a few KB to MB of history each. |
 | Retention | Kept indefinitely while active; done Objectives are archived, never deleted. |
-| Source of truth | Both agent.yaml and Objectives added at runtime. `ao deploy` reconciles the store with agent.yaml: new ones added, changed ones updated with progress kept, removed ones archived. An Objective created by the runtime needs operator approval; checklist entries record the writer's trust and low-trust entries are labelled with it, not hidden and not held. |
+| Source of truth | Both agent.yaml and Objectives added at runtime. `ao deploy` reconciles the store with agent.yaml: new ones added, changed ones updated with progress kept, removed ones archived. An Objective created by the runtime needs operator approval and may then carry a review schedule (the one schedule source besides agent.yaml); checklist entries record the writer's trust and low-trust entries are labelled with it, not hidden and not held. |
 | Query | Progress over time; contributing Runs; spend per Objective. |
 | Security | Low sensitivity; progress notes may quote Session content. |
 
 ### 6. Schedule bookkeeping and Budget spend ledger
 
-For each schedule: when it last fired, when it fires next, its failure streak, and whether it is paused (definitions live in `agent.yaml` only). The spend ledger has one row per model or embedding attempt, charged when it settles: tokens in, out and cached, cost in USD, model, price version, and links to Run, Objective and schedule. A full manifest of the references behind each attempt lets `ao inspect` show what was sent and received.
+For each schedule: when it last fired, when it fires next, its failure streak, and whether it is paused (definitions come from `agent.yaml` and, as the one exception, from the review schedule of an approved Objective). The spend ledger has one row per model or embedding attempt, charged when it settles: tokens in, out and cached, cost in USD, model, price version, and links to Run, Objective and schedule. A full manifest of the references behind each attempt lets `ao inspect` show what was sent and received.
 
 | Property | Requirement |
 |---|---|

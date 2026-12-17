@@ -509,3 +509,53 @@ All accepted as recommended.
   - Population pool and exclusion rules (CX8-04, FB8-13).
   - No external-only truncation (CX8-05).
   - Leftover contradictions resolved (FB8-14, CX8-07).
+
+# Round 9
+
+Reviews: [codex-critique-9.md](codex-critique-9.md) (CX9-01..04, CX9-S1..S2) and [fable-critique-9.md](fable-critique-9.md) (FB9-01..14, FB9-S01..S05).
+
+| Reviewer | Critical | Major | Minor | Simplify-High |
+|---|---|---|---|---|
+| Codex | 0 | 2 | 2 | 0 |
+| Fable | 0 | 1 | 13 | 0 |
+
+No finding was rebutted. Three Majors: import against historical price rows (CX9-01), ownership lost on credential rotation (CX9-02), and areas of held agents not reset in later passes (FB9-01).
+
+## Maintainer decisions (round 9)
+
+All accepted as recommended.
+
+| # | Source | Decision |
+|---|---|---|
+| 1 | FB9-S02 | **No `erasure` callback or delivery kind;** orchestrators get `ao.result.erased` and the operator alert event |
+| 2 | CX9-S2 | **One telemetry profile,** with opaque references always included |
+| 3 | FB9-S05 | **No approval storm breaker** |
+
+## Technical resolutions
+
+- **Simplifications:**
+  - No `erasure_fenced` flag (CX9-S1, FB9-S01).
+  - Timeline read without a forced checkpoint (FB9-S03).
+  - Keys stored as hashes from the start (FB9-S04).
+  - The erasure cutoff is taken from live transactions instead of a margin (CX9-03).
+- **Import and restore:**
+  - Tables loaded by deploy are restored as history, and deploy sets which version is current (CX9-01).
+  - Restore steps resume idempotently (FB9-04).
+  - Migrations run before replay (FB9-05).
+  - Schedules count as deploy-loaded (FB9-08).
+  - Import abort and ordering (FB9-09).
+- **Ownership and auth:**
+  - A stable service principal owns correlations across credential rotation (CX9-02).
+  - The CLI pins the platform ID (FB9-06).
+  - Key removal takes effect at once through the `kid` check (FB9-07).
+  - M1 acceptance matches the stateless challenge (CX9-04).
+- **Erasure:**
+  - Held agents' areas are reset again (FB9-01).
+  - Every agent is scanned on every pass (FB9-02).
+  - `input_erased` on Results (FB9-03).
+  - Tables with no timestamp are rescanned whole (FB9-10).
+  - `--plan` for redaction (FB9-14).
+- **Other:**
+  - Broker capacity accounting (FB9-11).
+  - Versions compared by content hash (FB9-12).
+  - Leftover contradictions resolved (FB9-13).

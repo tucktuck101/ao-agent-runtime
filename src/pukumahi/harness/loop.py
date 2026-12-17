@@ -1,32 +1,95 @@
-"""The agent loop: drive the provider for one Thread until the model finishes.
+"""The agent loop: drive the model and its Tools for one Thread until the model finishes.
 
-Currently one model call per turn. Tool execution (repeat until the model stops asking for
-Tools) is added here by the Tools ticket.
+One turn = one model call plus the Tool calls it asked for. Turns repeat until a model reply
+asks for no Tools. Every assistant message and Tool result is handed to the observer to be
+persisted the moment it exists, so the transcript in storage is always the loop's state:
+
+- The model request is rebuilt on every turn (`settings()` is read each time), so config
+  changes apply live.
+- The loop starts by running any Tool calls at the tail of `history` that have no result yet,
+  so a Run can be resumed from its persisted steps (restart, or an Approval answered later).
 """
 
 from __future__ import annotations
 
-from collections.abc import Awaitable, Callable
+import logging
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass
+from typing import Protocol
 
-from pukumahi.harness.messages import AssistantMessage
+from pukumahi.harness.messages import (
+    AssistantMessage,
+    Message,
+    ToolCall,
+    ToolResultMessage,
+)
 from pukumahi.harness.provider import Context, Done, Provider, TextDelta
+from pukumahi.harness.tools import Block, ToolError, ToolGate, ToolOutput, ToolRegistry
+
+log = logging.getLogger(__name__)
 
 
 class ModelError(Exception):
     """The provider ended the stream with an error."""
 
 
+@dataclass(frozen=True)
+class ModelChoice:
+    model: str
+    system_prompt: str
+
+
+class LoopObserver(Protocol):
+    async def message(self, message: Message) -> None:
+        """Persist an assistant message or Tool result. Called once per message, in order,
+        before the loop acts on it."""
+        ...
+
+    async def text_delta(self, delta: TextDelta) -> None: ...
+
+    async def tool_started(self, call: ToolCall) -> None: ...
+
+    async def tool_finished(self, call: ToolCall, result: ToolResultMessage) -> None:
+        """Called after the result was passed to `message`."""
+        ...
+
+
 async def run_agent_loop(
     provider: Provider,
-    model: str,
-    context: Context,
-    on_delta: Callable[[TextDelta], Awaitable[None]],
+    settings: Callable[[], ModelChoice],
+    tools: ToolRegistry,
+    gate: ToolGate,
+    history: Sequence[Message],
+    observer: LoopObserver,
 ) -> AssistantMessage:
-    """Call the model, forwarding each text delta, and return the complete reply."""
+    """Run turns over `history` and return the model's final reply (it asked for no Tools).
+    New messages go to `observer.message`, not into `history`. Raises `ModelError`."""
+    messages = list(history)
+    calls = _unanswered_calls(messages)
+    while True:
+        for call in calls:
+            await observer.tool_started(call)
+            result = await _run_tool(call, tools, gate)
+            await observer.message(result)
+            messages.append(result)
+            await observer.tool_finished(call, result)
+        choice = settings()
+        context = Context(choice.system_prompt, tuple(messages), tools.specs())
+        reply = await _call_model(provider, choice.model, context, observer)
+        await observer.message(reply)
+        messages.append(reply)
+        calls = reply.tool_calls
+        if not calls:
+            return reply
+
+
+async def _call_model(
+    provider: Provider, model: str, context: Context, observer: LoopObserver
+) -> AssistantMessage:
     final: AssistantMessage | None = None
     async for event in provider.stream(model, context):
         if isinstance(event, TextDelta):
-            await on_delta(event)
+            await observer.text_delta(event)
         elif isinstance(event, Done):
             final = event.message
     if final is None:
@@ -34,3 +97,35 @@ async def run_agent_loop(
     if final.stop_reason == "error":
         raise ModelError(final.error or "model call failed")
     return final
+
+
+def _unanswered_calls(messages: Sequence[Message]) -> tuple[ToolCall, ...]:
+    """Tool calls of the last assistant message that no Tool result answers yet."""
+    answered: set[str] = set()
+    for message in reversed(messages):
+        if isinstance(message, ToolResultMessage):
+            answered.add(message.tool_call_id)
+        elif isinstance(message, AssistantMessage):
+            return tuple(c for c in message.tool_calls if c.id not in answered)
+        else:
+            break
+    return ()
+
+
+async def _run_tool(call: ToolCall, tools: ToolRegistry, gate: ToolGate) -> ToolResultMessage:
+    tool = tools.get(call.name)
+    if tool is None:
+        output = ToolOutput(f"Unknown tool: {call.name}", is_error=True)
+    else:
+        decision = await gate(call, tool) if tool.gated else None
+        if isinstance(decision, Block):
+            output = ToolOutput(decision.reason, is_error=True)
+        else:
+            try:
+                output = await tool.execute(call.arguments)
+            except ToolError as exc:
+                output = ToolOutput(str(exc), is_error=True)
+            except Exception as exc:
+                log.exception("tool %s failed", call.name)
+                output = ToolOutput(f"{type(exc).__name__}: {exc}", is_error=True)
+    return ToolResultMessage(call.id, call.name, output.text, output.is_error)

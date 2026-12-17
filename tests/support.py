@@ -14,10 +14,12 @@ from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass
 from pathlib import Path
 
+import yaml
+
 from pukumahi import cli
 from pukumahi.agent import Agent
 from pukumahi.client import AgentClient
-from pukumahi.config import AgentConfig
+from pukumahi.config import AgentConfigFile
 from pukumahi.data.sqlite import SqliteStorage
 from pukumahi.events import Event
 from pukumahi.harness.clock import ManualClock
@@ -37,7 +39,9 @@ class AgentHarness:
         self.workspace = root / "workspace"
         self.provider = ScriptedProvider()
         self.clock = ManualClock()
-        self.config = AgentConfig(name="Testy", system_prompt="You are a test agent.", model="m1")
+        self.agent_yaml = root / "agent.yaml"
+        self._agent_fields: dict[str, str] = {}
+        self.write_agent_yaml(name="Testy", system_prompt="You are a test agent.", model="m1")
         self._agent: Agent | None = None
         self._port = 0  # fixed after the first start, so a restarted Agent keeps its address
         self._client: AgentClient | None = None
@@ -53,6 +57,11 @@ class AgentHarness:
         assert self._client is not None, "Agent is not running"
         return self._client
 
+    def write_agent_yaml(self, **fields: str) -> None:
+        """Rewrite `agent.yaml`, keeping the fields not given. The Agent applies it live."""
+        self._agent_fields.update(fields)
+        self.agent_yaml.write_text(yaml.safe_dump(self._agent_fields))
+
     async def start(self) -> None:
         assert self._agent is None, "Agent is already running"
         self._agent = Agent(
@@ -60,7 +69,7 @@ class AgentHarness:
             provider=self.provider,
             clock=self.clock,
             workspace=self.workspace,
-            config=lambda: self.config,
+            config=AgentConfigFile.load(self.agent_yaml),
             port=self._port,
         )
         await self._agent.start()

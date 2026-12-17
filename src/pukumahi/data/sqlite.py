@@ -108,7 +108,14 @@ class SqliteStorage:
 
     async def _run[T](self, fn: Callable[[sqlite3.Connection], T]) -> T:
         async with self._lock:
-            return await asyncio.to_thread(fn, self._conn)
+            op = asyncio.ensure_future(asyncio.to_thread(fn, self._conn))
+            try:
+                return await asyncio.shield(op)
+            finally:
+                # A cancelled caller must not release the lock while the thread is still using
+                # the connection: `close()` would then close it mid-query.
+                if not op.done():
+                    await asyncio.wait({op})
 
     # Threads and messages
 

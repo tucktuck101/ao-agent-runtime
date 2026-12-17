@@ -21,6 +21,10 @@ MESSAGE_RECEIVED = "message.received"  # a person's message was stored. data: me
 # acknowledges it. data: id (production order), kind, plus the kind's payload
 # (`message`: message_id).
 MESSAGE_OUT = "message.out"
+# Tool activity inside a reply, between `reply.started` and the terminal event; carries
+# `in_reply_to` and the model's `call_id`.
+TOOL_STARTED = "tool.started"  # data: call_id, name, arguments
+TOOL_FINISHED = "tool.finished"  # data: call_id, name, text, is_error
 HELLO = "hello"  # first event on every stream: the subscription is live
 
 

@@ -12,8 +12,9 @@ from textual.pilot import Pilot
 from textual.widgets import Collapsible, Input, Markdown, Static
 
 from pukumahi.events import MESSAGE_OUT
-from pukumahi.harness.messages import AssistantMessage, TextBlock, ToolCall, ToolResultMessage
+from pukumahi.harness.messages import AssistantMessage, TextBlock
 from pukumahi.harness.provider import Context, Done, ProviderEvent, TextDelta
+from pukumahi.harness.providers.fake import CallTool
 from pukumahi.tui import PukumahiApp
 from pukumahi.tui.thread import ThreadScreen
 from tests.support import AgentHarness, eventually, take
@@ -107,32 +108,44 @@ async def test_opening_a_thread_shows_its_history_and_reading_it_clears_the_unre
 
 
 async def test_tool_calls_are_collapsed_inline_and_expandable(harness: AgentHarness) -> None:
-    harness.provider.add("ok")
-    sent = await harness.client.send("list my files")
-    storage = harness.agent.storage
-    call = ToolCall("c1", "bash", {"command": "ls"})
-    now = harness.clock.now()
-    await storage.append_message(
-        sent.thread_id, AssistantMessage((call,), stop_reason="tool_use"), now
+    (harness.workspace).mkdir(parents=True, exist_ok=True)
+    (harness.workspace / "notes.txt").write_text("remember the milk")
+    harness.provider.add(
+        CallTool("read", {"path": "notes.txt"}, text="Let me look."),
+        "It says to remember the milk.",
     )
-    await storage.append_message(sent.thread_id, ToolResultMessage("c1", "bash", "notes.txt"), now)
-    await storage.append_message(sent.thread_id, AssistantMessage((TextBlock("one file"),)), now)
+    await harness.client.send("what is in my notes?")
 
     async with open_cli(harness) as (app, pilot):
         await inbox_shows(app, 1)
         await pilot.press("enter")
         await eventually(lambda: bool(app.screen.query(Collapsible)))
+        await eventually(lambda: len(reply_texts(app)) == 2)
 
         [tool] = app.screen.query(Collapsible)
         assert tool.collapsed
-        assert tool.title.startswith('bash({"command": "ls"})')
-        assert reply_texts(app) == ["ok", "one file"]
+        assert tool.title.startswith('read({"path": "notes.txt"})')
+        assert reply_texts(app) == ["Let me look.", "It says to remember the milk."]
         # the result is inside the collapsible, not a message of its own
-        assert [str(s.content) for s in tool.query(Static) if "notes.txt" in str(s.content)]
+        assert any("remember the milk" in str(s.content) for s in tool.query(Static))
 
         tool.collapsed = False
         await pilot.pause()
         assert not tool.collapsed
+
+
+async def test_tool_calls_appear_inline_while_a_reply_is_streaming(harness: AgentHarness) -> None:
+    harness.provider.add(CallTool("bash", {"command": "echo hi"}), "All done.")
+    async with open_cli(harness) as (app, pilot):
+        await inbox_shows(app, 0)
+        await pilot.press("n")
+        await pilot.press(*"run it", "enter")
+
+        await eventually(lambda: reply_texts(app) == ["All done."])
+
+        [tool] = app.screen.query(Collapsible)
+        assert tool.collapsed
+        assert live_reply(app) == []
 
 
 async def test_replying_continues_the_thread_with_a_streamed_reply(harness: AgentHarness) -> None:

@@ -1,0 +1,158 @@
+"""The workspace Tools: `read`, `write` and `bash`.
+
+`read` and `write` are confined to the workspace folder (symlinks are resolved first, so a link
+out of the workspace does not escape it). `bash` runs with the workspace as its working
+directory; it is not sandboxed (the container is the boundary, see the spec).
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import os
+import signal
+import tempfile
+from pathlib import Path
+from typing import IO, Any
+
+from pukumahi.harness.provider import ToolSpec
+from pukumahi.harness.tools import Tool, ToolError, ToolOutput
+
+MAX_OUTPUT_CHARS = 50_000
+# Never handed to commands the model runs.
+_SECRET_ENV = ("OPENROUTER_API_KEY",)
+
+
+def workspace_tools(workspace: Path) -> list[Tool]:
+    return [
+        Tool(
+            ToolSpec(
+                "read",
+                "Read a text file in the workspace. Relative paths start at the workspace root.",
+                _schema({"path": "File to read."}),
+            ),
+            lambda args: _read(workspace, args),
+        ),
+        Tool(
+            ToolSpec(
+                "write",
+                "Write a text file in the workspace, replacing it if it exists and creating "
+                "folders as needed.",
+                _schema({"path": "File to write.", "content": "Full new content of the file."}),
+            ),
+            lambda args: _write(workspace, args),
+        ),
+        Tool(
+            ToolSpec(
+                "bash",
+                "Run a shell command with bash in the workspace folder. Returns the combined "
+                "output (stdout and stderr) and, if it failed, the exit code.",
+                _schema({"command": "The command to run."}),
+            ),
+            lambda args: _bash(workspace, args),
+        ),
+    ]
+
+
+def _schema(properties: dict[str, str]) -> dict[str, Any]:
+    return {
+        "type": "object",
+        "properties": {k: {"type": "string", "description": d} for k, d in properties.items()},
+        "required": list(properties),
+    }
+
+
+def _string(arguments: dict[str, Any], name: str) -> str:
+    value = arguments.get(name)
+    if not isinstance(value, str):
+        raise ToolError(f"missing or invalid argument: {name} must be a string")
+    return value
+
+
+def _root(workspace: Path) -> Path:
+    return workspace.resolve()
+
+
+def _confine(workspace: Path, raw: str) -> Path:
+    root = _root(workspace)
+    path = (root / raw).resolve()  # an absolute `raw` replaces the root
+    if not path.is_relative_to(root):
+        raise ToolError(f"path is outside the workspace: {raw}")
+    return path
+
+
+async def _read(workspace: Path, arguments: dict[str, Any]) -> ToolOutput:
+    raw = _string(arguments, "path")
+    path = _confine(workspace, raw)
+
+    def read() -> str:
+        try:
+            with path.open("rb") as f:
+                data = f.read(MAX_OUTPUT_CHARS * 4 + 1)
+        except FileNotFoundError:
+            raise ToolError(f"no such file: {raw}") from None
+        except IsADirectoryError:
+            raise ToolError(f"is a directory, not a file: {raw}") from None
+        text = data.decode(errors="replace")
+        if len(data) > MAX_OUTPUT_CHARS * 4 or len(text) > MAX_OUTPUT_CHARS:
+            note = f"\n[truncated: showing the first {MAX_OUTPUT_CHARS} characters]"
+            return text[:MAX_OUTPUT_CHARS] + note
+        return text
+
+    return ToolOutput(await asyncio.to_thread(read))
+
+
+async def _write(workspace: Path, arguments: dict[str, Any]) -> ToolOutput:
+    raw = _string(arguments, "path")
+    content = _string(arguments, "content")
+    path = _confine(workspace, raw)
+
+    def write() -> int:
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            return path.write_bytes(content.encode())
+        except (IsADirectoryError, FileExistsError, NotADirectoryError) as exc:
+            raise ToolError(f"cannot write {raw}: {exc.strerror}") from None
+
+    size = await asyncio.to_thread(write)
+    return ToolOutput(f"Wrote {size} bytes to {raw}")
+
+
+async def _bash(workspace: Path, arguments: dict[str, Any]) -> ToolOutput:
+    command = _string(arguments, "command")
+    env = {k: v for k, v in os.environ.items() if k not in _SECRET_ENV}
+    # Output goes to a file, not a pipe: the command is done when the shell exits, even if it
+    # left a background process holding the output open.
+    with tempfile.TemporaryFile() as out:
+        proc = await asyncio.create_subprocess_exec(
+            "bash",
+            "-c",
+            command,
+            cwd=_root(workspace),
+            env=env,
+            stdin=asyncio.subprocess.DEVNULL,
+            stdout=out,
+            stderr=asyncio.subprocess.STDOUT,
+            start_new_session=True,
+        )
+        try:
+            code = await proc.wait()
+        except asyncio.CancelledError:
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(proc.pid, signal.SIGKILL)
+            await proc.wait()
+            raise
+        text = await asyncio.to_thread(_tail, out)
+    if code != 0:
+        return ToolOutput(f"{text.rstrip()}\n[exit code {code}]".lstrip("\n"), is_error=True)
+    return ToolOutput(text or "(no output)")
+
+
+def _tail(f: IO[bytes]) -> str:
+    size = f.seek(0, os.SEEK_END)
+    f.seek(max(0, size - MAX_OUTPUT_CHARS * 4))
+    text = f.read().decode(errors="replace")
+    if size > MAX_OUTPUT_CHARS * 4 or len(text) > MAX_OUTPUT_CHARS:
+        note = f"[truncated: showing the last {MAX_OUTPUT_CHARS} characters]\n"
+        return note + text[-MAX_OUTPUT_CHARS:]
+    return text

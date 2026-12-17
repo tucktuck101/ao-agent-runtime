@@ -6,7 +6,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
-from collections.abc import Callable, Sequence
+from collections.abc import Awaitable, Callable, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -27,12 +27,17 @@ from pukumahi.events import (
     REPLY_DONE,
     REPLY_FAILED,
     REPLY_STARTED,
+    TOOL_FINISHED,
+    TOOL_STARTED,
     Event,
     EventBus,
 )
 from pukumahi.harness.clock import Clock
-from pukumahi.harness.loop import run_agent_loop
-from pukumahi.harness.provider import Context, Provider, TextDelta
+from pukumahi.harness.loop import ModelChoice, run_agent_loop
+from pukumahi.harness.messages import Message, ToolCall, ToolResultMessage
+from pukumahi.harness.provider import Provider, TextDelta
+from pukumahi.harness.tools import Allow, Decision, Tool, ToolRegistry
+from pukumahi.runner.tools import workspace_tools
 from pukumahi.wire import ThreadView, out_message_event
 
 log = logging.getLogger(__name__)
@@ -57,6 +62,10 @@ class Agent:
         self.clock = clock
         self.workspace = workspace
         self.config = config  # called before every model call (live reload swaps it)
+        # Tools the model can call. Later tickets register theirs (Memory, Task: gated=False).
+        self.tools = ToolRegistry(workspace_tools(workspace))
+        # Asked before every call to a gated Tool. #7 replaces it with the Permission check.
+        self.gate: Callable[[WorkItem, ToolCall, Tool], Awaitable[Decision]] = _allow_all
         self.events = EventBus()
         self._host = host
         self._port = port
@@ -173,17 +182,69 @@ class Agent:
         )
 
     async def _chat(self, item: WorkItem) -> StoredMessage:
-        """Answer the Thread: run the agent loop over its history and store the reply."""
+        """Answer the Thread: run the agent loop over its history, storing every step, and
+        return the final reply."""
         history = await self.storage.list_messages(item.thread_id)
-        config = self.config()
-        context = Context(config.system_prompt, tuple(m.message for m in history))
-        in_reply_to = {"in_reply_to": item.message_id}
-        self.events.publish(Event(REPLY_STARTED, item.thread_id, in_reply_to))
+        run = _ChatRun(self, item)
+        self.events.publish(Event(REPLY_STARTED, item.thread_id, run.in_reply_to))
 
-        async def on_delta(delta: TextDelta) -> None:
-            self.events.publish(
-                Event(REPLY_DELTA, item.thread_id, {**in_reply_to, "text": delta.text})
-            )
+        async def gate(call: ToolCall, tool: Tool) -> Decision:
+            return await self.gate(item, call, tool)
 
-        reply = await run_agent_loop(self.provider, config.model, context, on_delta)
-        return await self.storage.append_message(item.thread_id, reply, self.clock.now())
+        def settings() -> ModelChoice:
+            config = self.config()
+            return ModelChoice(config.model, config.system_prompt)
+
+        await run_agent_loop(
+            self.provider,
+            settings,
+            self.tools,
+            gate,
+            [m.message for m in history],
+            run,
+        )
+        assert run.last_assistant is not None
+        return run.last_assistant
+
+
+async def _allow_all(item: WorkItem, call: ToolCall, tool: Tool) -> Decision:
+    return Allow()
+
+
+class _ChatRun:
+    """Persists the loop's steps and publishes them as events for one chat item."""
+
+    def __init__(self, agent: Agent, item: WorkItem) -> None:
+        self._agent = agent
+        self._thread_id = item.thread_id
+        self.in_reply_to = {"in_reply_to": item.message_id}
+        self.last_assistant: StoredMessage | None = None
+
+    async def message(self, message: Message) -> None:
+        stored = await self._agent.storage.append_message(
+            self._thread_id, message, self._agent.clock.now()
+        )
+        if not isinstance(message, ToolResultMessage):
+            self.last_assistant = stored
+
+    async def text_delta(self, delta: TextDelta) -> None:
+        self._publish(REPLY_DELTA, {"text": delta.text})
+
+    async def tool_started(self, call: ToolCall) -> None:
+        self._publish(
+            TOOL_STARTED, {"call_id": call.id, "name": call.name, "arguments": call.arguments}
+        )
+
+    async def tool_finished(self, call: ToolCall, result: ToolResultMessage) -> None:
+        self._publish(
+            TOOL_FINISHED,
+            {
+                "call_id": call.id,
+                "name": call.name,
+                "text": result.text,
+                "is_error": result.is_error,
+            },
+        )
+
+    def _publish(self, type: str, data: dict[str, Any]) -> None:
+        self._agent.events.publish(Event(type, self._thread_id, {**self.in_reply_to, **data}))

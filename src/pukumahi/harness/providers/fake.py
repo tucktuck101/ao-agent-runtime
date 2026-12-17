@@ -32,11 +32,13 @@ class Fail:
 
 @dataclass
 class CallTool:
-    """Ask for a Tool call, with no text."""
+    """Ask for a Tool call, optionally preceded by `text`. Without an `id`, one is made up
+    that is unique within the script."""
 
     name: str
     arguments: dict[str, object]
-    id: str = "call_1"
+    id: str | None = None
+    text: str = ""
 
 
 # A script step: a literal reply, a computed reply, or one of the dataclasses above.
@@ -49,6 +51,10 @@ def echo(context: Context) -> str:
         if isinstance(message, UserMessage):
             return f"fake reply to: {message.text}"
     return "fake reply"
+
+
+def _chunks(text: str) -> list[str]:
+    return re.findall(r"\S+\s*|\s+", text)
 
 
 class ScriptExhausted(AssertionError):
@@ -81,8 +87,18 @@ class ScriptedProvider:
             yield Done(AssistantMessage(content=(), stop_reason="error", error=step.error))
             return
         if isinstance(step, CallTool):
-            call = ToolCall(id=step.id, name=step.name, arguments=dict(step.arguments))
-            yield Done(AssistantMessage(content=(call,), stop_reason="tool_use"))
+            call = ToolCall(
+                id=step.id or f"call_{len(self.calls)}",
+                name=step.name,
+                arguments=dict(step.arguments),
+            )
+            blocks: tuple[TextBlock | ToolCall, ...] = (
+                (TextBlock(step.text),) if step.text else ()
+            ) + (call,)
+            for chunk in _chunks(step.text):
+                await asyncio.sleep(0)
+                yield TextDelta(chunk)
+            yield Done(AssistantMessage(content=blocks, stop_reason="tool_use"))
             return
         if isinstance(step, Reply):
             if step.gate is not None:
@@ -92,7 +108,7 @@ class ScriptedProvider:
             text = step
         else:
             text = step(context)
-        for chunk in re.findall(r"\S+\s*|\s+", text):
+        for chunk in _chunks(text):
             await asyncio.sleep(0)
             yield TextDelta(chunk)
         yield Done(AssistantMessage(content=(TextBlock(text),), stop_reason="stop"))

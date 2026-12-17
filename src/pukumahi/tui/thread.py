@@ -26,6 +26,8 @@ from pukumahi.events import (
     REPLY_DELTA,
     REPLY_FAILED,
     REPLY_STARTED,
+    TOOL_FINISHED,
+    TOOL_STARTED,
     Event,
 )
 from pukumahi.harness.messages import ToolResultMessage, UserMessage
@@ -96,6 +98,10 @@ class ThreadScreen(Screen[None]):
         elif event.type == REPLY_DELTA:
             self._streamed += event.data["text"]
             await self._show_live(self._streamed)
+        elif event.type == TOOL_STARTED:
+            await self._show_live(f"running {event.data['name']}…")
+        elif event.type == TOOL_FINISHED:
+            await self.sync()  # the Tool call and its result are stored now
         elif event.type == REPLY_FAILED:
             await self._clear_live()
             await self._add(Static(f"error: {event.data['error']}", markup=False, classes="error"))
@@ -103,6 +109,7 @@ class ThreadScreen(Screen[None]):
             await self.sync()
         elif event.type == MESSAGE_OUT:
             await self.sync()
+            await self._clear_live()  # the reply is complete (late deltas may have re-shown it)
             await self.mark_read()  # it is on screen, so it is read
 
     async def _show_live(self, text: str) -> None:
@@ -113,6 +120,7 @@ class ThreadScreen(Screen[None]):
             await self._add(Static(text, markup=False, id=LIVE))
 
     async def _clear_live(self) -> None:
+        self._streamed = ""
         await self.query(f"#{LIVE}").remove()
 
     # History

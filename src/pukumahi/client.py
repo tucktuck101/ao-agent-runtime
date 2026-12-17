@@ -12,7 +12,7 @@ from typing import Any, Self
 import aiohttp
 
 from pukumahi.data.storage import ThreadSummary
-from pukumahi.events import HELLO, REPLY_DELTA, REPLY_DONE, REPLY_FAILED, Event
+from pukumahi.events import HELLO, REPLY_DELTA, REPLY_DONE, REPLY_FAILED, TOOL_STARTED, Event
 from pukumahi.wire import SentMessage, ThreadView, summary_from_dict
 
 
@@ -49,6 +49,8 @@ class ReplyStream:
         async for event in self:
             if event.type == REPLY_DELTA:
                 text.append(event.data["text"])
+            elif event.type == TOOL_STARTED and text and not text[-1].endswith("\n"):
+                text.append("\n")  # the model's next words start a new line
             elif event.type == REPLY_FAILED:
                 return ReplyResult(self.sent.thread_id, "".join(text), event.data["error"])
         return ReplyResult(self.sent.thread_id, "".join(text), None)

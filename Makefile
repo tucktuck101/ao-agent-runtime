@@ -1,4 +1,4 @@
-.PHONY: setup lint format typecheck check test container-init container-up container-down container-smoke
+.PHONY: setup lint format typecheck check test container-init container-up container-down container-smoke e2e
 
 ## Install Python dependencies from the lockfile.
 setup:
@@ -35,3 +35,9 @@ container-down:
 ## Not part of `make test`: builds the image and needs Colima running (fake provider).
 container-smoke:
 	scripts/container-smoke.sh
+
+## Not part of `make test`: the nine "Done when" scenarios of the M1 milestone, end to end against
+## the container on Colima, with a scripted model and a stand-in `gh` (a few minutes; some wait on
+## real retry and cron timers).
+e2e:
+	uv run pytest -c e2e/pytest.ini e2e

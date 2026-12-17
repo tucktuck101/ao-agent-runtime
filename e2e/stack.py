@@ -56,7 +56,9 @@ class Stack:
 
     def _init_home(self) -> None:
         env = {**_environ(), "PUKUMAHI_HOME": str(self.home)}
-        subprocess.run([REPO / "scripts" / "init-home.sh"], env=env, check=True, capture_output=True)
+        subprocess.run(
+            [REPO / "scripts" / "init-home.sh"], env=env, check=True, capture_output=True
+        )
         with (self.home / ".env").open("a") as dotenv:
             dotenv.write(
                 "PUKUMAHI_PROVIDER=fake\n"
@@ -174,15 +176,13 @@ def _environ() -> dict[str, str]:
 
 
 async def eventually[T](
-    check: Callable[[], T | Awaitable[T]], *, within: float = 60, what: str = "condition"
+    check: Callable[[], Awaitable[T | None]], *, within: float = 60, what: str = "condition"
 ) -> T:
-    """Wait (in real time) until `check()` returns something truthy, and return it."""
+    """Wait (in real time) until the awaited `check()` returns something truthy, and return it."""
 
     async def poll() -> T:
         while True:
-            found = check()
-            if isinstance(found, Awaitable):
-                found = await found
+            found = await check()
             if found:
                 return found
             await asyncio.sleep(0.25)
@@ -191,3 +191,14 @@ async def eventually[T](
         return await asyncio.wait_for(poll(), within)
     except TimeoutError:
         raise AssertionError(f"{what} did not hold within {within}s") from None
+
+
+async def eventually_now[T](
+    check: Callable[[], T | None], *, within: float = 60, what: str = "condition"
+) -> T:
+    """`eventually` for a check that does not need to await."""
+
+    async def awaited() -> T | None:
+        return check()
+
+    return await eventually(awaited, within=within, what=what)

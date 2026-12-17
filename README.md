@@ -59,6 +59,7 @@ make setup   # Python dependencies from uv.lock
 make check   # ruff + mypy
 make test    # pytest (no network, no real model)
 make container-smoke   # container check under Colima (builds the image; not in `make test`)
+make e2e               # the milestone's nine scenarios against the container (Colima; scripted model)
 ```
 
 The repo includes engineering skills from [mattpocock/skills](https://github.com/mattpocock/skills) for Claude Code, Codex and Pi. Issues are tracked on GitHub; see `docs/agents/`.
@@ -67,6 +68,7 @@ The repo includes engineering skills from [mattpocock/skills](https://github.com
 
 - [Vision](docs/vision.md): the original brief
 - [M1: walking skeleton](docs/milestones/m1-walking-skeleton.md)
+- [Runbook: the GitHub-issues scenario by hand](docs/runbooks/github-issues-by-hand.md): the real-model, real-repo check
 - [Glossary](GLOSSARY.md)
 - [Decisions](docs/adr/)
 

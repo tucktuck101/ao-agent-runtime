@@ -559,3 +559,51 @@ All accepted as recommended.
   - Broker capacity accounting (FB9-11).
   - Versions compared by content hash (FB9-12).
   - Leftover contradictions resolved (FB9-13).
+
+# Round 10
+
+Reviews: [codex-critique-10.md](codex-critique-10.md) (CX10-01..06, CX10-S1..S2) and [fable-critique-10.md](fable-critique-10.md) (FB10-01..14, FB10-S01..S06).
+
+| Reviewer | Critical | Major | Minor | Simplify-High |
+|---|---|---|---|---|
+| Codex | 0 | 4 | 2 | 0 |
+| Fable | 0 | 2 | 12 | 0 |
+
+No finding was rebutted. The Majors fall into three groups:
+
+- **Import:** a partial import is not cleaned up (CX10-01), and an erasure that ran while the agent awaited import is missed (FB10-02).
+- **Egress:** extra objects in a git pack (CX10-02), and a retry offered after an effect was already forwarded (CX10-03).
+- **Erasure and restore:** a race in the erasure cutoff (CX10-04), and restore progress across a major upgrade (FB10-01).
+
+## Maintainer decisions (round 10)
+
+All accepted as recommended.
+
+| # | Source | Decision |
+|---|---|---|
+| 1 | CX10-S1 | **Every erasure pass scans all retained content;** the cutoff-based delta scan moves to Later |
+| 2 | FB10-S01 | **Import goes into a new database,** switched over on success; no `needs_import` state |
+| 3 | FB10-S06 | **One signed login assertion,** checked to ±60 s; no challenge round trip |
+| 4 | CX10-S2 | **No reminder re-sends** of `human_request.opened` |
+
+## Technical resolutions
+
+- **Simplifications:**
+  - One `restore_pending` flag (FB10-S02).
+  - `deploy_current` pointers for prices and egress only, with `enabled` flags for schedules, Objectives and callbacks (FB10-S03).
+  - No `rg` claim (FB10-S04).
+  - No extra telemetry scrub pass (FB10-S05).
+- **Egress:**
+  - The broker checks that a git pack holds only objects reachable from the approved commits (CX10-02).
+  - A completion failure after forwarding returns `effect_unknown` (CX10-03).
+  - npm `maxsockets` is set, and the broker sends `Retry-After` (FB10-12).
+- **Identity:**
+  - The service principal is the actor, and ingress grants are keyed by it (CX10-05, FB10-04).
+  - The pin is refused if the platform is already pinned to another server (FB10-06).
+  - Grants and key additions are ledgered too (FB10-07).
+  - An `agent_key` check value (FB10-08).
+  - Stolen-key procedure (FB10-14).
+- **Erasure:**
+  - The foundation moves to M5 (CX10-06).
+  - Operator alert events are defined (FB10-09).
+  - Grant scope keys are hashed (FB10-13).

@@ -68,7 +68,7 @@ A "started" record and a "completed" record for every tool call with side effect
 | Concurrency | One writer, but answers race against expiry, so exactly-once consumption is essential. |
 | Latency | Not critical. |
 | Query | Who approved what and when; time to answer; requests that expired. |
-| Security | The audit log is append-only; tamper-evidence is provided by the ledger (M7) outside the database, the only hash-chained record, not by chains inside the database. Approver identities are personal data. Service credentials never produce an approval. After a restore questions are held and every open or answered approval is invalidated. |
+| Security | The audit log is append-only; tamper-evidence is provided by the ledger (M5) outside the database, the only hash-chained record, not by chains inside the database. Approver identities are personal data. Service credentials never produce an approval. After a restore questions are held and every open or answered approval is invalidated. |
 
 ### 5. Objectives
 
@@ -87,7 +87,7 @@ Statement, status, `done_when` check, JSON progress checklist, review schedule a
 
 ### 6. Schedule bookkeeping and Budget spend ledger
 
-For each schedule: when it last fired, when it fires next, its failure streak, and whether it is paused (definitions come from `agent.yaml` and, as the one exception, from the review schedule of an approved Objective). The spend ledger has one row per model or embedding attempt, charged when it settles: tokens in, out and cached, cost in USD, model, price version, and links to Run, Objective and schedule. A full manifest of the references behind each attempt lets `ao inspect` show what was sent and received.
+For each schedule: when it last fired, when it fires next, its failure streak, and whether it is paused (a row keyed by its logical ID with an `enabled` flag; restore and import clear `enabled`, registration sets it, and the runtime state survives; definitions come from `agent.yaml` and, as the one exception, from the review schedule of an approved Objective). The spend ledger has one row per model or embedding attempt, charged when it settles: tokens in, out and cached, cost in USD, model, price version, and links to Run, Objective and schedule. A full manifest of the references behind each attempt lets `ao inspect` show what was sent and received.
 
 | Property | Requirement |
 |---|---|
@@ -141,7 +141,7 @@ The workspace has persistent **areas** (declared per agent and instantiated as o
 
 ### 10. Platform control state and the ledger
 
-The agent registry, credentials and their generations, operator principals, quotas, heavy-job slots, the erasure job table and each agent's opaque result-cursor generation token live in the control database. Restore detection compares the Postgres timeline internally against the platform's recorded baseline. The ledger (M7), outside every database, holds only erasure and security records (revocations, retirements), kept there so that erasures are re-applied after a restore.
+The agent registry, credentials and their generations, operator principals, quotas, heavy-job slots, the erasure job table and each agent's opaque result-cursor generation token live in the control database. Restore detection compares the Postgres timeline internally against the platform's recorded baseline. The ledger (M5), outside every database, holds only erasure and security records (revocations, retirements), kept there so that erasures are re-applied after a restore.
 
 | Property | Requirement |
 |---|---|
@@ -161,7 +161,7 @@ These apply to the store as a whole. The R-numbers refer to [data-store-prior-ar
 |---|---|---|
 | R13 | Several writers (concurrent Runs of one agent, and many agents on one server) coordinate safely: Work items are claimed under epochs and fencing by an owning Incarnation, and shared objects use versioned updates. Replaces the single-writer requirement ([ADR-0015](../adr/0015-load-target-team-tier-external-orchestration.md)) | Must |
 | R16 | The schema is versioned and migrated forward, expand-only with an additive API until the first contract migration, with N and N-1 versions of the service and Harness both supported and the previous version recoverable | Must |
-| R20 | All durable state can be backed up without pausing any agent (base backups, a continuous WAL archive and continuous blob copy), and restored to a point in time, with a tested restore and a ledger (M7) that re-applies erasures and security records. After a restore every item that had started is blocked for operator review (queued items stay queued), questions are held and every open or answered approval is invalidated. Restoring one agent is a logical export and import that replays the agent's whole ledger and restores the same agent on the same platform only. Deleted data stays in backups until they expire (30 days by default) | Must |
+| R20 | All durable state can be backed up without pausing any agent (base backups, a continuous WAL archive and continuous blob copy), and restored to a point in time, with a tested restore and a ledger (M5) that re-applies erasures and security records. After a restore every item that had started is blocked for operator review (queued items stay queued), questions are held and every open or answered approval is invalidated. Restoring one agent is a logical export and import that replays the agent's whole ledger and restores the same agent on the same platform only, into a new database. Deleted data stays in backups until they expire (30 days by default) | Must |
 | R3 | Each entry has a fixed type and timestamp plus a flexible JSON body; entries of unknown types are kept, not rejected | Should |
 | R21 | Growth is measured per kind of data and per agent against a byte quota, and old Sessions are compressed (separate from Context compaction); archival is Later | Should |
 | R22 | High-volume diagnostic writes do not share the write path with Session, journal and queue writes | Should |

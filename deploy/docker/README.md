@@ -8,10 +8,10 @@ Two compose files: one **platform** per factory (`deploy/platform/` once split o
 
 | Service | Contents | Database credentials |
 |---|---|---|
-| `data-service` | Domain operations for every agent, routed by the caller's credential; four listeners (agent, intake, operator, internal); blobs; schedules; erasure coordinator; backup jobs; the ledger writer (M7); the audited inspect API behind `ao inspect` | Yes |
+| `data-service` | Domain operations for every agent, routed by the caller's credential; four listeners (agent, intake, operator, internal); blobs; schedules; erasure coordinator; backup jobs; the ledger writer (M5); the audited inspect API behind `ao inspect` | Yes |
 | `broker` | Credential broker and egress proxy: the only network route of tool runners and the Harness's tunnel to its model provider; plus the delivery module that sends signed Result callbacks from the outbox | No |
 | `postgres` | One server: `ao_control` and a database per agent; pgvector and `pg_textsearch`; `pg_wal` on its own volume; WAL archiving. No pooler: the data service holds bounded pools per agent | n/a |
-| ledger volume (M7), backup target | An append-only record of erasures and security events outside every database; base backups, the WAL archive and copied blobs on a separate disk | n/a |
+| ledger volume (M5), backup target | An append-only record of erasures and security events outside every database; base backups, the WAL archive and copied blobs on a separate disk | n/a |
 
 There is no connector container and no public ingress. The orchestrator reaches the data service's intake listener on its own network.
 
@@ -45,7 +45,7 @@ Per-agent networks (`harness-net-<agent>` and the per-slot `egress-<agent>-<slot
 
 - Zero trust and least privilege: each agent authenticates with its own secret, exchanged for short-lived tokens, and gets only the grants configured for it. There is no internal PKI or TLS on single-host Compose; TLS is required on every connection that crosses a host boundary ([data-platform §4.7](../../docs/design/data-platform.md)).
 - Slot containers: all capabilities dropped except `SETUID` and `SETGID`, `no-new-privileges`, Docker's default seccomp profile, read-only root, process, memory and CPU limits, named volumes only, no Docker socket.
-- Effect credentials live only in the broker's Docker secrets. The Harness holds its own model-provider key and data-service token; keys are passed as secrets, never baked into images.
+- Effect credentials live only in the broker's secrets directory (the one host directory the broker mounts, not Compose secrets; [operations §3.3](../../docs/design/operations.md)). The Harness holds its own model-provider key and data-service token, passed as secret files and never baked into images.
 - Backups pause nothing: no special volume layout is needed for them. Workspaces are not backed up; after a restore persistent areas are re-created.
 - Graceful shutdown on `SIGTERM` with a drain period; restarts are handled by the container restart policy.
 - Nothing in `src/ao_harness/` depends on Docker. The same shape maps onto Kubernetes (later): Deployments for the stateless components, CloudNativePG, NetworkPolicies and ServiceAccount identity.

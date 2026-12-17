@@ -39,13 +39,13 @@ make container-down           # stop (state is kept in the `data` volume)
 | `~/pukumahi/.env` | environment | `TZ`, `OPENROUTER_API_KEY`, `GITHUB_TOKEN`, ...; never in the image |
 | (named volume `data`) | `/data` | SQLite; survives `docker compose restart` |
 
-The API is published on `127.0.0.1:8765` only (`PUKUMAHI_PORT` changes the host port). Set `PUKUMAHI_HOME` to use a folder other than `~/pukumahi`. The container runs as root with no sandbox. `make container-smoke` builds and checks all of this with the fake provider on a throwaway project and port (needs Colima; not part of `make test`).
+The API is published on `127.0.0.1:8765` only (`PUKUMAHI_PORT` changes the host port). It has no login, so it refuses what a web page in your browser could send: requests with an `Origin` header, bodies that are not `application/json` (send `-H 'Content-Type: application/json'` with `curl`), and a `Host` other than `localhost`, `127.0.0.1` or `[::1]`. Set `PUKUMAHI_HOME` to use a folder other than `~/pukumahi`. The container runs as root with no sandbox. `make container-smoke` builds and checks all of this with the fake provider on a throwaway project and port (needs Colima; not part of `make test`).
 
 ## Repository layout
 
 ```text
 agent/            application layer: skills, extensions, prompts (yours)
-src/pukumahi/     the harness, data layer and tool runner
+src/pukumahi/     the harness (loop and always-on core), data layer, tool runner, and the API/CLI/TUI around them
 docs/             vision and ADRs
 .agents/skills/   development skills for coding agents (mattpocock/skills)
 ```

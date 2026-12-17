@@ -7,7 +7,7 @@ import logging
 import signal
 
 from pukumahi.agent import Agent
-from pukumahi.config import Settings
+from pukumahi.config import AgentConfigFile, ConfigError, Settings
 from pukumahi.data.sqlite import SqliteStorage
 from pukumahi.harness.clock import SystemClock
 from pukumahi.harness.provider import Provider
@@ -26,12 +26,16 @@ def make_provider(settings: Settings) -> Provider:
 
 
 async def run(settings: Settings) -> None:
+    try:
+        config = AgentConfigFile.load(settings.agent_config_path)
+    except ConfigError as e:
+        raise SystemExit(str(e)) from e
     agent = Agent(
         storage=await SqliteStorage.open(settings.db_path),
         provider=make_provider(settings),
         clock=SystemClock(),
         workspace=settings.workspace,
-        config=lambda: settings.agent,
+        config=config,
         host=settings.host,
         port=settings.port,
     )

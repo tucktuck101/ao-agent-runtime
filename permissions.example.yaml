@@ -2,9 +2,9 @@
 # `scripts/init-home.sh` copies it to `~/pukumahi/config/permissions.yaml`; for a run from this
 # folder, copy it to `./permissions.yaml` (untracked, so "always allow" never edits a tracked file).
 #
-# What the Agent may do without asking you. Zero trust: with this file empty, every Tool action
-# (read, write and bash alike) shows you an Approval first. Answer it with approve once, always
-# allow (the Agent adds a rule below for you) or deny (which ends the Run).
+# What the Agent may do without asking you. Any Tool action (read, write or bash) that no rule
+# below covers shows you an Approval first. Answer it with approve once, always allow (the Agent
+# adds a rule below for you) or deny (which ends the Run).
 #
 # Edit this file while the Agent runs: the next action uses your edit. Delete a rule to revoke it.
 # If the file is not valid YAML, or a rule is wrong, the Agent logs it and ignores those rules,
@@ -21,15 +21,43 @@
 # read and write: the pattern is matched against the path relative to the workspace folder.
 # `*` and `?` stay inside one folder, `**` crosses folders.
 #
-# Examples (remove the leading `# ` to use one):
-#
-# - tool: bash
-#   pattern: "git status"
-# - tool: bash
-#   pattern: "git log *"
-# - tool: bash
-#   pattern: "gh issue list *"
-# - tool: read
-#   pattern: "**"
-# - tool: write
-#   pattern: "notes/**"
+# The baseline below lets the Agent read the workspace, write in `agent/`, and run a few
+# informational commands without asking. Everything else still asks. Before adding a rule, keep
+# these out of it:
+# - `write: "**"`: writes to `.git/`, `.vscode/`, `.envrc`, `package.json` or `Makefile` run code
+#   on your Mac later. Give the Agent its own folder instead (not a git repo).
+# - Wildcard bash rules for commands that can run code or write files through their arguments:
+#   `find *`, `sed *`, `sort *`, `xargs *`, `git log *`, `git diff *`, `tar *`, `python3 *`.
+# - Anything that reaches the network: `curl *`, `gh *` (`gh issue list -R host/owner/repo`
+#   contacts any host), `git push`, `pip install *`.
+# - Commands that print secrets: `env`, `printenv`, `cat *`, `head *`, `grep *` (Tools run as
+#   root and can read the Agent's environment under /proc).
+# - Commands that never finish (`tail -f`, `watch`): the bash Tool has no timeout.
+
+# Reads: the read Tool is confined to the workspace. Keep secrets (.env files) out of it.
+- tool: read
+  pattern: "**"
+
+# Writes: one folder the Agent owns.
+- tool: write
+  pattern: "agent/**"
+
+# bash: exact commands only; no network, no file writes.
+- tool: bash
+  pattern: "pwd"
+- tool: bash
+  pattern: "ls"
+- tool: bash
+  pattern: "ls -la"
+- tool: bash
+  pattern: "date"
+- tool: bash
+  pattern: "git status"
+- tool: bash
+  pattern: "git status --short"
+- tool: bash
+  pattern: "git diff"
+- tool: bash
+  pattern: "git diff --stat"
+- tool: bash
+  pattern: "git log --oneline"

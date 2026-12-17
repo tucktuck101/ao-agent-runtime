@@ -240,7 +240,7 @@ async def test_5_gh_asks_once_and_always_allow_stops_the_asking(stack: Stack) ->
     # the image ships the real gh; the runs below use the stand-in mounted over it
     assert stack.exec("/usr/bin/gh", "--version").startswith("gh version")
     shipped = yaml.safe_load((stack.config / "permissions.yaml").read_text())
-    assert shipped is None  # empty: every action asks
+    assert not any(rule["pattern"].startswith("gh") for rule in shipped)  # the baseline asks
     command = "gh issue list --repo tucktuck101/pukumahi"
     stack.write_script(
         [
@@ -258,7 +258,8 @@ async def test_5_gh_asks_once_and_always_allow_stops_the_asking(stack: Stack) ->
     assert command in first.stderr  # it asked, naming the command
     assert "Second sample issue" in first.stdout  # and ran it once allowed
     assert yaml.safe_load((stack.config / "permissions.yaml").read_text()) == [
-        {"tool": "bash", "pattern": command}
+        *shipped,
+        {"tool": "bash", "pattern": command},
     ]
 
     # Nobody is there to answer this time (end of input would deny): it must not ask.

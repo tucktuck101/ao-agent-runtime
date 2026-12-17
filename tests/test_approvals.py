@@ -440,13 +440,25 @@ async def test_an_answered_approval_is_not_replayed_to_a_cli_that_connects_later
     assert [e.data["kind"] for e in replayed] == ["message"]
 
 
-def test_the_shipped_template_is_valid_and_allows_nothing(
+def test_the_shipped_baseline_allows_safe_actions_and_asks_for_the_rest(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
     template = Path(__file__).parent.parent / "permissions.example.yaml"
+    permissions = Permissions(template, tmp_path)
+
+    def verdict(name: str, **arguments: str) -> str:
+        return type(permissions.check(ToolCall("1", name, dict(arguments)))).__name__
 
     with caplog.at_level(logging.WARNING):
-        assert Permissions(template, tmp_path).rules() == []
+        assert verdict("read", path="src/main.py") == "Allowed"
+        assert verdict("write", path="agent/notes.md") == "Allowed"
+        assert verdict("bash", command="git status") == "Allowed"
+        assert verdict("write", path="notes.md") == "Ask"
+        assert verdict("write", path=".git/config") == "Ask"
+        assert verdict("write", path=".vscode/settings.json") == "Ask"
+        assert verdict("bash", command="cat /proc/1/environ") == "Ask"
+        assert verdict("bash", command="gh issue list -R example.com/a/b") == "Ask"
+        assert verdict("bash", command="git log --output=x") == "Ask"
 
     assert caplog.records == []
 

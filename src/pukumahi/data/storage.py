@@ -8,7 +8,7 @@ outside the implementation (`data/sqlite.py`) may import `sqlite3`; ruff enforce
 from __future__ import annotations
 
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any, Literal, Protocol
 
@@ -62,10 +62,10 @@ class OutMessage:
 
 
 # A Task is a standing instruction the Agent carries out on its own (`schedule`: recurring,
-# `timer`: once; #10 adds `watch`). `trigger` is the kind's JSON settings, always with the
-# `tz` name the times are shown in; `next_due_at` is when the Scheduler must look at it next
-# (None once it has nothing left to do).
-TaskKind = Literal["schedule", "timer"]
+# `timer`: once, `watch`: whenever a folder or URL has changed since its last poll). `trigger`
+# is the kind's JSON settings, always with the `tz` name the times are shown in;
+# `next_due_at` is when the Scheduler must look at it next (None once it has nothing left to do).
+TaskKind = Literal["schedule", "timer", "watch"]
 TaskStatus = Literal["active", "done", "cancelled"]
 
 
@@ -92,6 +92,9 @@ class Task:
     created_at: datetime
     last_run_at: datetime | None
     run_count: int
+    # What a Watch saw at its last poll (empty before the first one, which is only a baseline).
+    # Stored with the Task but not sent to clients.
+    state: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -186,12 +189,27 @@ class Storage(Protocol):
         ...
 
     async def fire_task(
-        self, task: Task, now: datetime, next_due_at: datetime | None
+        self,
+        task: Task,
+        now: datetime,
+        next_due_at: datetime | None,
+        *,
+        state: dict[str, Any] | None = None,
+        prompt: str | None = None,
     ) -> Firing | None:
-        """Atomically start a Run of `task` (as read by `due_tasks`): new Thread holding the
-        Task's prompt, a `run` work item, and the Task moved on to `next_due_at` (None: done).
+        """Atomically start a Run of `task` (as read by `due_tasks`): new Thread whose first
+        message is `prompt` (default: the Task's prompt), a `run` work item, and the Task moved
+        on to `next_due_at` (None: done), storing `state` if given.
         Returns None, changing nothing, if the Task was cancelled or already fired since it
         was read, so a firing can never happen twice."""
+        ...
+
+    async def reschedule_task(
+        self, task: Task, next_due_at: datetime, state: dict[str, Any] | None = None
+    ) -> bool:
+        """A due Task was looked at and nothing needs to run: move it on to `next_due_at`,
+        storing `state` if given. False, changing nothing, if the Task was cancelled or moved
+        on since it was read."""
         ...
 
     # Work in

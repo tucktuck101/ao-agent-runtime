@@ -76,7 +76,7 @@ class Agent:
             raise ValueError(f"the Memory folder {memory_dir} must be outside the workspace")
         self.memory = Memory(memory_dir)
         # Owns Tasks; `timezone` is the local zone Schedules are read in.
-        self.scheduler = Scheduler(storage, clock, timezone, self._task_fired)
+        self.scheduler = Scheduler(storage, clock, timezone, self._task_fired, workspace)
         # Tools the model can call (Memory and Task tools are not gated by Permissions).
         self.tools = ToolRegistry(
             [*workspace_tools(workspace), *memory_tools(self.memory), *task_tools(self.scheduler)]
@@ -171,6 +171,17 @@ class Agent:
     ) -> Task:
         """Raises `TaskError`."""
         return await self.scheduler.create_timer(prompt, in_seconds=in_seconds, at=at)
+
+    async def create_watch(
+        self,
+        prompt: str,
+        interval_seconds: float,
+        *,
+        folder: str | None = None,
+        url: str | None = None,
+    ) -> Task:
+        """Raises `TaskError`."""
+        return await self.scheduler.create_watch(prompt, interval_seconds, folder=folder, url=url)
 
     async def cancel_task(self, task_id: int) -> Task:
         """Raises `TaskNotFound`, `TaskNotActive`."""

@@ -102,6 +102,8 @@ MIGRATIONS: list[str] = [
         fired_at TEXT NOT NULL
     );
     """,
+    # Watches (#10): what the last poll saw, as JSON ('{}' until the baseline is taken).
+    "ALTER TABLE tasks ADD COLUMN state TEXT NOT NULL DEFAULT '{}';",
 ]
 
 
@@ -318,7 +320,13 @@ class SqliteStorage:
         return await self._run(op)
 
     async def fire_task(
-        self, task: Task, now: datetime, next_due_at: datetime | None
+        self,
+        task: Task,
+        now: datetime,
+        next_due_at: datetime | None,
+        *,
+        state: dict[str, Any] | None = None,
+        prompt: str | None = None,
     ) -> Firing | None:
         def op(conn: sqlite3.Connection) -> Firing | None:
             with _transaction(conn):
@@ -330,7 +338,7 @@ class SqliteStorage:
                 ):
                     return None
                 thread_id = _insert_thread(conn, now)
-                stored = _insert_message(conn, thread_id, UserMessage(task.prompt), now)
+                stored = _insert_message(conn, thread_id, UserMessage(prompt or task.prompt), now)
                 _insert_work(conn, "run", thread_id, stored.id, now)
                 run_id = conn.execute(
                     "INSERT INTO runs (task_id, thread_id, fired_at) VALUES (?, ?, ?)",
@@ -339,15 +347,36 @@ class SqliteStorage:
                 assert run_id is not None
                 conn.execute(
                     "UPDATE tasks SET status = ?, next_due_at = ?, last_run_at = ?,"
-                    " run_count = run_count + 1 WHERE id = ?",
+                    " run_count = run_count + 1, state = COALESCE(?, state) WHERE id = ?",
                     (
                         "active" if next_due_at else "done",
                         _ts(next_due_at) if next_due_at else None,
                         _ts(now),
+                        json.dumps(state) if state is not None else None,
                         task.id,
                     ),
                 )
                 return Firing(run_id, task.id, thread_id)
+
+        return await self._run(op)
+
+    async def reschedule_task(
+        self, task: Task, next_due_at: datetime, state: dict[str, Any] | None = None
+    ) -> bool:
+        def op(conn: sqlite3.Connection) -> bool:
+            with _transaction(conn):
+                current = _get_task(conn, task.id)
+                if (
+                    current is None
+                    or current.status != "active"
+                    or current.next_due_at != task.next_due_at
+                ):
+                    return False
+                conn.execute(
+                    "UPDATE tasks SET next_due_at = ?, state = COALESCE(?, state) WHERE id = ?",
+                    (_ts(next_due_at), json.dumps(state) if state is not None else None, task.id),
+                )
+                return True
 
         return await self._run(op)
 
@@ -441,7 +470,9 @@ def _insert_work(
     )
 
 
-_TASK_COLUMNS = "id, kind, prompt, status, trigger, next_due_at, created_at, last_run_at, run_count"
+_TASK_COLUMNS = (
+    "id, kind, prompt, status, trigger, next_due_at, created_at, last_run_at, run_count, state"
+)
 
 
 def _get_task(conn: sqlite3.Connection, task_id: int) -> Task | None:
@@ -460,6 +491,7 @@ def _task(row: Any) -> Task:
         created_at=_dt(row[6]),
         last_run_at=_dt(row[7]) if row[7] else None,
         run_count=row[8],
+        state=json.loads(row[9]),
     )
 
 

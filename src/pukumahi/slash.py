@@ -85,6 +85,27 @@ _SCHEDULE_USAGE = "/schedule <cron expression> <what to do>   e.g. /schedule 0 8
 _TIMER_USAGE = "/timer <when> <what to do>   when: 90s, 30m, 2h, 1h30m, 1d or 2026-01-31T09:30"
 
 
+_WATCH_USAGE = (
+    "/watch <folder or http(s) URL> <how often: 90s, 5m, 2h, 1d> <what to do>   "
+    "e.g. /watch notes 10m summarise what changed"
+)
+
+
+async def _watch(client: AgentClient, argument: str) -> str:
+    words = argument.split(None, 2)
+    if len(words) < 3 or not words[2].strip():
+        raise SlashError(f"usage: {_WATCH_USAGE}")
+    target, every, prompt = words
+    seconds = parse_duration(every)
+    if seconds is None:
+        raise SlashError(f"not a time interval: {every!r}\nusage: {_WATCH_USAGE}")
+    if target.lower().startswith(("http://", "https://")):
+        task = await client.create_watch(prompt.strip(), seconds, url=target)
+    else:
+        task = await client.create_watch(prompt.strip(), seconds, folder=target)
+    return "Created " + format_task(task)
+
+
 def split_schedule(argument: str) -> tuple[str, str]:
     """`/schedule` argument -> (cron, prompt): the cron expression is the first five words, or
     whatever is inside leading quotes."""
@@ -131,6 +152,7 @@ async def _cancel(client: AgentClient, argument: str) -> str:
 COMMANDS: dict[str, SlashSpec] = {
     "schedule": SlashSpec(_SCHEDULE_USAGE, True, _schedule),
     "timer": SlashSpec(_TIMER_USAGE, True, _timer),
+    "watch": SlashSpec(_WATCH_USAGE, True, _watch),
     "list": SlashSpec("/list", False, _list),
     "cancel": SlashSpec("/cancel <task id>", True, _cancel),
     "remember": SlashSpec("/remember <fact>", True, _remember),

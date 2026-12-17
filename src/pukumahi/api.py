@@ -12,6 +12,8 @@
     POST /messages-out/ack {"ids": [int]}                    mark Messages out delivered
     GET  /tasks           -> {"tasks": [Task]}              the active Tasks
     POST /tasks           {"kind": "schedule", "prompt": str, "cron": str}
+                          {"kind": "watch", "prompt": str, "interval_seconds": number,
+                           "folder": str | "url": str}
                           {"kind": "timer", "prompt": str, "in_seconds": number | "at": str}
                           -> Task
     POST /tasks/{id}/cancel                                  -> the cancelled Task
@@ -129,7 +131,8 @@ async def create_task(request: web.Request) -> web.Response:
         kind, prompt = body["kind"], body["prompt"]
         cron = body.get("cron", "")
         in_seconds, at = body.get("in_seconds"), body.get("at")
-        if kind not in ("schedule", "timer") or not isinstance(prompt, str):
+        interval, folder, url = body.get("interval_seconds"), body.get("folder"), body.get("url")
+        if kind not in ("schedule", "timer", "watch") or not isinstance(prompt, str):
             raise ValueError
         if kind == "schedule" and not isinstance(cron, str):
             raise ValueError
@@ -139,17 +142,27 @@ async def create_task(request: web.Request) -> web.Response:
             raise ValueError
         if at is not None and not isinstance(at, str):
             raise ValueError
+        if kind == "watch" and (
+            isinstance(interval, bool)
+            or not isinstance(interval, int | float)
+            or any(v is not None and not isinstance(v, str) for v in (folder, url))
+        ):
+            raise ValueError
     except (ValueError, KeyError, TypeError):
         return _error(
             400,
             'body must be {"kind": "schedule", "prompt": str, "cron": str} or '
-            '{"kind": "timer", "prompt": str, "in_seconds": number} (or "at": str)',
+            '{"kind": "timer", "prompt": str, "in_seconds": number} (or "at": str) or '
+            '{"kind": "watch", "prompt": str, "interval_seconds": number, "folder": str} '
+            '(or "url": str)',
         )
     try:
         if kind == "schedule":
             task = await agent.create_schedule(cron, prompt)
-        else:
+        elif kind == "timer":
             task = await agent.create_timer(prompt, in_seconds=in_seconds, at=at)
+        else:
+            task = await agent.create_watch(prompt, interval, folder=folder, url=url)
     except TaskError as exc:
         return _error(400, str(exc))
     return web.json_response(task_to_dict(task))

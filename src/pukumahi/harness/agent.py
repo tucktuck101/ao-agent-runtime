@@ -1,5 +1,5 @@
-"""Agent core: owns the storage, provider, clock, event bus, the single worker on Work in
-and the client API server."""
+"""Agent core: owns the storage, provider, clock, event bus and the single worker on Work in.
+The client API is served by `api.ApiServer`, which wraps an Agent."""
 
 from __future__ import annotations
 
@@ -12,9 +12,6 @@ from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
 
-from aiohttp import web
-
-from pukumahi.config import AgentConfig
 from pukumahi.data.memory import Memory, MemoryView
 from pukumahi.data.storage import (
     Approval,
@@ -26,12 +23,13 @@ from pukumahi.data.storage import (
     Storage,
     StoredMessage,
     Task,
-    ThreadNotFailed,
     ThreadNotFound,
     ThreadSummary,
     WorkItem,
 )
-from pukumahi.events import (
+from pukumahi.harness.agent_config import AgentConfig
+from pukumahi.harness.clock import Clock
+from pukumahi.harness.events import (
     APPROVAL_REQUESTED,
     APPROVAL_RESOLVED,
     MESSAGE_RECEIVED,
@@ -48,7 +46,6 @@ from pukumahi.events import (
     Event,
     EventBus,
 )
-from pukumahi.harness.clock import Clock
 from pukumahi.harness.loop import ModelChoice, ModelError, run_agent_loop
 from pukumahi.harness.messages import (
     AssistantMessage,
@@ -58,7 +55,9 @@ from pukumahi.harness.messages import (
     ToolResultMessage,
     UserMessage,
 )
-from pukumahi.harness.provider import Provider, TextDelta, ToolSpec
+from pukumahi.harness.permissions import Allowed, Ask, Permissions, Refused, Rule
+from pukumahi.harness.provider import Provider, TextDelta
+from pukumahi.harness.scheduler import Scheduler
 from pukumahi.harness.tools import (
     Allow,
     Block,
@@ -67,23 +66,18 @@ from pukumahi.harness.tools import (
     RunEnded,
     RunParked,
     Tool,
-    ToolError,
-    ToolOutput,
     ToolRegistry,
 )
-from pukumahi.permissions import Allowed, Ask, Permissions, Refused, Rule
-from pukumahi.runner.memory_tools import memory_tools
-from pukumahi.runner.task_tools import task_tools
-from pukumahi.runner.thread_tools import thread_tools
-from pukumahi.runner.tools import workspace_tools
-from pukumahi.scheduler import Scheduler
-from pukumahi.wire import (
+from pukumahi.harness.wire import (
     SentMessage,
     ThreadView,
     approval_event,
     out_message_event,
-    retry_queued_text,
 )
+from pukumahi.runner.memory_tools import memory_tools
+from pukumahi.runner.task_tools import task_tools
+from pukumahi.runner.thread_tools import thread_tools
+from pukumahi.runner.tools import workspace_tools
 
 log = logging.getLogger(__name__)
 
@@ -130,8 +124,6 @@ class Agent:
         config: Callable[[], AgentConfig],
         timezone: ZoneInfo,
         permissions_path: Path,
-        host: str = "127.0.0.1",
-        port: int = 0,
     ) -> None:
         self.storage = storage
         self.provider = provider
@@ -153,7 +145,6 @@ class Agent:
                 *thread_tools(self),
             ]
         )
-        self.tools.register(self._retry_thread_tool())
         self.permissions = Permissions(permissions_path, workspace)
         # Asked before every call to a gated Tool: allow it by a Permission, or park the Run
         # on an Approval. Tests may replace it.
@@ -163,72 +154,25 @@ class Agent:
         self.approval_handlers: dict[str, ApprovalHandler] = {"run": self._start_approved_run}
         self._answering = asyncio.Lock()
         self.events = EventBus()
-        self._host = host
-        self._port = port
         self._wake = asyncio.Event()
         self._worker: asyncio.Task[None] | None = None
-        self._runner: web.AppRunner | None = None
-
-    def _retry_thread_tool(self) -> Tool:
-        """The plain-language form of `/retry`: the model runs a failed Thread again."""
-
-        async def execute(arguments: dict[str, Any]) -> ToolOutput:
-            thread_id = arguments.get("thread_id")
-            if not isinstance(thread_id, str):
-                raise ToolError("thread_id must be a string")
-            try:
-                await self.retry_thread(thread_id)
-            except (ThreadNotFound, ThreadNotFailed) as exc:
-                raise ToolError(str(exc)) from exc
-            return ToolOutput(retry_queued_text(thread_id))
-
-        return Tool(
-            ToolSpec(
-                "retry_thread",
-                "Run a failed Thread again, e.g. when the person asks to retry it.",
-                {
-                    "type": "object",
-                    "properties": {"thread_id": {"type": "string", "description": "Thread ID"}},
-                    "required": ["thread_id"],
-                },
-            ),
-            execute,
-            gated=False,
-        )
 
     # Lifecycle
 
     async def start(self) -> None:
-        from pukumahi.api import build_app
-
         self.workspace.mkdir(parents=True, exist_ok=True)
-        self._runner = web.AppRunner(build_app(self))
-        await self._runner.setup()
-        site = web.TCPSite(self._runner, self._host, self._port)
-        await site.start()
-        self._port = self._runner.addresses[0][1]
         await self._resume_interrupted()
         self._worker = asyncio.create_task(self._work_forever(), name="agent-worker")
         self.scheduler.start()
 
     async def stop(self) -> None:
         await self.scheduler.stop()
-        self.events.close()  # ends open event streams so the server can shut down
-        if self._runner is not None:
-            await self._runner.cleanup()
+        self.events.close()  # ends open event streams
         if self._worker is not None:
             self._worker.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await self._worker
         await self.storage.close()
-
-    @property
-    def port(self) -> int:
-        return self._port
-
-    @property
-    def url(self) -> str:
-        return f"http://{self._host}:{self._port}"
 
     # Operations (the client API calls these)
 

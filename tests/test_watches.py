@@ -16,7 +16,7 @@ import pytest
 from aiohttp import web
 
 from pukumahi.data.storage import Task
-from pukumahi.events import MESSAGE_OUT, TASK_FIRED
+from pukumahi.harness.events import MESSAGE_OUT, TASK_FIRED
 from pukumahi.harness.messages import ToolResultMessage, UserMessage
 from pukumahi.harness.providers.fake import CallTool
 from pukumahi.harness.tools import Block, Decision

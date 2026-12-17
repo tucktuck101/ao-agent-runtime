@@ -33,7 +33,7 @@ from cronsim import CronSim, CronSimError
 
 from pukumahi.data.storage import Firing, Storage, Task, TaskKind
 from pukumahi.harness.clock import Clock
-from pukumahi.watches import FolderObserver, Observer, UrlObserver, WatchError
+from pukumahi.harness.watches import FolderObserver, Observer, UrlObserver, WatchError
 
 log = logging.getLogger(__name__)
 

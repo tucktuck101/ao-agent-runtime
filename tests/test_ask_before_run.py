@@ -10,7 +10,7 @@ import pytest
 
 from pukumahi.client import AgentClient, AgentError
 from pukumahi.data.storage import Approval, Task
-from pukumahi.events import APPROVAL_RESOLVED, MESSAGE_OUT, REPLY_DONE, REPLY_FAILED
+from pukumahi.harness.events import APPROVAL_RESOLVED, MESSAGE_OUT, REPLY_DONE, REPLY_FAILED
 from pukumahi.harness.messages import AssistantMessage, UserMessage
 from pukumahi.harness.providers.fake import CallTool
 from tests.support import AgentHarness, eventually, take

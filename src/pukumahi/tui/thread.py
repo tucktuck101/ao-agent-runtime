@@ -21,7 +21,7 @@ from textual.widgets import Footer, Input, Markdown, Static
 
 from pukumahi.client import AgentError, NotFound
 from pukumahi.data.storage import Approval, ApprovalAnswer
-from pukumahi.events import (
+from pukumahi.harness.events import (
     APPROVAL_REQUESTED,
     APPROVAL_RESOLVED,
     MESSAGE_OUT,
@@ -34,9 +34,9 @@ from pukumahi.events import (
     Event,
 )
 from pukumahi.harness.messages import ToolResultMessage, UserMessage
+from pukumahi.harness.wire import approval_from_dict
 from pukumahi.tui.approval import ApprovalPrompt
 from pukumahi.tui.render import ToolCallView, message_widgets
-from pukumahi.wire import approval_from_dict
 
 if TYPE_CHECKING:
     from pukumahi.tui.app import PukumahiApp

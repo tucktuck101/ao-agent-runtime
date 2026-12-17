@@ -14,8 +14,15 @@ import aiohttp
 
 from pukumahi.data.memory import MemoryView
 from pukumahi.data.storage import Approval, ApprovalAnswer, Task, ThreadSummary
-from pukumahi.events import HELLO, REPLY_DELTA, REPLY_DONE, REPLY_FAILED, TOOL_STARTED, Event
-from pukumahi.wire import (
+from pukumahi.harness.events import (
+    HELLO,
+    REPLY_DELTA,
+    REPLY_DONE,
+    REPLY_FAILED,
+    TOOL_STARTED,
+    Event,
+)
+from pukumahi.harness.wire import (
     SentMessage,
     ThreadView,
     approval_from_dict,

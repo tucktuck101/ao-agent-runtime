@@ -11,7 +11,7 @@ from contextlib import asynccontextmanager
 from textual.pilot import Pilot
 from textual.widgets import Collapsible, Input, Markdown, Static
 
-from pukumahi.events import MESSAGE_OUT
+from pukumahi.harness.events import MESSAGE_OUT
 from pukumahi.harness.messages import AssistantMessage, TextBlock
 from pukumahi.harness.provider import Context, Done, ProviderEvent, TextDelta
 from pukumahi.harness.providers.fake import CallTool, Fail, Reply
@@ -23,7 +23,7 @@ from tests.support import AgentHarness, eventually, take
 
 @asynccontextmanager
 async def open_cli(harness: AgentHarness) -> AsyncIterator[tuple[PukumahiApp, Pilot[None]]]:
-    app = PukumahiApp(harness.agent.url, reconnect_delay=0.05)
+    app = PukumahiApp(harness.url, reconnect_delay=0.05)
     async with app.run_test(size=(100, 30), notifications=True) as pilot:
         yield app, pilot
 

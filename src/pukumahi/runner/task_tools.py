@@ -12,9 +12,9 @@ from typing import Any
 
 from pukumahi.data.storage import Task, TaskNotActive, TaskNotFound
 from pukumahi.harness.provider import ToolSpec
+from pukumahi.harness.scheduler import Scheduler, TaskError
+from pukumahi.harness.tasks import format_task, format_time, task_zone
 from pukumahi.harness.tools import Tool, ToolError, ToolOutput
-from pukumahi.scheduler import Scheduler, TaskError
-from pukumahi.tasks import format_task, format_time, task_zone
 
 _PROMPT = (
     "What to do each time it runs, as an instruction to yourself, without the timing "

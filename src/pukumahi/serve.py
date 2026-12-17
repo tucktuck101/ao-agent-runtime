@@ -6,9 +6,11 @@ import asyncio
 import logging
 import signal
 
-from pukumahi.agent import Agent
-from pukumahi.config import AgentConfigFile, ConfigError, Settings
+from pukumahi.api import ApiServer
+from pukumahi.config import Settings
 from pukumahi.data.sqlite import SqliteStorage
+from pukumahi.harness.agent import Agent
+from pukumahi.harness.agent_config import AgentConfigFile, ConfigError
 from pukumahi.harness.clock import SystemClock
 from pukumahi.harness.provider import Provider
 from pukumahi.harness.providers.fake import RuleProvider, ScriptedProvider, echo
@@ -43,14 +45,14 @@ async def run(settings: Settings) -> None:
             memory_dir=settings.memory_dir,
             config=config,
             permissions_path=settings.permissions_path,
-            host=settings.host,
-            port=settings.port,
         )
     except ValueError as e:
         await storage.close()
         raise SystemExit(str(e)) from e
+    server = ApiServer(agent, settings.host, settings.port)
+    await server.start()
     await agent.start()
-    logging.getLogger(__name__).info("Agent listening on %s", agent.url)
+    logging.getLogger(__name__).info("Agent listening on %s", server.url)
     stop = asyncio.Event()
     loop = asyncio.get_running_loop()
     for sig in (signal.SIGINT, signal.SIGTERM):
@@ -58,6 +60,7 @@ async def run(settings: Settings) -> None:
     try:
         await stop.wait()
     finally:
+        await server.stop()
         await agent.stop()
 
 

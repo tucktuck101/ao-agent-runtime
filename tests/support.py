@@ -21,13 +21,14 @@ from zoneinfo import ZoneInfo
 import yaml
 
 from pukumahi import cli
-from pukumahi.agent import Agent
+from pukumahi.api import ApiServer
 from pukumahi.client import AgentClient
-from pukumahi.config import AgentConfigFile
 from pukumahi.data.sqlite import SqliteStorage
 from pukumahi.data.storage import WorkItem
-from pukumahi.events import Event
+from pukumahi.harness.agent import Agent
+from pukumahi.harness.agent_config import AgentConfigFile
 from pukumahi.harness.clock import ManualClock
+from pukumahi.harness.events import Event
 from pukumahi.harness.messages import ToolCall
 from pukumahi.harness.providers.fake import ScriptedProvider
 from pukumahi.harness.tools import Allow, Decision, Tool
@@ -64,6 +65,7 @@ class AgentHarness:
         self._agent_fields: dict[str, str] = {}
         self.write_agent_yaml(name="Testy", system_prompt="You are a test agent.", model="m1")
         self._agent: Agent | None = None
+        self._server: ApiServer | None = None
         self._port = 0  # fixed after the first start, so a restarted Agent keeps its address
         self._client: AgentClient | None = None
         self._extra_clients: list[AgentClient] = []
@@ -72,6 +74,11 @@ class AgentHarness:
     def agent(self) -> Agent:
         assert self._agent is not None, "Agent is not running"
         return self._agent
+
+    @property
+    def url(self) -> str:
+        assert self._server is not None, "Agent is not running"
+        return self._server.url
 
     @property
     def client(self) -> AgentClient:
@@ -94,13 +101,14 @@ class AgentHarness:
             config=AgentConfigFile.load(self.agent_yaml),
             permissions_path=self.permissions_path,
             timezone=self.timezone,
-            port=self._port,
         )
         if self._trusting:
             self._agent.gate = _trust_everything
+        self._server = ApiServer(self._agent, port=self._port)
+        await self._server.start()
         await self._agent.start()
-        self._port = self._agent.port
-        self._client = AgentClient(self._agent.url)
+        self._port = self._server.port
+        self._client = AgentClient(self.url)
 
     def require_approvals(self) -> None:
         """Make the Agent use its real Permission gate (also after `restart()`)."""
@@ -114,7 +122,7 @@ class AgentHarness:
 
     def connect(self) -> AgentClient:
         """Another client of the running Agent: a second open CLI."""
-        client = AgentClient(self.agent.url)
+        client = AgentClient(self.url)
         self._extra_clients.append(client)
         return client
 
@@ -125,6 +133,9 @@ class AgentHarness:
         if self._client is not None:
             await self._client.close()
             self._client = None
+        if self._server is not None:
+            await self._server.stop()
+            self._server = None
         if self._agent is not None:
             await self._agent.stop()
             self._agent = None
@@ -145,7 +156,7 @@ class AgentHarness:
     async def cli(self, *args: str, stdin: str = "") -> CliResult:
         """Run the `pukumahi` command line against the running Agent; `stdin` is what the
         person types."""
-        argv = ["--url", self.agent.url, *args]
+        argv = ["--url", self.url, *args]
         out, err = io.StringIO(), io.StringIO()
 
         def run() -> int:

@@ -17,10 +17,10 @@ from textual.widgets import Collapsible, Markdown
 from e2e.stack import FAKE_TOKEN, Stack, eventually, eventually_now
 from pukumahi.client import AgentClient
 from pukumahi.data.storage import Approval, ThreadSummary
-from pukumahi.events import Event
+from pukumahi.harness.events import Event
 from pukumahi.harness.messages import AssistantMessage, UserMessage
+from pukumahi.harness.wire import ThreadView
 from pukumahi.tui import PukumahiApp
-from pukumahi.wire import ThreadView
 
 
 def reply_texts(view: ThreadView) -> list[str]:

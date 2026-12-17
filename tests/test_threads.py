@@ -5,7 +5,7 @@ import asyncio
 import pytest
 
 from pukumahi.client import AgentError, NotFound
-from pukumahi.events import REPLY_DONE, THREAD_ARCHIVED, THREAD_DELETED
+from pukumahi.harness.events import REPLY_DONE, THREAD_ARCHIVED, THREAD_DELETED
 from pukumahi.harness.messages import ToolCall, ToolResultMessage
 from pukumahi.harness.providers.fake import CallTool, Reply
 from pukumahi.harness.tools import Block, Decision, Tool

@@ -37,7 +37,6 @@ from typing import Any
 
 from aiohttp import web
 
-from pukumahi.agent import Agent, AlwaysAllowUnavailable, ApprovalPending
 from pukumahi.data.memory import MemoryRejected
 from pukumahi.data.storage import (
     ApprovalNotFound,
@@ -47,10 +46,11 @@ from pukumahi.data.storage import (
     ThreadNotFailed,
     ThreadNotFound,
 )
-from pukumahi.events import HELLO, MESSAGE_OUT, Event
-from pukumahi.permissions import PermissionsError
-from pukumahi.scheduler import TaskError
-from pukumahi.wire import (
+from pukumahi.harness.agent import Agent, AlwaysAllowUnavailable, ApprovalPending
+from pukumahi.harness.events import HELLO, MESSAGE_OUT, Event
+from pukumahi.harness.permissions import PermissionsError
+from pukumahi.harness.scheduler import TaskError
+from pukumahi.harness.wire import (
     SentMessage,
     approval_to_dict,
     memory_to_dict,
@@ -60,6 +60,32 @@ from pukumahi.wire import (
 )
 
 AGENT = web.AppKey("agent", Agent)
+
+
+class ApiServer:
+    """Serves an Agent's client API on `host:port` (port 0: pick a free one, see `port`).
+    Stop it before the Agent: closing the event bus ends the open event streams."""
+
+    def __init__(self, agent: Agent, host: str = "127.0.0.1", port: int = 0) -> None:
+        self._agent = agent
+        self._host = host
+        self.port = port
+        self._runner: web.AppRunner | None = None
+
+    @property
+    def url(self) -> str:
+        return f"http://{self._host}:{self.port}"
+
+    async def start(self) -> None:
+        self._runner = web.AppRunner(build_app(self._agent))
+        await self._runner.setup()
+        await web.TCPSite(self._runner, self._host, self.port).start()
+        self.port = self._runner.addresses[0][1]
+
+    async def stop(self) -> None:
+        self._agent.events.close()
+        if self._runner is not None:
+            await self._runner.cleanup()
 
 
 def build_app(agent: Agent) -> web.Application:

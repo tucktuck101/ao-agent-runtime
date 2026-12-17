@@ -1,97 +1,15 @@
-"""Configuration.
-
-`AgentConfig` is what shapes the Agent's behaviour and may change while it runs (name, system
-prompt, model). It lives in `agent.yaml`; `AgentConfigFile` is the callable the Agent invokes
-before every model call, and it rereads the file each time, so edits apply to the next call.
-`Settings` is process wiring read once from the environment at startup (credentials included).
-"""
+"""`Settings`: process wiring read once from the environment at startup (credentials included).
+What may change while the Agent runs is `agent.yaml` (`harness.agent_config`)."""
 
 from __future__ import annotations
 
-import logging
 import os
 from collections.abc import Mapping
-from dataclasses import dataclass, fields
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-import yaml
-
-log = logging.getLogger(__name__)
-
-
-@dataclass(frozen=True)
-class AgentConfig:
-    name: str = "Pukumahi"
-    system_prompt: str = "You are Pukumahi, a helpful always-on assistant."
-    model: str = "openai/gpt-4o-mini"
-
-
-class ConfigError(Exception):
-    """`agent.yaml` is missing or invalid; the message names the file and the problem."""
-
-
-def parse_agent_config(text: str, path: Path) -> AgentConfig:
-    """Parse and validate the contents of an `agent.yaml`. Missing keys take their defaults."""
-    try:
-        data: Any = yaml.safe_load(text)
-    except yaml.YAMLError as e:
-        raise ConfigError(f"{path}: not valid YAML: {e}") from e
-    if data is None:  # empty or comments only; also what a read caught mid-write looks like
-        raise ConfigError(f"{path}: file is empty")
-    if not isinstance(data, dict):
-        raise ConfigError(f"{path}: expected a mapping of settings, got {type(data).__name__}")
-    known = [f.name for f in fields(AgentConfig)]
-    for key in data:
-        if key not in known:
-            raise ConfigError(f"{path}: unknown key {key!r} (expected: {', '.join(known)})")
-    for key, value in data.items():
-        if not isinstance(value, str) or not value.strip():
-            raise ConfigError(f"{path}: {key!r} must be a non-empty string")
-    return AgentConfig(**data)
-
-
-class AgentConfigFile:
-    """The live `agent.yaml`: call it to get the config to use for the next model call.
-
-    The file is reread on every call and parsed only when its contents changed. Comparing contents
-    rather than mtime/inode means editors that replace the file, and edits within one timestamp
-    tick, are all picked up. If the file becomes invalid or disappears, the last good config stays
-    in use and the problem is logged once per distinct problem. Polling like this (no inotify) is
-    what works on a bind-mounted config directory, where a read just after a host-side edit may
-    briefly see truncated content; the next call after it settles picks up the real file.
-    """
-
-    def __init__(self, path: Path, config: AgentConfig, text: str) -> None:
-        self.path = path
-        self._config = config
-        self._text = text
-        self._reported: str | None = None
-
-    @classmethod
-    def load(cls, path: Path) -> AgentConfigFile:
-        """Read the initial config; unlike later reloads, an invalid file here is fatal."""
-        try:
-            text = path.read_text(encoding="utf-8")
-        except OSError as e:
-            raise ConfigError(f"{path}: cannot read: {e.strerror or e}") from e
-        return cls(path, parse_agent_config(text, path), text)
-
-    def __call__(self) -> AgentConfig:
-        try:
-            text = self.path.read_text(encoding="utf-8")
-            if text != self._text:
-                self._config = parse_agent_config(text, self.path)
-                self._text = text
-                log.info("%s reloaded", self.path)
-            self._reported = None
-        except (OSError, UnicodeDecodeError, ConfigError) as e:
-            problem = str(e) if isinstance(e, ConfigError) else f"{self.path}: cannot read: {e}"
-            if problem != self._reported:
-                self._reported = problem
-                log.warning("%s; rejected, keeping the last good config", problem)
-        return self._config
+from pukumahi.harness.agent_config import ConfigError
 
 
 def local_timezone(env: Mapping[str, str], localtime: Path = Path("/etc/localtime")) -> ZoneInfo:

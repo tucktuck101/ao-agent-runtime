@@ -27,7 +27,6 @@ Patterns (a missing or unreadable file, bad YAML, or a bad entry means "no rule"
 from __future__ import annotations
 
 import json
-import logging
 import os
 import re
 from dataclasses import dataclass
@@ -37,10 +36,9 @@ from typing import Any
 import yaml
 
 from pukumahi.harness.messages import ToolCall
+from pukumahi.harness.reloading import FileProblem, ReloadingFile
 from pukumahi.harness.tools import ToolError
 from pukumahi.runner.tools import confine
-
-log = logging.getLogger(__name__)
 
 PERMITTED_TOOLS = ("bash", "read", "write")
 
@@ -87,9 +85,10 @@ class Permissions:
     def __init__(self, path: Path, workspace: Path) -> None:
         self.path = path
         self._workspace = workspace
-        self._text: str | None = None
-        self._parsed: list[_Compiled] = []
-        self._reported: set[str] = set()
+        # A missing file means no rules; one that cannot be used means none either (ask).
+        self._file = ReloadingFile[list[_Compiled]](
+            path, self._parse, "those rules are not applied", value=[], fallback=[], missing=""
+        )
 
     # Checking
 
@@ -140,43 +139,24 @@ class Permissions:
         return [c.rule for c in self._load()]
 
     def _load(self) -> list[_Compiled]:
-        try:
-            text = self.path.read_text(encoding="utf-8")
-        except FileNotFoundError:
-            text = ""
-        except (OSError, UnicodeDecodeError) as exc:
-            self._report(f"{self.path}: cannot read: {exc}")
-            self._text, self._parsed = None, []
-            return self._parsed
-        if text != self._text:
-            self._parsed = self._parse(text)
-            self._text = text
-        return self._parsed
+        return self._file.get()
 
     def _parse(self, text: str) -> list[_Compiled]:
         try:
             data: Any = yaml.safe_load(text)
         except yaml.YAMLError as exc:
-            self._report(f"{self.path}: not valid YAML: {exc}")
-            return []
+            raise FileProblem(f"{self.path}: not valid YAML: {exc}") from exc
         if data is None:
             return []
         if not isinstance(data, list):
-            self._report(f"{self.path}: expected a list of rules, got {type(data).__name__}")
-            return []
+            raise FileProblem(f"{self.path}: expected a list of rules, got {type(data).__name__}")
         compiled: list[_Compiled] = []
         for index, entry in enumerate(data, start=1):
             try:
                 compiled.append(_compile(entry))
             except ValueError as exc:
-                self._report(f"{self.path}: rule {index} ignored: {exc}")
+                self._file.report(f"{self.path}: rule {index} ignored: {exc}")
         return compiled
-
-    def _report(self, problem: str) -> None:
-        """Log a problem once, not on every check."""
-        if problem not in self._reported:
-            self._reported.add(problem)
-            log.warning("%s; those rules are not applied", problem)
 
     def append(self, rule: Rule) -> bool:
         """Add the rule to the end of the file, keeping everything already in it. Returns

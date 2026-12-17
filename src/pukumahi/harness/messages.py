@@ -60,7 +60,7 @@ Message = UserMessage | AssistantMessage | ToolResultMessage
 
 
 def preview(message: Message) -> str:
-    """One line describing a message, for the Inbox and Notifications."""
+    """One line describing a message, for a list or a notification."""
     match message:
         case UserMessage(text):
             text = f"you: {text}"

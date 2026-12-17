@@ -34,7 +34,7 @@ class Tool:
 
     spec: ToolSpec
     execute: Callable[[dict[str, Any]], Awaitable[ToolOutput]]
-    gated: bool = True  # Memory and Task tools are registered with gated=False
+    gated: bool = True  # False: runs without asking the gate
 
 
 class ToolRegistry:

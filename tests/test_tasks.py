@@ -11,14 +11,15 @@ from zoneinfo import ZoneInfo
 
 import pytest
 
-from pukumahi.config import ConfigError, local_timezone
+from pukumahi.config import local_timezone
 from pukumahi.data.storage import Task
-from pukumahi.events import MESSAGE_OUT, TASK_FIRED
+from pukumahi.harness.agent_config import ConfigError
 from pukumahi.harness.clock import ManualClock
+from pukumahi.harness.events import MESSAGE_OUT, TASK_FIRED
 from pukumahi.harness.messages import ToolResultMessage, UserMessage
 from pukumahi.harness.providers.fake import CallTool
+from pukumahi.harness.tasks import parse_duration
 from pukumahi.harness.tools import Block, Decision
-from pukumahi.tasks import parse_duration
 from tests.support import AgentHarness, configured_prompt, eventually, take
 
 

@@ -9,7 +9,7 @@ import asyncio
 import pytest
 
 from pukumahi.client import AgentError
-from pukumahi.events import MESSAGE_OUT, REPLY_DONE, REPLY_FAILED, REPLY_RETRYING
+from pukumahi.harness.events import MESSAGE_OUT, REPLY_DONE, REPLY_FAILED, REPLY_RETRYING
 from pukumahi.harness.messages import (
     AssistantMessage,
     Message,

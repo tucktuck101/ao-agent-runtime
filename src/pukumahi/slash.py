@@ -21,8 +21,8 @@ from dataclasses import dataclass
 from pukumahi.client import AgentClient
 from pukumahi.data.memory import MemoryView
 from pukumahi.harness.messages import AssistantMessage, Message, ToolCall, UserMessage
-from pukumahi.tasks import format_task, parse_duration
-from pukumahi.wire import ThreadView, retry_queued_text
+from pukumahi.harness.tasks import format_task, parse_duration
+from pukumahi.harness.wire import ThreadView, retry_queued_text
 
 
 class SlashError(Exception):

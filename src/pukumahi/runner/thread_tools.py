@@ -1,18 +1,20 @@
-"""The Thread Tools: `list_threads`, `archive_thread` and `delete_thread`, so the person can
-manage their Inbox in plain language (the Slash commands do the same through the client API).
+"""The Thread Tools: `list_threads`, `archive_thread`, `retry_thread` and `delete_thread`, so
+the person can manage their Inbox in plain language (the Slash commands do the same through the
+client API).
 
-Archiving and listing are ungated: they are harmless and reversible. `delete_thread` is gated:
-it is the one Tool here whose effect cannot be undone.
+All but `delete_thread` are ungated: they are harmless and reversible. `delete_thread` is the
+one Tool here whose effect cannot be undone.
 """
 
 from __future__ import annotations
 
 from typing import Any, Protocol
 
-from pukumahi.data.storage import ThreadNotFound, ThreadSummary
+from pukumahi.data.storage import ThreadNotFailed, ThreadNotFound, ThreadSummary
 from pukumahi.harness.messages import preview
 from pukumahi.harness.provider import ToolSpec
 from pukumahi.harness.tools import Tool, ToolError, ToolOutput
+from pukumahi.harness.wire import SentMessage, retry_queued_text
 
 LISTED = 50  # Threads `list_threads` shows (newest first)
 
@@ -23,6 +25,7 @@ class ThreadOps(Protocol):
     async def list_threads(self) -> list[ThreadSummary]: ...
     async def archive_thread(self, thread_id: str) -> None: ...
     async def delete_thread(self, thread_id: str) -> None: ...
+    async def retry_thread(self, thread_id: str) -> SentMessage: ...
 
 
 def thread_tools(ops: ThreadOps) -> list[Tool]:
@@ -56,6 +59,15 @@ def thread_tools(ops: ThreadOps) -> list[Tool]:
                 thread_id,
             ),
             lambda args: _archive(ops, args),
+            gated=False,
+        ),
+        Tool(
+            ToolSpec(
+                "retry_thread",
+                "Run a failed Thread again, e.g. when the person asks to retry it.",
+                thread_id,
+            ),
+            lambda args: _retry(ops, args),
             gated=False,
         ),
         Tool(
@@ -107,3 +119,12 @@ async def _delete(ops: ThreadOps, arguments: dict[str, Any]) -> ToolOutput:
     except ThreadNotFound as exc:
         raise ToolError(str(exc)) from None
     return ToolOutput(f"Deleted thread {thread_id}.")
+
+
+async def _retry(ops: ThreadOps, arguments: dict[str, Any]) -> ToolOutput:
+    thread_id = _thread_id(arguments)
+    try:
+        await ops.retry_thread(thread_id)
+    except (ThreadNotFound, ThreadNotFailed) as exc:
+        raise ToolError(str(exc)) from None
+    return ToolOutput(retry_queued_text(thread_id))

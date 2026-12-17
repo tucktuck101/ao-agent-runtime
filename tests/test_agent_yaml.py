@@ -8,7 +8,8 @@ from pathlib import Path
 
 import pytest
 
-from pukumahi.config import AgentConfig, AgentConfigFile, ConfigError, Settings
+from pukumahi.config import Settings
+from pukumahi.harness.agent_config import AgentConfig, AgentConfigFile, ConfigError
 from tests.support import AgentHarness, configured_prompt
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -67,7 +68,7 @@ async def test_invalid_edit_is_rejected_with_a_clear_error_and_last_good_config_
     harness.write_agent_yaml(system_prompt="Good edit.")
     assert await ask(harness) == ("m1", "Good edit.")
 
-    with caplog.at_level(logging.WARNING, logger="pukumahi.config"):
+    with caplog.at_level(logging.WARNING, logger="pukumahi.harness.reloading"):
         harness.agent_yaml.write_text("model: [unclosed\n")
         assert await ask(harness) == ("m1", "Good edit.")
         harness.agent_yaml.write_text("model: m2\nsystem_promt: typo\n")
@@ -85,7 +86,7 @@ async def test_a_rejected_file_is_reported_once_not_on_every_call(
     harness: AgentHarness, caplog: pytest.LogCaptureFixture
 ) -> None:
     harness.agent_yaml.write_text("model: 5\n")
-    with caplog.at_level(logging.WARNING, logger="pukumahi.config"):
+    with caplog.at_level(logging.WARNING, logger="pukumahi.harness.reloading"):
         await ask(harness)
         await ask(harness)
         await ask(harness)
@@ -98,7 +99,7 @@ async def test_deleted_file_keeps_the_last_good_config(
 ) -> None:
     harness.agent_yaml.unlink()
 
-    with caplog.at_level(logging.WARNING, logger="pukumahi.config"):
+    with caplog.at_level(logging.WARNING, logger="pukumahi.harness.reloading"):
         assert await ask(harness) == ("m1", "You are a test agent.")
 
     assert any("agent.yaml" in r.getMessage() for r in caplog.records)

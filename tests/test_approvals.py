@@ -11,7 +11,7 @@ import yaml
 
 from pukumahi.client import AgentError
 from pukumahi.data.storage import Approval, WorkItem
-from pukumahi.events import APPROVAL_REQUESTED, APPROVAL_RESOLVED, MESSAGE_OUT
+from pukumahi.harness.events import APPROVAL_REQUESTED, APPROVAL_RESOLVED, MESSAGE_OUT
 from pukumahi.harness.messages import AssistantMessage, TextBlock, ToolResultMessage
 from pukumahi.harness.providers.fake import CallTool, Step
 from tests.support import AgentHarness, eventually, take

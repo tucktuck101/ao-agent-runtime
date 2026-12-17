@@ -16,7 +16,7 @@ from textual import work
 from textual.app import App
 
 from pukumahi.client import AgentClient, AgentError
-from pukumahi.events import (
+from pukumahi.harness.events import (
     MESSAGE_OUT,
     MESSAGE_RECEIVED,
     TASK_FIRED,

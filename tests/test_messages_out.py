@@ -3,7 +3,7 @@
 Driven through the client API, the way any CLI would use it.
 """
 
-from pukumahi.events import MESSAGE_OUT
+from pukumahi.harness.events import MESSAGE_OUT
 from pukumahi.harness.messages import AssistantMessage
 from tests.support import AgentHarness, take
 

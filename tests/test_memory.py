@@ -6,11 +6,11 @@ from zoneinfo import ZoneInfo
 
 import pytest
 
-from pukumahi.agent import Agent
 from pukumahi.client import AgentError
-from pukumahi.config import AgentConfig
 from pukumahi.data.sqlite import SqliteStorage
 from pukumahi.data.storage import WorkItem
+from pukumahi.harness.agent import Agent
+from pukumahi.harness.agent_config import AgentConfig
 from pukumahi.harness.clock import ManualClock
 from pukumahi.harness.messages import ToolCall, ToolResultMessage
 from pukumahi.harness.providers.fake import CallTool, ScriptedProvider

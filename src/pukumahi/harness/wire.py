@@ -18,7 +18,7 @@ from pukumahi.data.storage import (
     Thread,
     ThreadSummary,
 )
-from pukumahi.events import MESSAGE_OUT, Event
+from pukumahi.harness.events import MESSAGE_OUT, Event
 from pukumahi.harness.messages import message_from_dict, message_to_dict
 
 

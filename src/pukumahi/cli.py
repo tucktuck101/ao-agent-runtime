@@ -12,7 +12,7 @@ from typing import Any
 
 from pukumahi.client import AgentClient, AgentError
 from pukumahi.data.storage import ApprovalAnswer
-from pukumahi.events import (
+from pukumahi.harness.events import (
     APPROVAL_REQUESTED,
     REPLY_DELTA,
     REPLY_FAILED,

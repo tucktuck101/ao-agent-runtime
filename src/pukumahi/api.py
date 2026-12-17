@@ -27,12 +27,18 @@
 
 Errors are `{"error": str}` with a 4xx status. Handlers only translate HTTP to `Agent`
 operations; behaviour lives in `Agent`.
+
+The API has no login, so it is closed to web pages (`_guard`): a request with an `Origin`
+header (what a browser adds to a cross-site request) is refused, a body must be
+`application/json` (a `text/plain` form post needs no CORS preflight), and the `Host` header
+must name this machine, which stops DNS rebinding.
 """
 
 from __future__ import annotations
 
 import contextlib
 import json
+from collections.abc import Awaitable, Callable
 from typing import Any
 
 from aiohttp import web
@@ -60,6 +66,7 @@ from pukumahi.harness.wire import (
 )
 
 AGENT = web.AppKey("agent", Agent)
+LOCAL_HOSTS = frozenset({"localhost", "127.0.0.1", "[::1]"})
 
 
 class ApiServer:
@@ -89,7 +96,7 @@ class ApiServer:
 
 
 def build_app(agent: Agent) -> web.Application:
-    app = web.Application()
+    app = web.Application(middlewares=[_guard])
     app[AGENT] = agent
     app.router.add_post("/messages", post_message)
     app.router.add_get("/threads", list_threads)
@@ -113,6 +120,21 @@ def build_app(agent: Agent) -> web.Application:
 
 def _error(status: int, message: str) -> web.Response:
     return web.json_response({"error": message}, status=status)
+
+
+@web.middleware
+async def _guard(
+    request: web.Request, handler: Callable[[web.Request], Awaitable[web.StreamResponse]]
+) -> web.StreamResponse:
+    host = request.headers.get("Host", "").lower()
+    name = host.partition("]")[0] + "]" if host.startswith("[") else host.partition(":")[0]
+    if name not in LOCAL_HOSTS:
+        return _error(403, "this API answers only to localhost")
+    if "Origin" in request.headers:
+        return _error(403, "this API does not take requests from web pages")
+    if request.body_exists and request.content_type != "application/json":
+        return _error(415, "the body must be application/json")
+    return await handler(request)
 
 
 async def post_message(request: web.Request) -> web.Response:

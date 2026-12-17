@@ -8,7 +8,7 @@ Status: requirements agreed one item at a time. The specs in [docs/design/](../d
 
 ### 1. Work items and queue
 
-Pending, active, parked, done and failed **Work items**. Each records its priority, ingress envelope (credential, ceiling, **Trust level**, provenance), correlation ID, owner Incarnation and epoch, crash count and config version.
+Pending, active, parked, done and failed **Work items**. Each records its priority, ingress envelope (credential, `trust_ingress`, provenance), correlation ID, owner Incarnation and epoch, crash count and config version.
 
 | Property | Requirement |
 |---|---|
@@ -87,7 +87,7 @@ Statement, status, `done_when` check, JSON progress checklist, review schedule a
 
 ### 6. Schedule bookkeeping and Budget spend ledger
 
-For each schedule: when it last fired, when it fires next, its failure streak, and whether it is paused (definitions live in agent.yaml and Extensions). The spend ledger has one row per model or embedding attempt, charged when it settles: tokens in, out and cached, cost in USD, model, price version, and links to Run, Objective and schedule. A full manifest of the references behind each attempt lets `ao inspect` show what was sent and received.
+For each schedule: when it last fired, when it fires next, its failure streak, and whether it is paused (definitions live in `agent.yaml` only). The spend ledger has one row per model or embedding attempt, charged when it settles: tokens in, out and cached, cost in USD, model, price version, and links to Run, Objective and schedule. A full manifest of the references behind each attempt lets `ao inspect` show what was sent and received.
 
 | Property | Requirement |
 |---|---|
@@ -122,7 +122,7 @@ The workspace has persistent **areas** (declared per agent and instantiated as o
 | Volume | Workspace: quotas per area, per scratch and per agent (120 GiB by default). Blobs: likely larger than the Session logs; a quota per agent. |
 | Retention | Areas: managed by the Application and the agent, never pruned by the Harness; an area copy over its quota is reset; provenance comes from the Run bindings and journal records. Blobs: expire after 90 days unless cited by Memory; garbage-collected once nothing refers to them. |
 | Backup | Blobs are copied continuously; workspaces are not backed up. After a restore, persistent areas are wiped and re-created (re-clone). Blobs written in the last copy interval may be missing; the restore reports them. |
-| Security | **Must** keep the state store, blobs and credentials outside the workspace, where tools cannot reach them. Erasure resets every area copy on every agent of the platform (areas cannot be scanned) and waits until every Run that was live at the previous cutoff has ended, which deletes its scratch, so no scan of workspace files is needed. |
+| Security | **Must** keep the state store, blobs and credentials outside the workspace, where tools cannot reach them. Erasure resets every area copy on every agent of the platform (areas cannot be scanned) and waits until every Run that was non-terminal when the area resets were created has ended, which deletes its scratch, so no scan of workspace files is needed. |
 
 ### 9. Memory
 
@@ -168,7 +168,7 @@ These apply to the store as a whole. The R-numbers refer to [data-store-prior-ar
 | R23 | Status pages, the CLI and `ao inspect` can read while the agent writes | Should |
 | R24 | One set of conformance tests runs against the storage implementation behind each seam (Postgres; the `BlobStore` filesystem and, later, S3-compatible implementations) | Should |
 | R28 | A Session can be exported to a documented, human-readable line format, and imported for test fixtures | Should |
-| R29 | Erasure is complete inside the platform: the subject index and a complete scan of every agent, repeated in operator-reviewed passes until a pass finds nothing; confirmed content is revoked at once and purged from live stores and derived copies, and every area copy on every agent is reset; the boundary outside is documented | Must |
+| R29 | Erasure is complete inside the platform: the subject index and a complete scan of every agent, repeated in operator-reviewed passes until a review closes with no confirmed hit; confirmed content is revoked at once and purged from live stores and derived copies, and every area copy on every agent is reset; the boundary outside is documented | Must |
 | R30 | One agent cannot take the others down: per-agent connection allocation, byte quota, write rate and heavy-job slots | Must |
 
 ## Scale and topology

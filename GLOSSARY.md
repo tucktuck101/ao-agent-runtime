@@ -23,7 +23,7 @@ A unit of work the runtime hands to the agent because of a **Trigger**. It has a
 _Avoid_: Task, job, request
 
 **Correlation ID**:
-The name every **Trigger** submitted to the intake or operator API carries for one logical operation across retries: chosen by the caller, or minted by `ao run`. Internal items (schedule firings, runtime follow-ups) have none. It binds to exactly one **Work item** and one **Result**. A repeat with the same content returns the existing **Work item**; the same ID with different content is refused (`409`). **Triggers** are never merged or coalesced.
+The name every **Trigger** submitted to the intake or operator API carries for one logical operation across retries: chosen by the caller, or minted by `ao run`. Internal items (schedule firings from `agent.yaml`) have none. It binds to exactly one **Work item** and one **Result**. A repeat with the same content returns the existing **Work item**; the same ID with different content is refused (`409`). **Triggers** are never merged or coalesced.
 _Avoid_: Request ID, idempotency key
 
 **Run**:
@@ -47,7 +47,7 @@ The rule that builds the **Context** from a **Session**: clearing old tool resul
 _Avoid_: Compaction (as the general term), memory management
 
 **Extension**:
-A unit of **Application** code that registers tools, hooks and schedules with the **Harness**. It holds no secrets.
+A unit of **Application** code that registers tools and hooks with the **Harness**; it cannot register schedules (those come only from `agent.yaml`) or inbound paths. It holds no secrets.
 _Avoid_: Plugin, module, add-on
 
 **Human request**:
@@ -167,13 +167,10 @@ A person, organisation, system or thing that **Facts** are about, recognised as 
 _Avoid_: Node, subject (except as a **Memory** scope), object
 
 **Read set**:
-The typed IDs of everything the data service served to one **Run** through a governed read (**Facts**, **Session** entries, **Objective** checklist entries and blobs), recorded in the read's `tool_result` **Session** entry (`origin.items`) in the transaction that serves the read. It is a property of **Session** entries, not a separate table. An erasure follows those entries to the **Runs** that saw the erased content.
+The typed IDs of everything the data service served to one **Run** through a governed read (**Facts**, **Session** entries, **Objective** checklist entries and blobs), recorded in the read's `tool_result` **Session** entry (`origin.items`) in the transaction that serves the read. It is a property of **Session** entries, not a separate table. An erasure's deletion cascade follows those entries (a **Run** is never traced by what it read: the **Erasure hold** cancels every non-terminal **Run** of the agent).
 
 **Erasure hold**:
-The state a subject erasure puts one agent in during a pass of its reviewed loop, only after an operator has confirmed hits on that agent (the scan and the review run with no hold; an agent with no confirmed hits is never held). In the hold transaction the confirmed set is revoked, deliveries are paused, new claims stop and every non-terminal **Run** of the agent is cancelled with reason `erased`, which deletes its **Scratch area** and stashes. The hold is released when that agent's purge commits; the loop repeats until a pass finds nothing, every **Private area** copy of every agent has been reset and acknowledged, and every **Run** live at the previous cutoff has ended. The hold has no human step and alerts after 15 minutes. One erasure is active per platform; further requests queue.
-
-**Erasure fence**:
-The flag each purge batch sets on every non-terminal **Run** that was served an item the batch revokes (any kind cited in `origin.items` of its **Session** entries, second-order items included) or whose own **Session** entries are erased. A fenced **Run** can no longer write a **Result**, start a journal record or obtain a **Permit**, and is cancelled with the same reason `erased` (with `effects_unknown` when an external or destructive effect had started); a correlated **Work item** ends `failed` with that reason, and an orchestrator retries it only after `ao.erasure.completed`.
+The state an erasure of any kind (subject, `--session` or redaction) puts one agent in. A subject erasure holds an agent only after an operator has confirmed hits on it, during a pass of its reviewed loop (the scan and the review run with no hold; an agent with no confirmed hits is never held); a `--session` erasure or redaction holds the one agent it names. In the hold transaction the confirmed set is revoked, deliveries are paused, new claims stop and every non-terminal **Run** of the agent is cancelled with the one reason `erased` (with `effects_unknown` when an external or destructive effect had started), which deletes its **Scratch area** and stashes; a correlated **Work item** ends `failed` with that reason, and the orchestrator may retry it at once (a held agent queues the retry, and a later pass may cancel it again). The hold is released when that agent's purge commits. The subject loop ends when a review closes with no confirmed hit, every **Private area** copy of every agent has been reset and acknowledged, and every **Run** that was non-terminal when the area reset tasks were created has ended (a fixed set). Areas mirror upstream sources: a refill from an upstream that still contains the subject is new ingestion, outside the erasure. The hold has no human step and alerts after 15 minutes. One erasure is active per platform; further requests queue.
 
 ### Data platform and operations
 
@@ -200,7 +197,7 @@ _Avoid_: Webhook (on its own)
 The `generation` half of a **Result** cursor `(generation, seq)`. It is an opaque random token per agent, minted when a restore is detected and on every per-agent import; clients compare it only for equality. A client presenting a cursor whose generation differs from the current one gets `409 cursor_generation_stale`, re-reads from the start and dedupes by `result_id`.
 
 **Operator principal**:
-A named person known to the **Platform**, identified by an Ed25519 key pair (`ao keygen`; an `admin` registers the public key; `ao login` signs a challenge and receives an 8-hour token), with one of three fixed roles per agent: `viewer` (read-only, through `ao inspect`), `approver` or `admin`. Approvals, erasures, `always_allow` answers and role changes (the last three need `admin`) and config changes are recorded against an **Operator principal**.
+A named person known to the **Platform**, identified by an Ed25519 key pair (`ao keygen`; an `admin` registers the public key; the CLI obtains each 15-minute token by signing a stateless, server-HMAC'd, timestamped challenge bound to the platform ID, with no database row), with one of three fixed roles per agent: `viewer` (read-only, through `ao inspect`), `approver` or `admin`. Removing a key stops new tokens and outstanding tokens expire; disabling the principal is the immediate cut-off. Approvals, erasures, `always_allow` answers and role changes (the last three need `admin`) and config changes are recorded against an **Operator principal**.
 _Avoid_: Admin, operator account
 
 **Service credential**:
@@ -208,7 +205,7 @@ A credential held by a system (the orchestrator or a script) with scoped rights.
 _Avoid_: API key, bot account
 
 **Recovery mode**:
-The fail-closed state an agent is in after a restore or import until an operator opens it. Every **Work item** that had started is blocked, queued items stay queued, no claim is made (the claim transaction refuses while the mode is set), every open or answered approval is invalidated, open questions are held and **Private areas** are reset. It is the value `agent_state.mode = 'recovery'`, the only recovery flag; only `ao recovery open` ends it, and the Harness start-up does not.
+The fail-closed state an agent is in after a restore or import until an operator opens it. Every **Work item** that had started is blocked, queued items stay queued, no claim is made (the claim transaction refuses while the mode is set), every open or answered approval is invalidated, open questions are held and **Private areas** are reset. It is the value `agent_state.mode = 'recovery'`, the only recovery flag; only `ao recovery open` ends it, and the Harness start-up does not. After a fleet restore it is refused until policy has been re-applied with `ao deploy`.
 
 **Ledger**:
 The append-only, hash-chained record of erasures and security events, kept outside the databases so that erasures are re-applied after a restore. It is the only hash-chained record.

@@ -463,3 +463,49 @@ No finding was rebutted. The erasure delta pass under the hold produced Majors f
   - Upgrade mints no generation (CX7-07).
   - Stale trust text removed (CX7-08, FB7-17).
   - Leftover contradictions applied (FB7-25).
+
+# Round 8
+
+Reviews: [codex-critique-8.md](codex-critique-8.md) (CX8-01..07, CX8-S1..S2) and [fable-critique-8.md](fable-critique-8.md) (FB8-01..14, FB8-S01..S05).
+
+| Reviewer | Critical | Major | Minor | Simplify-High |
+|---|---|---|---|---|
+| Codex | 0 | 3 | 4 | 0 |
+| Fable | 0 | 2 | 12 | 0 |
+
+No finding was rebutted. Both reviewers' Majors reduce to three causes, each with a small fix: replay of a cancelled erasure, the erasure end condition against workspace refill and live scratch, and import restoring old egress policy.
+
+## Maintainer decisions (round 8)
+
+All accepted as recommended.
+
+| # | Source | Decision |
+|---|---|---|
+| 1 | FB8-S02 | **The hold applies to every erasure kind,** including redaction and `--session`; no fencing by read intersection |
+| 2 | FB8-S03 | **`erased` items may be retried at once;** a held agent queues the retry |
+| 3 | FB8-S04 | **No 8-hour operator token:** the CLI signs a stateless challenge, which includes the platform ID, for each 15-minute token |
+| 4 | FB8-S05 | **No runtime follow-ups or schedule tools in v1;** schedules come from `agent.yaml` only |
+
+## Technical resolutions
+
+- **Simplifications:**
+  - A fixed erasure wait set (FB8-S01).
+  - No broker read cache (CX8-S1).
+  - Trigger submission kept outside the generic idempotency store (CX8-S2).
+- **Erasure:**
+  - A cancelled erasure keeps the keys of passes already purged (CX8-01, FB8-04).
+  - The boundary now states that areas mirror upstream sources and that a refill from upstream is new ingestion (CX8-02).
+  - The loop ends at a review with no confirmed hit (FB8-06).
+  - An `importing` state (FB8-05).
+  - Retire cancels the agent's items, and `--force-cancel --agent` (FB8-07).
+  - A commit slack in the cutoff margin (FB8-08).
+  - Hashed correlation IDs and a disposition for blobs the scan can't read (FB8-11).
+  - `ON DELETE SET NULL` on Fact references (CX8-06).
+- **Restore and import:**
+  - Policy loaded by deploy must be re-applied before recovery opens (CX8-03, FB8-02).
+  - S-records for key and role reductions (FB8-03).
+  - Restore-detection ordering (FB8-09).
+- **Other:**
+  - Population pool and exclusion rules (CX8-04, FB8-13).
+  - No external-only truncation (CX8-05).
+  - Leftover contradictions resolved (FB8-14, CX8-07).

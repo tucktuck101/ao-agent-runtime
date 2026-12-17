@@ -48,7 +48,7 @@ A decision that turns out to be hard to reverse is promoted to an ADR. Decisions
 
 **TD-6: HTTP/JSON under `/v1`, FastAPI, four listeners.** OpenAPI schema; contracts are the shared Pydantic models (TD-1). The agent, intake, operator and internal listeners each have their own network and token audience ([data-platform §3.1](data-platform.md)).
 
-- Writes carry an `Idempotency-Key`; the service stores the result for 24 h and replays it.
+- Writes carry an `Idempotency-Key`; the service stores the result for 24 h and replays it. Trigger submission is outside this store: the permanent correlation binding is its idempotency (a repeat returns the same Result, a different fingerprint gets `409`).
 - Mutable objects use `ETag`/`If-Match`; conflicts are `412`.
 - Session appends are batched.
 - `GET /v1/work/stream` wakes a waiting claim in process and polls the database (every 1 s, jittered, backing off to 5 s when idle). There is no `LISTEN` or `NOTIFY`: one notification queue would couple 20 databases, and the lint of TD-24 keeps a pooler possible ([data-platform §1.5](data-platform.md)).
@@ -60,7 +60,7 @@ A decision that turns out to be hard to reverse is promoted to an ADR. Decisions
 
 ## Identity and grants
 
-**TD-8: Runtime identity by token exchange.** The Harness presents its credential to `POST /v1/auth/token` on the agent listener and receives a 15-minute JWT carrying `sub` (agent), `cid` (credential), `gen` (generation), `inc` (Incarnation, minted by the service), `jti` and an audience per listener. The service looks up `cid` on every request, so revocation takes effect on the next request. The credential kinds (`runtime`, `operator` token, `service`, `internal`), their listeners and what each can never do are defined once, in [data-platform §3.1](data-platform.md). A `runtime` secret is mounted as a Docker secret and stored as a SHA-256 of 256 random bits. An operator signs in with an Ed25519 key pair: `ao login` signs a server challenge and receives the 8-hour `operator` token ([orchestration §8](orchestration-and-operators.md)). Static secrets are described by the support policy in [operations §3](operations.md). The Kubernetes provider (a projected ServiceAccount token checked with TokenReview) comes with the Kubernetes milestone. Rotation overlaps the old and new secret.
+**TD-8: Runtime identity by token exchange.** The Harness presents its credential to `POST /v1/auth/token` on the agent listener and receives a 15-minute JWT carrying `sub` (agent), `cid` (credential), `gen` (generation), `inc` (Incarnation, minted by the service), `jti` and an audience per listener. The service looks up `cid` on every request, so revocation takes effect on the next request. The credential kinds (`runtime`, `service`, `internal`; operators hold no stored credential, only 15-minute tokens), their listeners and what each can never do are defined once, in [data-platform §3.1](data-platform.md). A `runtime` secret is mounted as a Docker secret and stored as a SHA-256 of 256 random bits. An operator authenticates with an Ed25519 key pair: the CLI signs a stateless challenge (server-signed, timestamped, naming the platform ID, no database row) and receives a 15-minute `operator` token ([orchestration §8](orchestration-and-operators.md)). Static secrets are described by the support policy in [operations §3](operations.md). The Kubernetes provider (a projected ServiceAccount token checked with TokenReview) comes with the Kubernetes milestone. Rotation overlaps the old and new secret.
 
 **TD-9: Grants are deny-by-default, operator-owned, and enforced by the service.** A grant names an agent and what it may do: Memory scopes with read and write rights, and the service credentials and callbacks bound to it. Grants live in `grants.yaml`, never in `agent.yaml` ([M-1](#decisions-confirmed-by-the-maintainer)); `ao deploy` loads them into `agent_grants`, versioned. Agents are separated by database, not by row-level security (TD-11); the routing layers are in [data-platform §4.5](data-platform.md). Scope enforcement inside an agent stays in the query ([memory MEM-7](memory.md)).
 
@@ -119,7 +119,7 @@ These affect what a user, developer or operator sees. Each was proposed and then
   - Triggers come only from the orchestrator (which handles Slack, GitHub and email) and from `ao run`; there are no built-in inbound adapters.
   - Tools run in slot containers on every host; there is no local mode.
   - Each persistent workspace area is a private copy per slot; scratch is deleted when the Run ends.
-  - Operators have three fixed roles: `viewer`, `approver`, `admin`. They authenticate with an Ed25519 key pair (`ao keygen`; an `admin` registers the public key with `ao operator add`; `ao login` signs a challenge for an 8-hour token); removing the key revokes the principal, and a lost key is replaced by an `admin` registering a new one. SSO is Later.
+  - Operators have three fixed roles: `viewer`, `approver`, `admin`. They authenticate with an Ed25519 key pair (`ao keygen`; an `admin` registers the public key with `ao operator add`; the CLI signs a stateless challenge for each 15-minute token); removing the key stops new tokens and outstanding ones expire, and a lost key is replaced by an `admin` registering a new one. SSO is Later.
   - Each agent uses its own provider key with provider-side limits; there is no shared rate limiter.
   - GenAI telemetry attribute names may change when the semantic conventions are upgraded.
   - `reflect` is Later, with Memory Stage D; it will arrive as a capped loop, becoming a Sub-run later with the same interface.
@@ -129,6 +129,8 @@ These affect what a user, developer or operator sees. Each was proposed and then
   - Approvers answer with `ao approve` and `ao answer`; there is no HTML viewer. There is no Slack Relay in v1; the orchestrator receives a `human_request.opened` event and may post a notice with the request ID, the `ao approve` / `ao answer` command and the inspect reference (`ao inspect`, M7).
   - One agent's Result reaches the next as ordinary external content; there are no Results by reference, and orchestrator credentials have a fixed `external` ceiling.
   - Memory ships Stages A and B; Stages C and D are Later.
+  - There are no runtime follow-ups and no schedule tools in v1: schedules come only from `agent.yaml`.
+  - `ao deploy` is run by an `admin` principal with their key; unattended CI deploy is Later.
   - n8n is the tested orchestrator; Kestra is documented as a polling router and is untested in v1.
   - People are notified by the orchestrator from the Results and events it receives; there is no direct human delivery, and Extensions register no outbound delivery formats.
   - The orchestrator fetches artefacts with `GET /v1/artefacts/{id}` under its bearer token and grant; there are no signed links.
@@ -142,6 +144,6 @@ These affect what a user, developer or operator sees. Each was proposed and then
   - The per-agent document store is Later.
   - Questions have no addressees: any `approver` or `admin` answers, and one cap bounds the open questions per agent.
   - A Trigger declares no trust: the credential's ceiling is the stamp.
-  - Every Trigger carries a correlation ID (`ao run` mints one): there are no dedup keys and no coalescing, and a known correlation ID with a different fingerprint gets `409`. Steering a running Work item is Later.
-  - Erasure is a reviewed loop: each pass scans, an operator reviews the hits, and only agents with confirmed hits are held while their confirmed content is revoked and purged. It finishes when a pass finds nothing, every area copy on every agent has been reset and every Run live at the previous cutoff has ended.
+  - Every Trigger carries a correlation ID (`ao run` mints one): there are no dedup keys and no coalescing, and a known correlation ID with a different fingerprint gets `409`. Trigger submission is outside the generic `Idempotency-Key` store. Steering a running Work item is Later.
+  - Erasure is a reviewed loop: each pass scans, an operator reviews the hits, and only agents with confirmed hits are held while their confirmed content is revoked and purged. Every erasure kind holds the agent and cancels its Runs, and an `erased` item may be retried at once. It finishes when a review closes with no confirmed hit, every area copy on every agent has been reset and every Run that was non-terminal when the area-reset tasks were created has ended.
   - Session tables are unpartitioned in v1; request manifests list every reference of an attempt; a late model response is discarded; attempts are kept with their Session; the `tablespace-quota` profile is Later.

@@ -1,1 +1,4 @@
-"""Scheduling: schedule definitions registered at deploy; the data service fires them."""
+"""Scheduling: schedules declared in ``agent.yaml`` and registered at deploy.
+
+The data service fires them.
+"""

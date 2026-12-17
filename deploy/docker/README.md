@@ -39,7 +39,7 @@ Per-agent networks (`harness-net-<agent>` and the per-slot `egress-<agent>-<slot
 
 ## `ao deploy`
 
-`ao deploy [--plan]` provisions the deployment from `agent.yaml` and the operator-owned files: the agent's roles and database, credentials and secrets, the bootstrap `admin`'s public key (made with `ao keygen`), expand migrations, grants, schedules and Objectives, tool declarations, prices, alert rules, and the generated slot services and networks. `ao deploy` and `ao agent retire` delete the orphaned volumes of a removed slot or retired agent directly; the only slot tasks are `area.reset` and `scratch.wipe`. `--plan` shows the effect on every registered agent and refuses a 21st agent or an unsupported engine version.
+`ao deploy [--plan]`, run by an `admin` principal with their key (unattended CI deploy is Later), provisions the deployment from `agent.yaml` and the operator-owned files: the agent's roles and database, credentials and secrets, the bootstrap `admin`'s public key (made with `ao keygen`), expand migrations, grants, schedules and Objectives, tool declarations, prices, alert rules, and the generated slot services and networks. `ao deploy` and `ao agent retire` delete the orphaned volumes of a removed slot or retired agent directly; the only slot tasks are `area.reset` and `scratch.wipe`. `ao deploy` also closes the open tasks of removed slots and areas, and `ao agent retire` cancels the agent's non-terminal items. `--plan` shows the effect on every registered agent and refuses a 21st agent or an unsupported engine version.
 
 ## Planned properties
 

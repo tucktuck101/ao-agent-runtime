@@ -9,6 +9,6 @@ Everything that makes **your** agent useful lives here. The Harness (`src/ao_har
 | `egress.yaml` | Operator-owned: hosts, credential records and the agent's destination allowlist ([trust-and-egress.md](../docs/design/trust-and-egress.md)) |
 | `prompts/` | Instructions (system prompt) and prompt files |
 | `skills/` | Skills (`SKILL.md` directories, in the same format as Pi and Agent Skills) |
-| `extensions/` | Python Extensions: modules exposing `setup(agent)` that register tools, hooks and schedules. They run in the Harness, with no network route except the broker's. Triggers come only from the orchestrator and `ao run`, never from an Extension |
+| `extensions/` | Python Extensions: modules exposing `setup(agent)` that register tools and hooks (schedules are declared in `agent.yaml`). They run in the Harness, with no network route except the broker's. Triggers come only from the orchestrator and `ao run`, never from an Extension |
 
 `ao deploy` validates these files and registers the agent with the platform. Starting a new project from the template should mean editing this directory, not the Harness.

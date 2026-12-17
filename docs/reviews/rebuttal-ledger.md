@@ -607,3 +607,7 @@ All accepted as recommended.
   - The foundation moves to M5 (CX10-06).
   - Operator alert events are defined (FB10-09).
   - Grant scope keys are hashed (FB10-13).
+
+# Review rounds paused
+
+After round 10 the maintainer stopped the review rounds in order to review the whole design. The stop condition (no Critical, no Major, no Simplify-High) was not met. Rounds 5–10 found no Critical faults; the Majors per round were 12, 7, 6, 5, 3 and 6. Almost all of them were in the M5+ protocols for erasure, restore and import. Every round-10 finding has been applied. Rounds 11 and later have not been run.

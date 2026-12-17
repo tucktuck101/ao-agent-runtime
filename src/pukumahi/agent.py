@@ -7,6 +7,7 @@ import asyncio
 import contextlib
 import logging
 from collections.abc import Awaitable, Callable, Sequence
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -25,6 +26,7 @@ from pukumahi.data.storage import (
     Storage,
     StoredMessage,
     Task,
+    ThreadNotFailed,
     ThreadNotFound,
     ThreadSummary,
     WorkItem,
@@ -36,6 +38,7 @@ from pukumahi.events import (
     REPLY_DELTA,
     REPLY_DONE,
     REPLY_FAILED,
+    REPLY_RETRYING,
     REPLY_STARTED,
     TASK_FIRED,
     TOOL_FINISHED,
@@ -44,15 +47,16 @@ from pukumahi.events import (
     EventBus,
 )
 from pukumahi.harness.clock import Clock
-from pukumahi.harness.loop import ModelChoice, run_agent_loop
+from pukumahi.harness.loop import ModelChoice, ModelError, run_agent_loop
 from pukumahi.harness.messages import (
     AssistantMessage,
     Message,
     TextBlock,
     ToolCall,
     ToolResultMessage,
+    UserMessage,
 )
-from pukumahi.harness.provider import Provider, TextDelta
+from pukumahi.harness.provider import Provider, TextDelta, ToolSpec
 from pukumahi.harness.tools import (
     Allow,
     Block,
@@ -61,6 +65,8 @@ from pukumahi.harness.tools import (
     RunEnded,
     RunParked,
     Tool,
+    ToolError,
+    ToolOutput,
     ToolRegistry,
 )
 from pukumahi.permissions import Allowed, Ask, Permissions, Refused, Rule
@@ -68,9 +74,20 @@ from pukumahi.runner.memory_tools import memory_tools
 from pukumahi.runner.task_tools import task_tools
 from pukumahi.runner.tools import workspace_tools
 from pukumahi.scheduler import Scheduler
-from pukumahi.wire import ThreadView, approval_event, out_message_event
+from pukumahi.wire import (
+    SentMessage,
+    ThreadView,
+    approval_event,
+    out_message_event,
+    retry_queued_text,
+)
 
 log = logging.getLogger(__name__)
+
+# Failing work is tried 3 times in all. After a failed attempt the work waits this long (seconds,
+# on the Agent's clock) before the next one; the third failure moves it to the dead letter.
+RETRY_WAITS = (10.0, 60.0)
+MAX_ATTEMPTS = len(RETRY_WAITS) + 1
 
 # Resumes the Run behind an answered Approval of a kind other than `tool` (see
 # `Agent.approval_handlers`).
@@ -127,6 +144,7 @@ class Agent:
         self.tools = ToolRegistry(
             [*workspace_tools(workspace), *memory_tools(self.memory), *task_tools(self.scheduler)]
         )
+        self.tools.register(self._retry_thread_tool())
         self.permissions = Permissions(permissions_path, workspace)
         # Asked before every call to a gated Tool: allow it by a Permission, or park the Run
         # on an Approval. Tests may replace it.
@@ -142,6 +160,33 @@ class Agent:
         self._worker: asyncio.Task[None] | None = None
         self._runner: web.AppRunner | None = None
 
+    def _retry_thread_tool(self) -> Tool:
+        """The plain-language form of `/retry`: the model runs a failed Thread again."""
+
+        async def execute(arguments: dict[str, Any]) -> ToolOutput:
+            thread_id = arguments.get("thread_id")
+            if not isinstance(thread_id, str):
+                raise ToolError("thread_id must be a string")
+            try:
+                await self.retry_thread(thread_id)
+            except (ThreadNotFound, ThreadNotFailed) as exc:
+                raise ToolError(str(exc)) from exc
+            return ToolOutput(retry_queued_text(thread_id))
+
+        return Tool(
+            ToolSpec(
+                "retry_thread",
+                "Run a failed Thread again, e.g. when the person asks to retry it.",
+                {
+                    "type": "object",
+                    "properties": {"thread_id": {"type": "string", "description": "Thread ID"}},
+                    "required": ["thread_id"],
+                },
+            ),
+            execute,
+            gated=False,
+        )
+
     # Lifecycle
 
     async def start(self) -> None:
@@ -153,8 +198,8 @@ class Agent:
         site = web.TCPSite(self._runner, self._host, self._port)
         await site.start()
         self._port = self._runner.addresses[0][1]
+        await self._resume_interrupted()
         self._worker = asyncio.create_task(self._work_forever(), name="agent-worker")
-        self._wake.set()  # pick up work left pending by an earlier run
         self.scheduler.start()
 
     async def stop(self) -> None:
@@ -189,6 +234,14 @@ class Agent:
         self._wake.set()
         self.events.publish(Event(MESSAGE_RECEIVED, stored.thread_id, {"message_id": stored.id}))
         return stored
+
+    async def retry_thread(self, thread_id: str) -> SentMessage:
+        """Run a failed Thread's work again, behind whatever is already queued. The reply
+        arrives like any other (`SentMessage.message_id` is the message being answered).
+        Raises `ThreadNotFound`, and `ThreadNotFailed` if the Thread is not failed."""
+        item = await self.storage.retry_failed(thread_id, self.clock.now())
+        self._wake.set()
+        return SentMessage(item.thread_id, item.message_id)
 
     async def list_threads(self) -> list[ThreadSummary]:
         """The Inbox: Threads by latest activity, with unread marks."""
@@ -359,14 +412,39 @@ class Agent:
 
     # Worker: one item of Work in at a time, in arrival order
 
+    async def _resume_interrupted(self) -> None:
+        """Work a stopped Agent left running goes back to the front of Work in. It continues
+        from its stored steps (see `_chat`) and the person is told."""
+        for item in await self.storage.requeue_interrupted(self.clock.now()):
+            await self.send_out(item.thread_id, "resumed", {"message_id": item.message_id})
+
     async def _work_forever(self) -> None:
         while True:
+            self._wake.clear()  # before claiming, so work submitted from now on is not missed
             item = await self.storage.claim_next_work(self.clock.now())
             if item is None:
-                await self._wake.wait()
-                self._wake.clear()
+                await self._wait_for_work()
                 continue
             await self._handle(item)
+
+    async def _wait_for_work(self) -> None:
+        """Idle until new work is submitted or the retry wait of a failed item is over."""
+        waits: list[asyncio.Future[Any]] = [asyncio.ensure_future(self._wake.wait())]
+        due = await self.storage.next_retry_at()
+        if due is not None:
+            waits.append(asyncio.ensure_future(self._sleep_until(due)))
+        try:
+            await asyncio.wait(waits, return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            for wait in waits:
+                wait.cancel()
+            await asyncio.gather(*waits, return_exceptions=True)
+
+    async def _sleep_until(self, moment: datetime) -> None:
+        # No await between reading the clock and sleeping on it: time cannot move in between.
+        delay = (moment - self.clock.now()).total_seconds()
+        if delay > 0:
+            await self.clock.sleep(delay)
 
     async def _handle(self, item: WorkItem) -> None:
         try:
@@ -388,15 +466,14 @@ class Agent:
             )
             return
         except Exception as exc:
-            log.exception("work item %s failed", item.id)
-            await self.storage.fail_work(item.id, str(exc), self.clock.now())
-            self.events.publish(
-                Event(
-                    REPLY_FAILED,
-                    item.thread_id,
-                    {"in_reply_to": item.message_id, "error": str(exc)},
-                )
+            log.warning(
+                "work item %s failed (attempt %s): %s",
+                item.id,
+                item.attempts,
+                exc,
+                exc_info=not isinstance(exc, ModelError),
             )
+            await self._attempt_failed(item, str(exc))
             return
         await self.storage.complete_work(item.id, self.clock.now())
         await self.send_out(item.thread_id, "message", {"message_id": reply.id})
@@ -420,16 +497,48 @@ class Agent:
         try:
             await handler(item, approval)
         except Exception as exc:
-            log.exception("work item %s failed", item.id)
-            await self.storage.fail_work(item.id, str(exc), self.clock.now())
+            log.warning("work item %s failed (attempt %s): %s", item.id, item.attempts, exc)
+            await self._attempt_failed(item, str(exc))
         else:
             await self.storage.complete_work(item.id, self.clock.now())
         return True
 
+    async def _attempt_failed(self, item: WorkItem, error: str) -> None:
+        """Wait and try again, or after the last attempt move the work to the dead letter."""
+        now = self.clock.now()
+        if item.attempts < MAX_ATTEMPTS:
+            wait = RETRY_WAITS[item.attempts - 1]
+            await self.storage.retry_work(item.id, error, now + timedelta(seconds=wait), now)
+            self.events.publish(
+                Event(
+                    REPLY_RETRYING,
+                    item.thread_id,
+                    {
+                        "in_reply_to": item.message_id,
+                        "error": error,
+                        "attempt": item.attempts,
+                        "retry_in": wait,
+                    },
+                )
+            )
+            return
+        await self.storage.fail_work(item.id, error, now)
+        await self.send_out(
+            item.thread_id,
+            "failed",
+            {"message_id": item.message_id, "error": error, "attempts": item.attempts},
+        )
+        self.events.publish(
+            Event(REPLY_FAILED, item.thread_id, {"in_reply_to": item.message_id, "error": error})
+        )
+
     async def _chat(self, item: WorkItem) -> StoredMessage:
         """Answer the Thread: run the agent loop over its history, storing every step, and
-        return the final reply."""
+        return the final reply. Stored steps are the loop's state, so a retried or resumed
+        item continues where the earlier attempt stopped."""
         history = await self.storage.list_messages(item.thread_id)
+        if (answer := _final_reply_after(history, item.message_id)) is not None:
+            return answer  # stored just before the attempt was cut off; only completing is left
         run = _ChatRun(self, item)
         self.events.publish(Event(REPLY_STARTED, item.thread_id, run.in_reply_to))
 
@@ -461,6 +570,20 @@ class Agent:
         now = self.scheduler.now_local()
         zone = self.scheduler.zone_name
         return f"# Time\nThe current local time is {now:%A %Y-%m-%d %H:%M} ({zone})."
+
+
+def _final_reply_after(history: list[StoredMessage], message_id: int) -> StoredMessage | None:
+    """The model's final reply to the person's message `message_id`, if one is stored already
+    (it asked for no Tools, and the person has not said anything since)."""
+    for stored in history:
+        if stored.id <= message_id:
+            continue
+        message = stored.message
+        if isinstance(message, UserMessage):
+            return None
+        if isinstance(message, AssistantMessage) and not message.tool_calls:
+            return stored
+    return None
 
 
 class _ChatRun:

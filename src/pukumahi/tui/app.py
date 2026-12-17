@@ -106,9 +106,23 @@ class PukumahiApp(App[None]):
     def _announce(self, event: Event) -> None:
         """A Notification: the Agent has a new message, or needs an Approval, in a Thread that
         is not on screen."""
-        if event.data["kind"] == "approval":
-            self.notify(event.data["summary"], title="Approval needed", markup=False)
-            return
-        summary = self.inbox.summary(event.thread_id)
-        text = preview(summary.last_message.message) if summary else "(open the Inbox)"
-        self.notify(text, title="New message", markup=False)
+        match event.data["kind"]:
+            case "approval":
+                self.notify(event.data["summary"], title="Approval needed", markup=False)
+            case "failed":
+                self.notify(
+                    f"Failed after {event.data['attempts']} attempts: {event.data['error']}",
+                    title="Thread failed",
+                    severity="error",
+                    markup=False,
+                )
+            case "resumed":
+                self.notify(
+                    "The Agent restarted mid-run and picked this work up again.",
+                    title="Run resumed",
+                    markup=False,
+                )
+            case _:
+                summary = self.inbox.summary(event.thread_id)
+                text = preview(summary.last_message.message) if summary else "(open the Inbox)"
+                self.notify(text, title="New message", markup=False)

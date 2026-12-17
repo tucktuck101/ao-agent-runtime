@@ -225,7 +225,10 @@ class ThreadScreen(Screen[None]):
         """Send the person's message to this Thread (starting it if new)."""
         self._sending = self.thread_id is None
         try:
-            sent = await self.pukumahi.client.send_message(text, self.thread_id)
+            if text.strip() == "/retry" and self.thread_id is not None:
+                sent = await self.pukumahi.client.retry_thread(self.thread_id)
+            else:
+                sent = await self.pukumahi.client.send_message(text, self.thread_id)
         except AgentError as exc:
             self._sending = False
             self.notify(str(exc), title="Not sent", severity="error", markup=False)

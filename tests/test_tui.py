@@ -14,7 +14,7 @@ from textual.widgets import Collapsible, Input, Markdown, Static
 from pukumahi.events import MESSAGE_OUT
 from pukumahi.harness.messages import AssistantMessage, TextBlock
 from pukumahi.harness.provider import Context, Done, ProviderEvent, TextDelta
-from pukumahi.harness.providers.fake import CallTool
+from pukumahi.harness.providers.fake import CallTool, Fail, Reply
 from pukumahi.tui import PukumahiApp
 from pukumahi.tui.approval import ApprovalPrompt
 from pukumahi.tui.thread import ThreadScreen
@@ -399,3 +399,41 @@ async def test_a_run_started_by_a_task_appears_in_the_open_inbox_with_a_notifica
         await inbox_shows(app, 1)
         await shows_one_notification(app, "Y is done")
         assert inbox(app)[0][1].startswith("● Y is done")
+
+
+async def test_a_failed_thread_is_marked_in_the_inbox_and_notified(harness: AgentHarness) -> None:
+    harness.provider.add(Fail("quota exhausted"), Fail("quota exhausted"), Fail("quota exhausted"))
+    async with open_cli(harness) as (app, _):
+        await inbox_shows(app, 0)
+
+        await harness.elapsing(harness.client.send("hi"))
+
+        await eventually(lambda: len(toasts(app)) == 1)
+        assert toasts(app) == [("Thread failed", "Failed after 3 attempts: quota exhausted")]
+        await eventually(lambda: inbox(app)[0][1].startswith("● [failed] you: hi"))
+
+
+async def test_a_restart_that_resumed_a_run_shows_a_notification(harness: AgentHarness) -> None:
+    harness.provider.add(Reply("never delivered", gate=asyncio.Event()), "picked up again")
+    await harness.client.send_message("hi")
+    await eventually(lambda: len(harness.provider.calls) == 1)
+
+    await harness.restart()
+
+    async with open_cli(harness) as (app, _):
+        await eventually(lambda: [t for t, _ in toasts(app)] == ["Run resumed", "New message"])
+
+
+async def test_typing_slash_retry_in_a_failed_thread_runs_it_again(harness: AgentHarness) -> None:
+    harness.provider.add(Fail("quota exhausted"), Fail("quota exhausted"), Fail("quota exhausted"))
+    failed = await harness.elapsing(harness.client.send("hi"))
+    harness.provider.add("all fixed")
+
+    async with open_cli(harness) as (app, pilot):
+        await inbox_shows(app, 1)
+        await pilot.press("enter")
+        await pilot.press(*"/retry", "enter")
+
+        await eventually(lambda: reply_texts(app) == ["all fixed"])
+
+    assert not (await harness.client.get_thread(failed.thread_id)).thread.failed

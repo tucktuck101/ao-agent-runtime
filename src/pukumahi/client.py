@@ -99,6 +99,10 @@ class AgentClient:
         body = await self._request("GET", "/threads")
         return [summary_from_dict(raw) for raw in body["threads"]]
 
+    async def retry_thread(self, thread_id: str) -> SentMessage:
+        """Run a failed Thread's work again. `sent.message_id` is the message being answered."""
+        return SentMessage.from_dict(await self._request("POST", f"/threads/{thread_id}/retry"))
+
     async def mark_read(self, thread_id: str) -> None:
         await self._request("POST", f"/threads/{thread_id}/read")
 
@@ -182,6 +186,18 @@ class AgentClient:
         async with self.events() as events:
             sent = await self.send_message(text, thread_id)
             yield ReplyStream(sent, events)
+
+    @asynccontextmanager
+    async def retry_and_stream(self, thread_id: str) -> AsyncIterator[ReplyStream]:
+        """Retry a failed Thread and stream the new reply. Subscribes first."""
+        async with self.events() as events:
+            sent = await self.retry_thread(thread_id)
+            yield ReplyStream(sent, events)
+
+    async def retry(self, thread_id: str) -> ReplyResult:
+        """Retry a failed Thread and wait for the complete reply."""
+        async with self.retry_and_stream(thread_id) as reply:
+            return await reply.result()
 
     async def send(self, text: str, thread_id: str | None = None) -> ReplyResult:
         """Send a message and wait for the complete reply."""

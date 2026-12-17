@@ -12,9 +12,10 @@ import contextlib
 import io
 import re
 import sys
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 from zoneinfo import ZoneInfo
 
 import yaml
@@ -131,6 +132,15 @@ class AgentHarness:
     async def restart(self) -> None:
         await self.stop()
         await self.start()
+
+    async def elapsing[T](self, work: Coroutine[Any, Any, T]) -> T:
+        """Run `work` while time keeps passing: the clock jumps ahead, over and over, so every
+        retry wait of failing work is over at once. For tests that are not about the waits."""
+        task = asyncio.ensure_future(work)
+        while not task.done():
+            await self.clock.advance(3600)
+            await asyncio.sleep(0.01)
+        return task.result()
 
     async def cli(self, *args: str, stdin: str = "") -> CliResult:
         """Run the `pukumahi` command line against the running Agent; `stdin` is what the

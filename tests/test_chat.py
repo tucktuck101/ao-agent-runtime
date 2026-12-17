@@ -87,9 +87,10 @@ async def test_unknown_thread_is_rejected(harness: AgentHarness) -> None:
 async def test_a_failing_model_call_is_reported_and_the_agent_carries_on(
     harness: AgentHarness,
 ) -> None:
-    harness.provider.add(Fail("rate limited"), "back again")
+    harness.provider.add(Fail("rate limited"), Fail("rate limited"), Fail("rate limited"))
+    harness.provider.add("back again")
 
-    failed = await harness.client.send("hi")
+    failed = await harness.elapsing(harness.client.send("hi"))
     ok = await harness.client.send("hello?")
 
     assert failed.error == "rate limited"
@@ -144,9 +145,9 @@ async def test_cli_send_no_wait_returns_the_thread_id_before_the_reply(
 
 
 async def test_cli_send_reports_a_failed_reply(harness: AgentHarness) -> None:
-    harness.provider.add(Fail("rate limited"))
+    harness.provider.add(Fail("rate limited"), Fail("rate limited"), Fail("rate limited"))
 
-    result = await harness.cli("send", "hi")
+    result = await harness.elapsing(harness.cli("send", "hi"))
 
     assert result.code == 1
     assert "error: rate limited" in result.stderr

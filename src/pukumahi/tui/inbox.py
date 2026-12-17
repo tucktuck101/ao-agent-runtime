@@ -18,6 +18,7 @@ if TYPE_CHECKING:
     from pukumahi.tui.app import PukumahiApp
 
 UNREAD_MARK = "●"
+FAILED_PREFIX = "[failed] "
 
 
 class ThreadRow(ListItem):
@@ -26,6 +27,8 @@ class ThreadRow(ListItem):
     def __init__(self, summary: ThreadSummary) -> None:
         mark = UNREAD_MARK if summary.unread else " "
         text = clip(preview(summary.last_message.message), 70)
+        if summary.thread.failed:
+            text = FAILED_PREFIX + text
         when = clock_time(summary.thread.updated_at)
         self.label = Label(f"{mark} {text}  [{when}]", markup=False)
         super().__init__(self.label, classes="unread" if summary.unread else "")

@@ -21,6 +21,7 @@ from pukumahi.data.storage import (
     OutMessage,
     StoredMessage,
     Thread,
+    ThreadNotFailed,
     ThreadNotFound,
     ThreadSummary,
     WorkItem,
@@ -74,7 +75,40 @@ MIGRATIONS: list[str] = [
     CREATE INDEX messages_out_by_thread ON messages_out(thread_id, id);
     ALTER TABLE threads ADD COLUMN last_read_out_id INTEGER NOT NULL DEFAULT 0;
     """,
+    # Retries, resume and parking (#12): `not_before` holds a failed item back until its retry
+    # wait is over, `front` puts an interrupted item ahead of the queue, and `parked` is a status
+    # for work waiting for an Approval. SQLite cannot change a CHECK, so the table is rebuilt.
+    """
+    CREATE TABLE work_in_new (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        kind TEXT NOT NULL,
+        thread_id TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+        message_id INTEGER NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+        status TEXT NOT NULL
+            CHECK (status IN ('pending', 'running', 'parked', 'done', 'failed')),
+        attempts INTEGER NOT NULL DEFAULT 0,
+        error TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        not_before TEXT,
+        front INTEGER NOT NULL DEFAULT 0
+    );
+    INSERT INTO work_in_new
+        (id, kind, thread_id, message_id, status, attempts, error, created_at, updated_at)
+        SELECT id, kind, thread_id, message_id, status, attempts, error, created_at, updated_at
+        FROM work_in;
+    DROP TABLE work_in;
+    ALTER TABLE work_in_new RENAME TO work_in;
+    CREATE INDEX work_in_by_status ON work_in(status, id);
+    CREATE INDEX work_in_by_thread ON work_in(thread_id, id);
+    """,
 ]
+
+# 1 when the Thread's latest work is in the dead letter. `{t}` is the threads table alias.
+_FAILED = (
+    "COALESCE((SELECT w.status = 'failed' FROM work_in w"
+    " WHERE w.thread_id = {t}.id ORDER BY w.id DESC LIMIT 1), 0)"
+)
 
 
 def _ts(value: datetime) -> str:
@@ -122,7 +156,9 @@ class SqliteStorage:
     async def get_thread(self, thread_id: str) -> Thread | None:
         def op(conn: sqlite3.Connection) -> Thread | None:
             row = conn.execute(
-                "SELECT id, created_at, updated_at FROM threads WHERE id = ?", (thread_id,)
+                f"SELECT id, created_at, updated_at, {_FAILED.format(t='threads')}"
+                " FROM threads WHERE id = ?",
+                (thread_id,),
             ).fetchone()
             return _thread(row) if row else None
 
@@ -152,6 +188,7 @@ class SqliteStorage:
         def op(conn: sqlite3.Connection) -> list[ThreadSummary]:
             rows = conn.execute(
                 "SELECT t.id, t.created_at, t.updated_at,"
+                f" {_FAILED.format(t='t')},"
                 " EXISTS (SELECT 1 FROM messages_out o"
                 "         WHERE o.thread_id = t.id AND o.id > t.last_read_out_id),"
                 " m.id, m.thread_id, m.body, m.created_at"
@@ -159,7 +196,7 @@ class SqliteStorage:
                 "  ON m.id = (SELECT MAX(id) FROM messages WHERE thread_id = t.id)"
                 " ORDER BY t.updated_at DESC, m.id DESC"
             ).fetchall()
-            return [ThreadSummary(_thread(r), bool(r[3]), _stored_message(r[4:])) for r in rows]
+            return [ThreadSummary(_thread(r), bool(r[4]), _stored_message(r[5:])) for r in rows]
 
         return await self._run(op)
 
@@ -242,13 +279,15 @@ class SqliteStorage:
             with _transaction(conn):
                 row = conn.execute(
                     "SELECT id, kind, thread_id, message_id, attempts FROM work_in"
-                    " WHERE status = 'pending' ORDER BY id LIMIT 1"
+                    " WHERE status = 'pending' AND (not_before IS NULL OR not_before <= ?)"
+                    " ORDER BY front DESC, id LIMIT 1",
+                    (_ts(now),),
                 ).fetchone()
                 if row is None:
                     return None
                 conn.execute(
                     "UPDATE work_in SET status = 'running', attempts = attempts + 1,"
-                    " updated_at = ? WHERE id = ?",
+                    " not_before = NULL, front = 0, updated_at = ? WHERE id = ?",
                     (_ts(now), row[0]),
                 )
                 return WorkItem(
@@ -266,6 +305,90 @@ class SqliteStorage:
 
     async def fail_work(self, work_id: int, error: str, now: datetime) -> None:
         await self._set_work_status(work_id, "failed", error, now)
+
+    async def retry_work(
+        self, work_id: int, error: str, not_before: datetime, now: datetime
+    ) -> None:
+        def op(conn: sqlite3.Connection) -> None:
+            conn.execute(
+                "UPDATE work_in SET status = 'pending', error = ?, not_before = ?,"
+                " updated_at = ? WHERE id = ?",
+                (error, _ts(not_before), _ts(now), work_id),
+            )
+
+        await self._run(op)
+
+    async def next_retry_at(self) -> datetime | None:
+        def op(conn: sqlite3.Connection) -> datetime | None:
+            row = conn.execute(
+                "SELECT MIN(not_before) FROM work_in WHERE status = 'pending'"
+            ).fetchone()
+            return _dt(row[0]) if row[0] else None
+
+        return await self._run(op)
+
+    async def retry_failed(self, thread_id: str, now: datetime) -> WorkItem:
+        def op(conn: sqlite3.Connection) -> WorkItem:
+            with _transaction(conn):
+                if (
+                    conn.execute("SELECT 1 FROM threads WHERE id = ?", (thread_id,)).fetchone()
+                    is None
+                ):
+                    raise ThreadNotFound(thread_id)
+                row = conn.execute(
+                    "SELECT kind, message_id, status FROM work_in"
+                    " WHERE thread_id = ? ORDER BY id DESC LIMIT 1",
+                    (thread_id,),
+                ).fetchone()
+                if row is None or row[2] != "failed":
+                    raise ThreadNotFailed(thread_id)
+                cursor = conn.execute(
+                    "INSERT INTO work_in (kind, thread_id, message_id, status, created_at,"
+                    " updated_at) VALUES (?, ?, ?, 'pending', ?, ?)",
+                    (row[0], thread_id, row[1], _ts(now), _ts(now)),
+                )
+                assert cursor.lastrowid is not None
+                return WorkItem(cursor.lastrowid, cast(WorkKind, row[0]), thread_id, row[1], 0)
+
+        return await self._run(op)
+
+    async def requeue_interrupted(self, now: datetime) -> list[WorkItem]:
+        def op(conn: sqlite3.Connection) -> list[WorkItem]:
+            with _transaction(conn):
+                rows = conn.execute(
+                    "SELECT id, kind, thread_id, message_id, attempts FROM work_in"
+                    " WHERE status = 'running' ORDER BY id"
+                ).fetchall()
+                conn.execute(
+                    "UPDATE work_in SET status = 'pending', front = 1,"
+                    " attempts = MAX(attempts - 1, 0), updated_at = ? WHERE status = 'running'",
+                    (_ts(now),),
+                )
+                return [
+                    WorkItem(r[0], cast(WorkKind, r[1]), r[2], r[3], max(r[4] - 1, 0)) for r in rows
+                ]
+
+        return await self._run(op)
+
+    async def park_work(self, work_id: int, now: datetime) -> None:
+        def op(conn: sqlite3.Connection) -> None:
+            conn.execute(
+                "UPDATE work_in SET status = 'parked', attempts = MAX(attempts - 1, 0),"
+                " updated_at = ? WHERE id = ?",
+                (_ts(now), work_id),
+            )
+
+        await self._run(op)
+
+    async def unpark_work(self, work_id: int, now: datetime) -> None:
+        def op(conn: sqlite3.Connection) -> None:
+            conn.execute(
+                "UPDATE work_in SET status = 'pending', updated_at = ?"
+                " WHERE id = ? AND status = 'parked'",
+                (_ts(now), work_id),
+            )
+
+        await self._run(op)
 
     async def _set_work_status(
         self, work_id: int, status: str, error: str | None, now: datetime
@@ -311,7 +434,8 @@ def _insert_message(
 
 
 def _thread(row: Any) -> Thread:
-    return Thread(id=row[0], created_at=_dt(row[1]), updated_at=_dt(row[2]))
+    """From a row starting `id, created_at, updated_at, failed`."""
+    return Thread(id=row[0], created_at=_dt(row[1]), updated_at=_dt(row[2]), failed=bool(row[3]))
 
 
 def _stored_message(row: Any) -> StoredMessage:

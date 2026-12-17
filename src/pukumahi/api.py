@@ -4,6 +4,8 @@
     GET  /threads/{id}    -> ThreadView
     GET  /threads         -> {"threads": [ThreadSummary]}   (the Inbox)
     POST /threads/{id}/read                                  mark the Thread read
+    POST /threads/{id}/retry -> SentMessage   run a failed Thread's work again (409 if the
+                          Thread has not failed)
     GET  /events[?replay=1]  text/event-stream of `Event`s (first one is `hello`); with
                           `replay`, undelivered Messages out follow `hello` in order
     POST /messages-out/ack {"ids": [int]}                    mark Messages out delivered
@@ -21,7 +23,7 @@ from typing import Any
 from aiohttp import web
 
 from pukumahi.agent import Agent
-from pukumahi.data.storage import ThreadNotFound
+from pukumahi.data.storage import ThreadNotFailed, ThreadNotFound
 from pukumahi.events import HELLO, MESSAGE_OUT, Event
 from pukumahi.wire import SentMessage, out_message_event, summary_to_dict
 
@@ -35,6 +37,7 @@ def build_app(agent: Agent) -> web.Application:
     app.router.add_get("/threads", list_threads)
     app.router.add_get("/threads/{thread_id}", get_thread)
     app.router.add_post("/threads/{thread_id}/read", mark_read)
+    app.router.add_post("/threads/{thread_id}/retry", retry_thread)
     app.router.add_post("/messages-out/ack", ack_messages_out)
     app.router.add_get("/events", get_events)
     return app
@@ -82,6 +85,16 @@ async def mark_read(request: web.Request) -> web.Response:
     except ThreadNotFound as exc:
         return _error(404, str(exc))
     return web.json_response({})
+
+
+async def retry_thread(request: web.Request) -> web.Response:
+    try:
+        sent = await request.app[AGENT].retry_thread(request.match_info["thread_id"])
+    except ThreadNotFound as exc:
+        return _error(404, str(exc))
+    except ThreadNotFailed as exc:
+        return _error(409, str(exc))
+    return web.json_response(sent.to_dict())
 
 
 async def ack_messages_out(request: web.Request) -> web.Response:

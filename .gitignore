@@ -11,8 +11,9 @@ dist/
 .coverage
 htmlcov/
 
-# Local agent data: SQLite state, workspace, credentials
+# Local agent data: SQLite state, workspace, credentials, your permissions
 /data/
+/permissions.yaml
 .env
 .env.*
 !.env.example

@@ -5,6 +5,8 @@ once, always allow, deny), and `permissions.yaml` is the person's file, reread o
 """
 
 import asyncio
+import logging
+from pathlib import Path
 
 import pytest
 import yaml
@@ -13,8 +15,9 @@ from pukumahi.client import AgentError
 from pukumahi.data.storage import Approval, WorkItem
 from pukumahi.harness.events import APPROVAL_REQUESTED, APPROVAL_RESOLVED, MESSAGE_OUT
 from pukumahi.harness.messages import AssistantMessage, TextBlock, ToolCall, ToolResultMessage
-from pukumahi.harness.providers.fake import CallTool, Fail, Step
+from pukumahi.harness.permissions import Permissions
 from pukumahi.harness.provider import Context
+from pukumahi.harness.providers.fake import CallTool, Fail, Step
 from pukumahi.harness.tools import Decision, Tool
 from tests.support import AgentHarness, eventually, take
 
@@ -435,6 +438,17 @@ async def test_an_answered_approval_is_not_replayed_to_a_cli_that_connects_later
     async with harness.connect().events(replay=True) as events:
         replayed = await take(events, 1, types={MESSAGE_OUT})  # the reply, not the question
     assert [e.data["kind"] for e in replayed] == ["message"]
+
+
+def test_the_shipped_template_is_valid_and_allows_nothing(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    template = Path(__file__).parent.parent / "permissions.example.yaml"
+
+    with caplog.at_level(logging.WARNING):
+        assert Permissions(template, tmp_path).rules() == []
+
+    assert caplog.records == []
 
 
 # Tools cannot reach permissions.yaml

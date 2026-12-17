@@ -17,7 +17,7 @@ Manage **Threads** from the keyboard: in the full-screen CLI (`uv run pukumahi`)
 
 The Agent's name, system prompt and model live in `agent.yaml` (path: `$PUKUMAHI_AGENT_CONFIG`, default `./agent.yaml`). Edit it while the Agent runs; the next model call uses the new values. An invalid edit is logged and the last good config stays in use. The OpenRouter key stays in the environment.
 
-Every Tool action (`read`, `write` and `bash`, reads included) needs your **Approval** unless a **Permission** in `permissions.yaml` allows it (`$PUKUMAHI_PERMISSIONS`, default `./permissions.yaml`). The file ships empty with commented examples. Answer an Approval with approve once, always allow (the Agent appends the Permission to the file) or deny (which ends the Run). Edits to the file apply to the next action. Tools cannot read or change it, but `bash` is not sandboxed: a command you approve can edit any file the Agent can write, so read the command before approving.
+Every Tool action (`read`, `write` and `bash`, reads included) needs your **Approval** unless a **Permission** in `permissions.yaml` allows it (`$PUKUMAHI_PERMISSIONS`, default `./permissions.yaml`, which is untracked: copy `permissions.example.yaml` there to start; the container's `init-home` does that for you). The template is empty with commented examples. Answer an Approval with approve once, always allow (the Agent appends the Permission to the file) or deny (which ends the Run). Edits to the file apply to the next action. Tools cannot read or change it, but `bash` is not sandboxed: a command you approve can edit any file the Agent can write, so read the command before approving.
 
 ## Run the Agent (Colima)
 

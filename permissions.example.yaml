@@ -1,3 +1,7 @@
+# The template for `permissions.yaml` (what the Agent may do without asking you). The container's
+# `scripts/init-home.sh` copies it to `~/pukumahi/config/permissions.yaml`; for a run from this
+# folder, copy it to `./permissions.yaml` (untracked, so "always allow" never edits a tracked file).
+#
 # What the Agent may do without asking you. Zero trust: with this file empty, every Tool action
 # (read, write and bash alike) shows you an Approval first. Answer it with approve once, always
 # allow (the Agent adds a rule below for you) or deny (which ends the Run).

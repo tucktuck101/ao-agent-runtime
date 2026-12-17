@@ -32,7 +32,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         "send",
         help="send a message and print the reply",
         description="Send a message and print the reply. A message that is a Slash command "
-        "(/schedule, /timer, /list, /cancel, /remember, /forget, /memory, /retry) runs that "
+        "(/schedule, /timer, /watch, /list, /cancel, /remember, /forget, /memory, /retry) runs that "
         "command instead.",
     )
     send.add_argument("text", help="the message or Slash command")

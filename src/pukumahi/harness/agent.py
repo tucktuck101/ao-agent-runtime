@@ -52,6 +52,7 @@ from pukumahi.harness.messages import (
 )
 from pukumahi.harness.outbox import Outbox
 from pukumahi.harness.permissions import Permissions
+from pukumahi.harness.prompt import system_prompt
 from pukumahi.harness.provider import Provider, TextDelta
 from pukumahi.harness.scheduler import Scheduler
 from pukumahi.harness.tools import Decision, RunEnded, RunParked, Tool, ToolRegistry
@@ -352,11 +353,14 @@ class Agent:
             config = self.config()
             # The Memory index is rebuilt on every model call, so it is in view from the first
             # turn of every Thread and follows what `remember`/`forget` change mid-Run.
-            return ModelChoice(
-                config.model,
-                f"{config.system_prompt}\n\n{self.memory.prompt_section()}\n\n"
-                f"{self._time_section()}\n\n{_current_thread_section(item.thread_id)}",
+            prompt = system_prompt(
+                config.system_prompt,
+                self.memory.prompt_section(),
+                self.scheduler.now_local(),
+                self.scheduler.zone_name,
+                item.thread_id,
             )
+            return ModelChoice(config.model, prompt)
 
         await run_agent_loop(
             self.provider,
@@ -368,12 +372,6 @@ class Agent:
         )
         assert run.last_assistant is not None
         return run.last_assistant
-
-    def _time_section(self) -> str:
-        """Tells the model the time, which it cannot know; Tasks are created against it."""
-        now = self.scheduler.now_local()
-        zone = self.scheduler.zone_name
-        return f"# Time\nThe current local time is {now:%A %Y-%m-%d %H:%M} ({zone})."
 
 
 def _final_reply_after(history: list[StoredMessage], message_id: int) -> StoredMessage | None:
@@ -388,14 +386,6 @@ def _final_reply_after(history: list[StoredMessage], message_id: int) -> StoredM
         if isinstance(message, AssistantMessage) and not message.tool_calls:
             return stored
     return None
-
-
-def _current_thread_section(thread_id: str) -> str:
-    return (
-        "# Current Thread\n\n"
-        f"You are replying in Thread `{thread_id}`. Use this ID for `archive_thread` and "
-        "`delete_thread` when the person means this Thread."
-    )
 
 
 class _ChatRun:

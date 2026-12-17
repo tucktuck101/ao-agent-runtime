@@ -670,19 +670,21 @@ class SqliteStorage:
                 ):
                     raise ThreadNotFound(thread_id)
                 row = conn.execute(
-                    "SELECT kind, message_id, status FROM work_in"
+                    "SELECT kind, message_id, status, approval_id FROM work_in"
                     " WHERE thread_id = ? ORDER BY id DESC LIMIT 1",
                     (thread_id,),
                 ).fetchone()
                 if row is None or row[2] != "failed":
                     raise ThreadNotFailed(thread_id)
                 cursor = conn.execute(
-                    "INSERT INTO work_in (kind, thread_id, message_id, status, created_at,"
-                    " updated_at) VALUES (?, ?, ?, 'pending', ?, ?)",
-                    (row[0], thread_id, row[1], _ts(now), _ts(now)),
+                    "INSERT INTO work_in (kind, thread_id, message_id, approval_id, status,"
+                    " created_at, updated_at) VALUES (?, ?, ?, ?, 'pending', ?, ?)",
+                    (row[0], thread_id, row[1], row[3], _ts(now), _ts(now)),
                 )
                 assert cursor.lastrowid is not None
-                return WorkItem(cursor.lastrowid, cast(WorkKind, row[0]), thread_id, row[1], 0)
+                return WorkItem(
+                    cursor.lastrowid, cast(WorkKind, row[0]), thread_id, row[1], 0, row[3]
+                )
 
         return await self._run(op)
 

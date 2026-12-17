@@ -13,7 +13,7 @@ from pukumahi.client import AgentError
 from pukumahi.data.storage import Approval, WorkItem
 from pukumahi.harness.events import APPROVAL_REQUESTED, APPROVAL_RESOLVED, MESSAGE_OUT
 from pukumahi.harness.messages import AssistantMessage, TextBlock, ToolResultMessage
-from pukumahi.harness.providers.fake import CallTool, Step
+from pukumahi.harness.providers.fake import CallTool, Fail, Step
 from tests.support import AgentHarness, eventually, take
 
 
@@ -250,6 +250,29 @@ async def test_an_approval_can_be_answered_only_once(harness: AgentHarness) -> N
         await harness.client.answer_approval(approval.id + 100, "once")
     await eventually(lambda: len(harness.provider.calls) == 2)
     assert [r.text for r in await tool_results(harness, sent.thread_id)] == ["hi\n"]
+
+
+async def test_a_thread_that_failed_after_an_approval_can_be_retried(
+    harness: AgentHarness,
+) -> None:
+    harness.provider.add(
+        CallTool("bash", {"command": "echo hi"}, id="1"),
+        *[Fail("rate limited")] * 3,
+        "recovered",
+    )
+    async with harness.client.send_and_stream("go") as reply:
+        approval = await next_approval(harness)
+        await harness.client.answer_approval(approval.id, "once")
+        failed = await harness.elapsing(reply.result())
+    assert failed.error == "rate limited"
+    assert (await harness.client.get_thread(failed.thread_id)).thread.failed
+
+    retried = await harness.elapsing(harness.client.retry(failed.thread_id))
+
+    assert retried.error is None
+    assert retried.text.endswith("recovered")
+    assert not (await harness.client.get_thread(failed.thread_id)).thread.failed
+    assert [r.text for r in await tool_results(harness, failed.thread_id)] == ["hi\n"]  # not rerun
 
 
 @pytest.mark.parametrize("reused_id", ["x", ""])

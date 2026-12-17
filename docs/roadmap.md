@@ -5,8 +5,9 @@ Each milestone ends with something runnable and tested. Terms are defined in [GL
 | # | Milestone | Outcome |
 |---|---|---|
 | 0 | **Repository foundations** ✅ | Layout, tooling, docs, glossary, ADRs, research, adversarial review |
-| 0.5 | **Design closure** (in progress) | The exit criteria below hold |
-| 1 | **Walking skeleton with n8n** | One agent, end to end through the real contract and the real platform core, without outbox or delivery. See M1 |
+| 0.5 | **Design closure** (paused) | Review rounds stopped after round 10. The spikes move into the milestone that first needs them: the sandbox spike into M1; the broker, platform and orchestrator spikes into M1.5. The capacity and threat models are written before M1.5 |
+| 1 | **Walking skeleton** (next) | One always-on agent you talk to from the `pukumahi` CLI: the Harness daemon, a minimal data service on Postgres, OpenRouter as the provider, `read`/`write`/`bash` in one offline slot, conversations continued by Session name. See M1 |
+| 1.5 | **Platform contract with n8n** | The previous M1 scope that M1 leaves out: the broker (tunnel and git-read path), per-agent credentials, the four listeners, the bootstrap `admin` key-pair login, n8n submitting Triggers and reading Results by `GET`, the M1.5 acceptance scenarios |
 | 2 | **Durable work** | Claim epochs and fencing, Incarnations, up to `max_concurrent_runs`, Session locks, crash and restart recovery, the side-effect journal, the outbox and delivery module in the broker with Standard Webhooks signing, private per-slot workspace areas |
 | 3 | **Always-on** | Schedules and intake rules (per-source rate limits and caps, a bounded queue whose overload is rejected at intake) |
 | 4 | **Human-in-the-loop** | Both Human request kinds, Parked runs, operator principals and roles with key-pair registration and revocation, `pukumahi approve` and `pukumahi answer`, sink decisions, operation-bound Permits at the broker, effect tools including the approvable `git_push`; then the two-agent slice through the real contract (C24) |
@@ -31,7 +32,40 @@ M0.5 ships documents, measurements and spikes, not product code. It closes when 
 9. **Threat model**, a short document derived from [trust-and-egress.md §0.3](design/trust-and-egress.md), listing adversaries A1 to A5, the trusted computing base and the residual risks.
 10. **M1 acceptance** is the scenario list in M1 below; it becomes executable tests before M1 starts.
 
-## M1: walking skeleton with n8n
+## M1: walking skeleton
+
+Target: a functioning always-on agent you interact with through the `pukumahi` CLI. It runs as a service, survives restarts without losing state, reasons with a real model and uses tools in a sandbox.
+
+| Piece | Scope in M1 |
+|---|---|
+| Harness daemon (`pukumahi.harness`) | Long-running process: claim a Work item, run the agent loop, write the Result, repeat. Graceful shutdown on SIGTERM; a restart ends an interrupted Run `failed(interrupted)` with a Result |
+| Provider | OpenRouter through the OpenAI-compatible chat-completions API, behind the provider interface of ADR-0004; a faux provider for tests; token usage and cost recorded per call |
+| Agent loop | System prompt, model and tools from `agent.yaml`; model, tool calls and results until done; stops at `max_turns` or the per-Run cost cap |
+| Tools | `read`, `write`, `bash` in one Docker slot container with no network and no credentials |
+| State | Postgres: Work items (queue), Sessions with provenance on every entry, Results, call records |
+| Data service (`pukumahi.data`) | A thin HTTP API that is the only Postgres client; the Harness and the CLI use it |
+| Sessions | `pukumahi run --session <name>` continues a named conversation; without it each Run starts a fresh Session |
+| CLI (`pukumahi`) | `run` (submit and stream the answer), `results <id>`, `status`, `logs <id>` |
+| Packaging | `docker compose up` starts Postgres, the data service, the Harness and the slot; `make test` runs the faux-provider suite and one integration test on real Postgres |
+
+Not in M1: authentication (the data service listens on `127.0.0.1` only; anyone with local access can use it), the broker and any network access for tools, n8n and webhooks, approvals, multiple agents, Memory, erasure, schedules, recovery beyond marking a Run interrupted.
+
+Provider note: OpenRouter routes each request to the model's provider, so prompts and tool output pass through OpenRouter as a third party.
+
+**M1 acceptance scenarios:**
+
+1. `pukumahi run "…"` returns an answer from a real model through OpenRouter.
+2. The agent writes a file with `write`, runs it with `bash` and reports the output.
+3. `pukumahi run --session demo` twice: the second Run sees the first conversation.
+4. The slot has no network: `curl` and an external DNS lookup from `bash` fail.
+5. A Run stops when it reaches `max_turns` or its cost cap.
+6. `docker compose restart harness` mid-Run: the Run ends `failed(interrupted)`, later Runs work, and earlier Sessions and Results are intact.
+7. The Harness reaches Postgres only through the data service.
+8. The faux-provider suite passes without network access; the integration suite passes against real Postgres.
+
+## M1.5: platform contract with n8n
+
+The scope below was M1 before the walking skeleton was split out; its acceptance scenarios are those listed here.
 
 The smallest slice that touches every boundary of the real design, so later milestones add depth rather than new boundaries.
 

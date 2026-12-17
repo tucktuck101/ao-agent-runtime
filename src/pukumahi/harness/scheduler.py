@@ -8,10 +8,11 @@ neither lose nor repeat a firing. A Task that fell due while the Agent was down 
 when it comes back and is then rescheduled from the current time (missed firings coalesce).
 
 A Task set to `ask_before_run` still fires on schedule, but the Run waits in its Thread for the
-person's Approval (the Agent's `run` Approval handler starts it). Whether a firing replaces a
-pending Approval of the Task, or is skipped because the Task keeps it, is decided inside
-`Storage.fire_task`, in the same transaction, so every path that starts a Run (including a
-Watch's) obeys it.
+person's Approval (the Agent starts it once approved). A Run of any Task may also park on an
+Approval for a Tool call. Whether a firing drops the Approvals its Task's earlier Runs are
+still waiting on (the default: the new Run takes their place), or is skipped because the Task
+keeps them (`skip_if_pending`), is decided inside `Storage.fire_task`, in the same transaction,
+so every path that starts a Run (including a Watch's) obeys it.
 
 Each kind of Task is a `TriggerKind`: how its first and next due times are worked out. A Watch
 is due every `interval` seconds, but being due only means "look": it fires (starts a Run) when
@@ -47,7 +48,7 @@ MIN_INTERVAL = 1
 # Added to the Thread of an Approval a newer firing of the same Task replaced.
 REPLACED_NOTE = (
     "This approval was dropped: the task fired again before it was answered, so this run "
-    "never started. A new run asks instead."
+    "ends here and does not go on. A new run takes its place."
 )
 
 
@@ -292,8 +293,6 @@ class Scheduler:
     ) -> Task:
         if not prompt.strip():
             raise TaskError("the prompt (what to do each time) is empty")
-        if skip_if_pending and not ask_before_run:
-            raise TaskError("skip_if_pending only applies to a Task that has ask_before_run")
         trigger = {**trigger, "tz": self.zone_name}
         now = self._clock.now()
         first_due = self.kinds[kind].first_due(trigger, now)

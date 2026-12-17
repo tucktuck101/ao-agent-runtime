@@ -11,7 +11,7 @@ import pytest
 from pukumahi.client import AgentClient, AgentError
 from pukumahi.data.storage import Approval, Task
 from pukumahi.harness.events import APPROVAL_RESOLVED, MESSAGE_OUT, REPLY_DONE, REPLY_FAILED
-from pukumahi.harness.messages import AssistantMessage, UserMessage
+from pukumahi.harness.messages import AssistantMessage, ToolResultMessage, UserMessage
 from pukumahi.harness.providers.fake import CallTool
 from tests.support import AgentHarness, eventually, take
 from tests.test_tui import approval_prompts, inbox_shows, open_cli, reply_texts, toasts
@@ -289,11 +289,92 @@ async def test_keep_and_skip_keeps_the_pending_approval_and_skips_the_new_firing
     assert len(await run_threads(harness)) == 2
 
 
-async def test_skipping_without_asking_is_refused(harness: AgentHarness) -> None:
-    with pytest.raises(AgentError, match=r"skip_if_pending.*ask_before_run"):
-        await harness.client.create_schedule(EVERY_MINUTE, "check X", skip_if_pending=True)
+async def test_skip_if_pending_does_not_need_ask_before_run(harness: AgentHarness) -> None:
+    task = await harness.client.create_schedule(EVERY_MINUTE, "check X", skip_if_pending=True)
 
-    assert await tasks(harness) == []
+    assert (task.ask_before_run, task.skip_if_pending) == (False, True)
+    assert [(t.id, t.skip_if_pending) for t in await tasks(harness)] == [(task.id, True)]
+
+
+# A Run parked on a Tool's Approval is replaced the same way
+
+
+async def parked_runs(harness: AgentHarness) -> list[Approval]:
+    return [a for a in await pending(harness) if a.kind == "tool"]
+
+
+async def test_a_run_parked_on_a_tool_approval_is_dropped_and_replaced_at_the_next_firing(
+    harness: AgentHarness,
+) -> None:
+    harness.require_approvals()
+    harness.provider.add(
+        CallTool("bash", {"command": "gh issue list"}, id="1"),
+        CallTool("bash", {"command": "gh issue list"}, id="2"),
+    )
+    await harness.client.create_schedule(EVERY_MINUTE, "check issues")
+    await pass_time(harness, 60)
+    await eventually(lambda: _one_parked(harness))
+    [first] = await parked_runs(harness)
+
+    async with harness.client.events() as events:
+        await pass_time(harness, 60)
+        [resolved] = await take(events, 1, types={APPROVAL_RESOLVED})
+    await eventually(lambda: _one_parked(harness, other_than=first.id))
+
+    [second] = await parked_runs(harness)
+    assert resolved.data["approval"]["id"] == first.id
+    assert resolved.data["approval"]["state"] == "dropped"
+    assert second.thread_id != first.thread_id
+    view = await harness.client.get_thread(first.thread_id)
+    kinds = [type(m.message).__name__ for m in view.messages]
+    assert kinds == ["UserMessage", "AssistantMessage", "ToolResultMessage", "AssistantMessage"]
+    result, note = view.messages[2].message, view.messages[3].message
+    assert isinstance(result, ToolResultMessage) and result.is_error
+    assert isinstance(note, AssistantMessage) and "dropped" in note.text
+    with pytest.raises(AgentError, match="already answered"):
+        await harness.client.answer_approval(first.id, "once")
+    assert len(harness.provider.calls) == 2  # the dropped Run did not continue
+
+
+async def test_approvals_of_parked_runs_never_pile_up_over_many_firings(
+    harness: AgentHarness,
+) -> None:
+    harness.require_approvals()
+    harness.provider.add(*[CallTool("bash", {"command": "gh issue list"}) for _ in range(4)])
+    await harness.client.create_schedule(EVERY_MINUTE, "check issues")
+    for count in range(1, 5):
+        await pass_time(harness, 60)
+        await eventually(lambda: _parked_runs_after(harness, count))
+
+    assert len(await parked_runs(harness)) == 1
+    assert len(await run_threads(harness)) == 4
+
+
+async def test_keep_and_skip_also_keeps_a_run_parked_on_a_tool_approval(
+    harness: AgentHarness,
+) -> None:
+    harness.require_approvals()
+    harness.provider.add(CallTool("bash", {"command": "gh issue list"}, id="1"), "unused")
+    await harness.client.create_schedule(EVERY_MINUTE, "check issues", skip_if_pending=True)
+    await pass_time(harness, 60)
+    await eventually(lambda: _one_parked(harness))
+    [first] = await parked_runs(harness)
+
+    await pass_time(harness, 60)
+    await pass_time(harness, 60)
+
+    assert [a.id for a in await parked_runs(harness)] == [first.id]
+    assert await run_threads(harness) == [first.thread_id]
+    assert len(harness.provider.calls) == 1
+
+
+async def _one_parked(harness: AgentHarness, other_than: int | None = None) -> bool:
+    parked = await parked_runs(harness)
+    return len(parked) == 1 and parked[0].id != other_than
+
+
+async def _parked_runs_after(harness: AgentHarness, firings: int) -> bool:
+    return len(harness.provider.calls) == firings and len(await parked_runs(harness)) == 1
 
 
 # Watches
@@ -430,10 +511,8 @@ async def test_the_slash_commands_take_flags(harness: AgentHarness) -> None:
 
 
 async def test_the_slash_flags_are_checked(harness: AgentHarness) -> None:
-    skip_alone = await harness.cli("send", "/timer --skip-if-pending 30m do Y")
     unknown = await harness.cli("send", "/timer --ask --nope 30m do Y")
 
-    assert skip_alone.code == 1 and "ask_before_run" in skip_alone.stderr
     assert unknown.code == 2 and "--nope" in unknown.stderr
     assert await tasks(harness) == []
 

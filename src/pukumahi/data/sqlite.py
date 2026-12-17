@@ -43,6 +43,7 @@ from pukumahi.harness.messages import (
     AssistantMessage,
     Message,
     TextBlock,
+    ToolResultMessage,
     UserMessage,
     message_from_dict,
     message_to_dict,
@@ -468,13 +469,18 @@ class SqliteStorage:
                     or (current.next_due_at != task.next_due_at)
                 ):
                     return None
-                waiting = _pending_run_approvals(conn, task.id) if current.ask_before_run else []
+                waiting = _pending_approvals_of_runs(conn, task.id)
                 if waiting and current.skip_if_pending:
                     _move_task_on(conn, task, None, next_due_at, state)
                     return None
                 dropped = []
                 for old in waiting:
                     dropped.append(_drop_approval(conn, old.id, now))
+                    if old.call_id is not None:  # the Run stopped at a Tool call: answer it
+                        result = ToolResultMessage(
+                            old.call_id, old.subject["tool"], replace_note, is_error=True
+                        )
+                        _insert_message(conn, old.thread_id, result, now)
                     note = AssistantMessage((TextBlock(replace_note),))
                     _insert_message(conn, old.thread_id, note, now)
                 thread_id = _insert_thread(conn, now)
@@ -788,10 +794,11 @@ def _move_task_on(
     )
 
 
-def _pending_run_approvals(conn: sqlite3.Connection, task_id: int) -> list[Approval]:
-    """The Task's Runs that are waiting for the person to approve their start, oldest first."""
+def _pending_approvals_of_runs(conn: sqlite3.Connection, task_id: int) -> list[Approval]:
+    """The Task's Runs that are waiting for the person (to approve their start, or a Tool call
+    they made), oldest first."""
     rows = conn.execute(
-        _APPROVAL_COLUMNS + " WHERE kind = 'run' AND state = 'pending' AND thread_id IN"
+        _APPROVAL_COLUMNS + " WHERE state = 'pending' AND thread_id IN"
         " (SELECT thread_id FROM runs WHERE task_id = ?) ORDER BY id",
         (task_id,),
     ).fetchall()

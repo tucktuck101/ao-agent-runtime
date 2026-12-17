@@ -146,8 +146,9 @@ class Task:
     # What a Watch saw at its last poll (empty before the first one, which is only a baseline).
     # Stored with the Task but not sent to clients.
     state: dict[str, Any] = field(default_factory=dict)
-    # Ask the person's Approval before each Run starts (#11); if one is still waiting at the
-    # next firing, `skip_if_pending` keeps it and skips the firing instead of replacing it.
+    # Ask the person's Approval before each Run starts (#11). At the next firing, an Approval
+    # (that one, or a Tool call's) an earlier Run is still waiting on is dropped and replaced by
+    # the new Run; `skip_if_pending` keeps it and skips the new firing instead.
     ask_before_run: bool = False
     skip_if_pending: bool = False
 
@@ -317,10 +318,11 @@ class Storage(Protocol):
         message is `prompt` (default: the Task's prompt), a `run` work item, and the Task moved
         on to `next_due_at` (None: done), storing `state` if given.
         A Task that asks first gets a pending `run` Approval in the new Thread instead of the
-        work item (`enqueue_run` queues it once approved). If an earlier Approval of this Task
-        is still pending it is dropped, with `replace_note` added to its Thread, or, when the
-        Task keeps and skips, left alone: nothing starts, the Task just moves on, and None is
-        returned.
+        work item (`enqueue_run` queues it once approved). If an Approval of an earlier Run of
+        this Task (to start, or for a Tool call) is still pending it is dropped, with
+        `replace_note` added to its Thread (after an error result for the Tool call, so the Run
+        ends cleanly), or, when the Task keeps and skips, left alone: nothing starts, the Task
+        just moves on, and None is returned.
         Also returns None, changing nothing, if the Task was cancelled or already fired since
         it was read, so a firing can never happen twice."""
         ...

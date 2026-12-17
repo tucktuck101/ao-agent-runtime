@@ -121,7 +121,7 @@ def format_memory(view: MemoryView) -> str:
 
 # Tasks
 
-_ASK_USAGE = "[--ask [--skip-if-pending]]"
+_ASK_USAGE = "[--ask] [--skip-if-pending]"
 _SCHEDULE_USAGE = (
     f"/schedule {_ASK_USAGE} <cron expression> <what to do>   e.g. /schedule 0 8 * * 1-5 check X"
 )
@@ -129,8 +129,8 @@ _TIMER_USAGE = (
     f"/timer {_ASK_USAGE} <when> <what to do>   when: 90s, 30m, 2h, 1h30m, 1d or 2026-01-31T09:30"
 )
 _ASK_HELP = (
-    "--ask: ask for approval before each run (a pending approval is replaced by the next "
-    "run's); --skip-if-pending: keep it and skip the next run instead"
+    "--ask: ask for approval before each run; --skip-if-pending: if the last run still waits "
+    "for an approval, keep it and skip the next run (otherwise the next run replaces it)"
 )
 
 

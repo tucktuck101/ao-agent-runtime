@@ -31,9 +31,9 @@ _ASK_PROPERTIES: dict[str, Any] = {
     },
     "skip_if_pending": {
         "type": "boolean",
-        "description": "Only with ask_before_run, and only if the person asked to keep an "
-        "unanswered approval and skip the next run instead of replacing it with the new "
-        "run's approval (the default replaces it). Omit otherwise.",
+        "description": "True only if the person asked to keep an unanswered approval (of the "
+        "last run) and skip the next run instead of letting the next run replace it (the "
+        "default). Omit otherwise.",
     },
 }
 

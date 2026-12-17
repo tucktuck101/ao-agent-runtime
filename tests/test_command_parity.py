@@ -280,14 +280,14 @@ CASES = [
         observe=tasks_state,
     ),
     Case(
-        "skip-if-pending-without-asking",
+        "timer-skipping-when-pending",
         slash=lambda s: ["send", "/timer --skip-if-pending 30m do Y"],
         request="in half an hour, do Y, and skip it if the last one is pending",
         steps=lambda s: [
             CallTool(
                 "create_timer", {"prompt": "do Y", "in_seconds": 1800, "skip_if_pending": True}
             ),
-            "That needs asking first.",
+            "Created.",
         ],
         observe=tasks_state,
     ),

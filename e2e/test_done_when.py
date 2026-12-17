@@ -1,0 +1,343 @@
+"""The nine "Done when" scenarios of docs/milestones/m1-walking-skeleton.md, end to end.
+
+Each test starts the Agent in its production container on Colima (empty state, empty
+`permissions.yaml`) and acts as the person: `pukumahi send`, the full-screen interface, the
+client API and the folders on the Mac. The model is the rule-script fake provider
+(`PUKUMAHI_FAKE_SCRIPT`), GitHub is a stand-in `gh`: no real model, no network.
+
+Run with `make e2e` (needs `colima start`).
+"""
+
+import asyncio
+import json
+from collections.abc import Callable
+
+import yaml
+from textual.widgets import Collapsible, Markdown
+
+from e2e.stack import FAKE_TOKEN, Stack, eventually
+from pukumahi.client import AgentClient
+from pukumahi.data.storage import ThreadSummary
+from pukumahi.events import Event
+from pukumahi.harness.messages import AssistantMessage, ToolResultMessage, UserMessage
+from pukumahi.tui import PukumahiApp
+from pukumahi.wire import ThreadView
+
+
+def reply_texts(view: ThreadView) -> list[str]:
+    return [m.message.text for m in view.messages if isinstance(m.message, AssistantMessage)]
+
+
+async def inbox_thread(client: AgentClient, containing: str) -> ThreadSummary | None:
+    """The Inbox entry whose latest message contains `containing`."""
+    for summary in await client.list_threads():
+        message = summary.last_message.message
+        if isinstance(message, AssistantMessage) and containing in message.text:
+            return summary
+    return None
+
+
+# -- 1 ---------------------------------------------------------------------------------------
+
+
+async def test_1_the_agent_runs_in_a_container_and_keeps_running_with_the_cli_closed(
+    stack: Stack,
+) -> None:
+    assert stack.inspect("{{.State.Status}} {{.State.Health.Status}}") == "running healthy"
+    stack.write_script(
+        [
+            {"user": "are you there", "reply": "Yes, still here."},
+            {"user": "ping", "reply": "Pong from a timer."},
+        ]
+    )
+
+    # A message goes in and the CLI exits; the Agent answers with no CLI open.
+    sent = stack.cli("send", "--no-wait", "are you there?")
+    assert sent.returncode == 0
+    thread_id = sent.stdout.strip()
+    async with stack.client() as client:
+        await eventually(
+            lambda: _answered(client, thread_id, "Yes, still here."), what="the reply"
+        )
+        # nobody was watching, so it waits as unread
+        [summary] = await client.list_threads()
+        assert summary.unread
+
+        # A Timer set now fires after every CLI has gone.
+        await client.create_timer("ping", in_seconds=3)
+    await asyncio.sleep(6)
+    async with stack.client() as client:
+        fired = await eventually(lambda: inbox_thread(client, "Pong from a timer."))
+        assert fired.unread
+    assert stack.inspect("{{.State.Status}} {{.RestartCount}}") == "running 0"
+
+
+async def _answered(client: AgentClient, thread_id: str, text: str) -> bool:
+    return text in reply_texts(await client.get_thread(thread_id))
+
+
+# -- 2 ---------------------------------------------------------------------------------------
+
+
+async def test_2_the_tui_chat_streams_replies_with_tool_calls_inline(stack: Stack) -> None:
+    (stack.workspace / "hello.txt").write_text("hi")
+    stack.write_permissions("- tool: bash\n  pattern: ls\n")
+    stack.write_script(
+        [
+            {
+                "user": "what is in the workspace",
+                "after": 0,
+                "text": "Let me look. ",
+                "call": {"name": "bash", "arguments": {"command": "ls"}},
+            },
+            {"user": "what is in the workspace", "after": 1, "reply": "It holds: {result}"},
+        ]
+    )
+
+    async with stack.client() as watcher:
+        deltas: list[str] = []
+        async with watcher.events() as events:
+
+            async def collect() -> None:
+                async for event in events:
+                    if event.type == "reply.delta":
+                        deltas.append(event.data["text"])
+
+            collecting = asyncio.create_task(collect())
+            app = PukumahiApp(stack.url, reconnect_delay=0.2)
+            async with app.run_test(size=(110, 32), notifications=True) as pilot:
+                await eventually(lambda: app.inbox.threads is not None, within=15)
+                await pilot.press("n")
+                await pilot.press(*"what is in the workspace?", "enter")
+
+                def replies() -> list[str]:
+                    return [m.source for m in app.screen.query(Markdown) if m.has_class("assistant")]
+
+                await eventually(lambda: any("hello.txt" in r for r in replies()), within=30)
+                assert replies()[0].startswith("Let me look.")
+                [tool] = app.screen.query(Collapsible)
+                assert tool.collapsed
+                assert tool.title.startswith("bash(")
+            collecting.cancel()
+    assert len(deltas) > 3  # streamed in pieces, not one block
+
+
+# -- 3 ---------------------------------------------------------------------------------------
+
+
+async def test_3_send_prints_the_reply(stack: Stack) -> None:
+    stack.write_script([{"user": "hello", "reply": "Hello, operator, how can I help?"}])
+
+    result = stack.cli("send", "hello")
+
+    assert result.returncode == 0
+    assert result.stdout == "Hello, operator, how can I help?\n"
+    assert result.stderr.startswith("thread: ")
+
+
+# -- 5 ---------------------------------------------------------------------------------------
+
+
+async def test_5_gh_asks_once_and_always_allow_stops_the_asking(stack: Stack) -> None:
+    # the image ships the real gh; the runs below use the stand-in mounted over it
+    assert stack.exec("/usr/bin/gh", "--version").startswith("gh version")
+    shipped = yaml.safe_load((stack.config / "permissions.yaml").read_text())
+    assert shipped is None  # empty: every action asks
+    command = "gh issue list --repo tucktuck101/pukumahi"
+    stack.write_script(
+        [
+            {
+                "user": "open issues",
+                "after": 0,
+                "call": {"name": "bash", "arguments": {"command": command}},
+            },
+            {"user": "open issues", "after": 1, "reply": "Open issues:\n{result}"},
+        ]
+    )
+
+    first = stack.cli("send", "list the open issues", stdin="a\n")  # "always allow"
+
+    assert command in first.stderr  # it asked, naming the command
+    assert "Second sample issue" in first.stdout  # and ran it once allowed
+    assert yaml.safe_load((stack.config / "permissions.yaml").read_text()) == [
+        {"tool": "bash", "pattern": command}
+    ]
+
+    # Nobody is there to answer this time (end of input would deny): it must not ask.
+    second = stack.cli("send", "list the open issues again", stdin="")
+
+    assert command not in second.stderr
+    assert "Second sample issue" in second.stdout
+    calls = (stack.workspace / "gh-calls.log").read_text().splitlines()
+    assert calls == [f"gh {command[3:]}"] * 2
+    async with stack.client() as client:
+        assert await client.list_approvals() == []
+    assert FAKE_TOKEN not in first.stdout  # the token reached gh, not the conversation
+
+
+# -- 6 ---------------------------------------------------------------------------------------
+
+
+async def test_6_a_timer_and_a_folder_watch_each_produce_a_run_thread(stack: Stack) -> None:
+    (stack.workspace / "dropbox").mkdir()
+    stack.write_script(
+        [
+            {
+                "user": "remind me",
+                "after": 0,
+                "call": {
+                    "name": "create_timer",
+                    "arguments": {"prompt": "Drink some water", "in_seconds": 3},
+                },
+            },
+            {
+                "user": "watch the dropbox",
+                "after": 0,
+                "call": {
+                    "name": "create_watch",
+                    "arguments": {
+                        "prompt": "Say what arrived",
+                        "interval_seconds": 2,
+                        "folder": "dropbox",
+                    },
+                },
+            },
+            {"user": "(remind me|watch the dropbox)", "after": 1, "reply": "Created."},
+            {"user": "Drink some water", "reply": "Time for water."},
+            {"user": "Say what arrived", "reply": "A file arrived: {result}"},
+        ]
+    )
+
+    async with stack.client() as client:
+        chat = await client.send("remind me shortly")
+        assert chat.error is None
+        timer_thread = await eventually(
+            lambda: inbox_thread(client, "Time for water."), what="the Timer's Run"
+        )
+        assert timer_thread.thread.id != chat.thread_id
+        timer_view = await client.get_thread(timer_thread.thread.id)
+        assert timer_view.messages[0].message == UserMessage("Drink some water")
+
+        watch = await client.send("watch the dropbox folder every 2 seconds")
+        assert watch.error is None
+        await asyncio.sleep(5)  # past the first check, which only records the folder
+        assert await inbox_thread(client, "A file arrived") is None  # nothing changed, no Run
+        (stack.workspace / "dropbox" / "report.txt").write_text("quarterly numbers")
+
+        run = await eventually(lambda: inbox_thread(client, "A file arrived"), what="Watch Run")
+        view = await client.get_thread(run.thread.id)
+        first = view.messages[0].message
+        assert isinstance(first, UserMessage)
+        assert first.text.startswith("Say what arrived")
+        assert "report.txt" in first.text  # the Run is told what changed
+
+
+# -- 7 ---------------------------------------------------------------------------------------
+
+
+async def test_7_remember_stores_a_fact_a_new_thread_uses(stack: Stack) -> None:
+    stack.write_script(
+        [
+            {
+                "user": "favourite colour",
+                "system": "favourite colour is teal",
+                "reply": "Your favourite colour is teal.",
+            },
+            {"user": "favourite colour", "reply": "I do not know."},
+        ]
+    )
+
+    before = stack.cli("send", "what is my favourite colour?")
+    assert before.stdout.strip() == "I do not know."
+
+    remembered = stack.cli("send", "/remember my favourite colour is teal")
+    assert remembered.returncode == 0
+    assert "teal" in (stack.memory / "index.md").read_text()  # a plain file on the Mac
+
+    after = stack.cli("send", "what is my favourite colour?")  # a new Thread
+    assert after.stdout.strip() == "Your favourite colour is teal."
+    assert after.stderr != before.stderr  # not the same Thread
+
+
+# -- 8 ---------------------------------------------------------------------------------------
+
+
+async def test_8_restarting_the_agent_mid_run_resumes_it_with_a_notification(
+    stack: Stack,
+) -> None:
+    await _interrupted_run_resumes(stack, stack.restart)
+
+
+async def test_8_an_agent_killed_mid_run_resumes_it_too(stack: Stack) -> None:
+    await _interrupted_run_resumes(stack, stack.kill)
+
+
+async def _interrupted_run_resumes(stack: Stack, interrupt: Callable[[], None]) -> None:
+    stack.write_permissions("- tool: bash\n  pattern: sleep 20\n")
+    stack.write_script(
+        [
+            {
+                "user": "slow thing",
+                "after": 0,
+                "call": {"name": "bash", "arguments": {"command": "sleep 20"}},
+            },
+            {"user": "slow thing", "after": 1, "reply": "The slow thing is done."},
+        ]
+    )
+    async with stack.client() as client:
+        thread_id = (await client.send_message("do the slow thing")).thread_id
+        await eventually(
+            lambda: stack.exec("sh", "-c", "grep -l '^sleep$' /proc/[0-9]*/comm || true").strip(),
+            what="the command to be running",
+        )
+
+        await asyncio.to_thread(interrupt)
+
+        async with client.events(replay=True) as events:
+            resumed = await _next_event(events, lambda e: e.type == "message.out")
+        assert (resumed.thread_id, resumed.data["kind"]) == (thread_id, "resumed")
+        await eventually(
+            lambda: _answered(client, thread_id, "The slow thing is done."),
+            what="the Run to finish",
+        )
+
+
+async def _next_event(events: object, wanted: Callable[[Event], bool]) -> Event:
+    async def find() -> Event:
+        async for event in events:  # type: ignore[attr-defined]
+            if wanted(event):
+                return event  # type: ignore[no-any-return]
+        raise AssertionError("event stream ended")
+
+    return await asyncio.wait_for(find(), 30)
+
+
+async def test_8_work_that_fails_three_times_lands_as_a_failed_thread(stack: Stack) -> None:
+    stack.write_script([{"user": "doomed", "fail": "model unavailable"}])
+
+    async with stack.client() as client:
+        async with client.events() as events:
+            thread_id = (await client.send_message("this is doomed")).thread_id
+            failed = await asyncio.wait_for(_failure_notice(events), 120)
+        assert (failed.thread_id, failed.data["attempts"]) == (thread_id, 3)
+        summary = next(s for s in await client.list_threads() if s.thread.id == thread_id)
+        assert summary.thread.failed
+        assert summary.unread
+
+        # fixed upstream: /retry runs the same message again
+        stack.write_script([{"user": "doomed", "reply": "Recovered."}])
+        retried = stack.cli("send", "/retry", "--thread", thread_id)
+        assert retried.returncode == 0
+        await eventually(lambda: _answered(client, thread_id, "Recovered."), what="the retry")
+        assert not (await client.get_thread(thread_id)).thread.failed
+
+
+async def _failure_notice(events: object) -> Event:
+    async for event in events:  # type: ignore[attr-defined]
+        if event.type == "message.out" and event.data["kind"] == "failed":
+            return event  # type: ignore[no-any-return]
+    raise AssertionError("event stream ended")
+
+
+def _unused() -> None:
+    _ = (json, ToolResultMessage)

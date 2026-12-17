@@ -11,12 +11,14 @@ from pukumahi.config import AgentConfigFile, ConfigError, Settings
 from pukumahi.data.sqlite import SqliteStorage
 from pukumahi.harness.clock import SystemClock
 from pukumahi.harness.provider import Provider
-from pukumahi.harness.providers.fake import ScriptedProvider, echo
+from pukumahi.harness.providers.fake import RuleProvider, ScriptedProvider, echo
 from pukumahi.harness.providers.openrouter import OpenRouterProvider
 
 
 def make_provider(settings: Settings) -> Provider:
     if settings.provider == "fake":
+        if settings.fake_script is not None:
+            return RuleProvider(settings.fake_script)
         return ScriptedProvider(fallback=echo)
     if settings.provider == "openrouter":
         if not settings.openrouter_api_key:

@@ -120,6 +120,7 @@ class Settings:
     host: str
     port: int
     provider: str  # "openrouter" or "fake"
+    fake_script: Path | None  # fake provider only: a rule script (RuleProvider), else it echoes
     openrouter_api_key: str | None
     agent_config_path: Path  # agent.yaml: name, system prompt, model (live-reloaded)
     timezone: ZoneInfo  # the local time zone Schedules are read in
@@ -135,6 +136,7 @@ class Settings:
             host=e.get("PUKUMAHI_HOST", "127.0.0.1"),
             port=int(e.get("PUKUMAHI_PORT", "8765")),
             provider=e.get("PUKUMAHI_PROVIDER", "openrouter"),
+            fake_script=Path(e["PUKUMAHI_FAKE_SCRIPT"]) if e.get("PUKUMAHI_FAKE_SCRIPT") else None,
             openrouter_api_key=e.get("OPENROUTER_API_KEY"),
             agent_config_path=Path(e.get("PUKUMAHI_AGENT_CONFIG", "agent.yaml")).expanduser(),
             timezone=local_timezone(e),

@@ -1,0 +1,7 @@
+# End-to-end overrides (see e2e/stack.py): the production image with a stand-in `gh` mounted
+# over the real one, so runs use no network. Everything else is compose.yaml as shipped.
+services:
+  agent:
+    image: pukumahi-e2e:latest
+    volumes:
+      - ./e2e/fake-gh:/usr/local/bin/gh:ro

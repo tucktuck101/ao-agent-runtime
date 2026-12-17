@@ -4,10 +4,11 @@ FROM python:3.12-slim
 
 COPY --from=ghcr.io/astral-sh/uv:0.12 /uv /usr/local/bin/uv
 
-# What Tools need (the bash Tool runs here): git and curl for the GitHub scenario; tzdata so
-# schedules can use the Mac's zone (TZ). Add more here as Tools require them.
+# What Tools need (the bash Tool runs here): git, curl and gh for the GitHub scenario (gh reads
+# GITHUB_TOKEN or GH_TOKEN from the env file); tzdata so schedules can use the Mac's zone (TZ).
+# Add more here as Tools require them.
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates curl git tzdata \
+    && apt-get install -y --no-install-recommends ca-certificates curl gh git tzdata \
     && rm -rf /var/lib/apt/lists/*
 
 ENV UV_COMPILE_BYTECODE=1 \

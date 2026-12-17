@@ -6,12 +6,22 @@ Used by every test, and by the container smoke test (`PUKUMAHI_PROVIDER=fake`).
 from __future__ import annotations
 
 import asyncio
+import json
 import re
+import uuid
 from collections import deque
 from collections.abc import AsyncIterator, Callable, Iterable
 from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
 
-from pukumahi.harness.messages import AssistantMessage, TextBlock, ToolCall, UserMessage
+from pukumahi.harness.messages import (
+    AssistantMessage,
+    TextBlock,
+    ToolCall,
+    ToolResultMessage,
+    UserMessage,
+)
 from pukumahi.harness.provider import Context, Done, ProviderEvent, TextDelta
 
 
@@ -119,3 +129,62 @@ class ScriptedProvider:
         if self._fallback is not None:
             return self._fallback
         raise ScriptExhausted(f"no scripted step left for model call #{len(self.calls)}")
+
+
+class RuleProvider:
+    """A provider scripted by a JSON file of rules, for end-to-end runs where the Agent is a
+    separate process (the container: `PUKUMAHI_FAKE_SCRIPT`). The file is reread on every
+    call, so it can change while the Agent runs; a missing file means no rules.
+
+    The file is a list; the first rule whose conditions all hold decides the model's answer,
+    and a call no rule matches gets the `echo` reply. Conditions (all optional):
+      - `user`: regex searched in the latest message from the person;
+      - `system`: regex searched in the system prompt (e.g. to see what Memory told the model);
+      - `after`: how many Tool results follow that message (default: any).
+    Answer (one of): `reply` (text), `call` (`{"name", "arguments"}`, with optional `text`
+    before it) or `fail` (a model error). `{result}` in a text stands for the latest Tool result.
+    """
+
+    def __init__(self, script: Path) -> None:
+        self._script = script
+
+    async def stream(self, model: str, context: Context) -> AsyncIterator[ProviderEvent]:
+        try:
+            step = self._answer(context)
+        except (OSError, ValueError, KeyError, TypeError) as e:
+            step = Fail(f"{self._script}: unusable script: {e}")
+        async for event in ScriptedProvider([step]).stream(model, context):
+            yield event
+
+    def _answer(self, context: Context) -> Step:
+        try:
+            rules: list[dict[str, Any]] = json.loads(self._script.read_text())
+        except FileNotFoundError:
+            return echo
+        after = 0
+        user = ""
+        result = ""
+        for message in reversed(context.messages):
+            if isinstance(message, UserMessage):
+                user = message.text
+                break
+            if isinstance(message, ToolResultMessage):
+                after += 1
+                result = result or message.text
+        for rule in rules:
+            if "user" in rule and not re.search(rule["user"], user):
+                continue
+            if "system" in rule and not re.search(rule["system"], context.system_prompt):
+                continue
+            if "after" in rule and rule["after"] != after:
+                continue
+            if "fail" in rule:
+                return Fail(rule["fail"])
+            if "call" in rule:
+                call = rule["call"]
+                text = rule.get("text", "").replace("{result}", result)
+                return CallTool(
+                    call["name"], call["arguments"], id=f"call_{uuid.uuid4().hex[:8]}", text=text
+                )
+            return str(rule["reply"]).replace("{result}", result)
+        return echo

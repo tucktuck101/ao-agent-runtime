@@ -1,0 +1,18 @@
+#!/bin/sh
+# Stand-in for the GitHub CLI in end-to-end runs: no network, canned answers. It is mounted over
+# /usr/local/bin/gh by e2e/compose.e2e.yaml; the image itself ships the real gh.
+token="${GH_TOKEN:-${GITHUB_TOKEN:-}}"
+if [ -z "$token" ]; then
+    echo "gh: no GITHUB_TOKEN or GH_TOKEN in the environment" >&2
+    exit 4
+fi
+echo "gh $*" >> /workspace/gh-calls.log
+case "$1 $2" in
+    "issue list")
+        printf '3\tOPEN\tSecond sample issue\n1\tOPEN\tFirst sample issue\n'
+        ;;
+    *)
+        echo "fake gh: unsupported: $*" >&2
+        exit 1
+        ;;
+esac

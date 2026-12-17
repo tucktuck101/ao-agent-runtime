@@ -17,6 +17,7 @@ from dataclasses import dataclass
 from pukumahi.client import AgentClient
 from pukumahi.data.memory import MemoryView
 from pukumahi.tasks import format_task, parse_duration
+from pukumahi.wire import retry_queued_text
 
 
 class SlashError(Exception):
@@ -66,6 +67,10 @@ async def _remember(client: AgentClient, fact: str) -> str:
 
 async def _forget(client: AgentClient, fact: str) -> str:
     return await client.forget(fact)
+
+
+async def _retry(client: AgentClient, thread_id: str) -> str:
+    return retry_queued_text((await client.retry_thread(thread_id)).thread_id)
 
 
 async def _memory(client: AgentClient, _: str) -> str:
@@ -158,4 +163,5 @@ COMMANDS: dict[str, SlashSpec] = {
     "remember": SlashSpec("/remember <fact>", True, _remember),
     "forget": SlashSpec("/forget <fact>", True, _forget),
     "memory": SlashSpec("/memory", False, _memory),
+    "retry": SlashSpec("/retry <thread>", True, _retry),
 }

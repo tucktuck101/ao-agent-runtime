@@ -307,6 +307,8 @@ class Agent:
         """Allow a call a Permission covers; otherwise park it on an Approval (asking once
         per call: after a restart or a resume the same Approval is found again)."""
         asked = await self.storage.find_tool_approval(item.thread_id, item.message_id, call.id)
+        if asked is not None and not _is_about(asked, call):
+            asked = None  # the id is the model's to choose; an Approval covers its own call only
         if asked is not None:
             if asked.state == "pending":
                 return Park(asked.id)
@@ -606,6 +608,11 @@ class Agent:
         now = self.scheduler.now_local()
         zone = self.scheduler.zone_name
         return f"# Time\nThe current local time is {now:%A %Y-%m-%d %H:%M} ({zone})."
+
+
+def _is_about(approval: Approval, call: ToolCall) -> bool:
+    subject = approval.subject
+    return subject["tool"] == call.name and subject["arguments"] == call.arguments
 
 
 def _final_reply_after(history: list[StoredMessage], message_id: int) -> StoredMessage | None:

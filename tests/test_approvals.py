@@ -252,6 +252,39 @@ async def test_an_approval_can_be_answered_only_once(harness: AgentHarness) -> N
     assert [r.text for r in await tool_results(harness, sent.thread_id)] == ["hi\n"]
 
 
+@pytest.mark.parametrize("reused_id", ["x", ""])
+async def test_an_approval_covers_only_the_call_it_was_asked_about(
+    harness: AgentHarness, reused_id: str
+) -> None:
+    """A model (or a provider that sends no ids) may repeat a call id; that must not let one
+    approval cover a different call."""
+    harness.provider.add(
+        CallTool("bash", {"command": "echo one"}, id=reused_id),
+        CallTool("bash", {"command": "rm -rf precious"}, id=reused_id),
+        "done",
+    )
+    async with harness.client.send_and_stream("go") as reply:
+        first = await next_approval(harness)
+        await harness.client.answer_approval(first.id, "once")
+
+        second = await next_approval(harness)
+        assert second.id != first.id
+        assert second.subject["arguments"] == {"command": "rm -rf precious"}
+        thread_id = reply.sent.thread_id
+        assert [r.text for r in await tool_results(harness, thread_id)] == ["one\n"]
+        await harness.client.answer_approval(second.id, "deny")
+        assert (await reply.result()).error is not None
+
+    view = await harness.client.get_thread(thread_id)
+    call_ids = [
+        call.id
+        for stored in view.messages
+        if isinstance(stored.message, AssistantMessage)
+        for call in stored.message.tool_calls
+    ]
+    assert len(call_ids) == 2 and len(set(call_ids)) == 2 and "" not in call_ids
+
+
 async def test_a_thread_waiting_for_an_approval_does_not_take_new_messages(
     harness: AgentHarness,
 ) -> None:

@@ -16,10 +16,11 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Protocol
 
 from pukumahi.harness.messages import (
+    AssistantBlock,
     AssistantMessage,
     Message,
     ToolCall,
@@ -95,7 +96,9 @@ async def run_agent_loop(
                 raise RunEnded(decision.reason)
         choice = settings()
         context = Context(choice.system_prompt, tuple(messages), tools.specs())
-        reply = await _call_model(provider, choice.model, context, observer)
+        reply = _with_unique_call_ids(
+            await _call_model(provider, choice.model, context, observer), messages
+        )
         await observer.message(reply)
         messages.append(reply)
         calls = reply.tool_calls
@@ -117,6 +120,28 @@ async def _call_model(
     if final.stop_reason == "error":
         raise ModelError(final.error or "model call failed")
     return final
+
+
+def _with_unique_call_ids(reply: AssistantMessage, history: Sequence[Message]) -> AssistantMessage:
+    """Give every Tool call an id no earlier call in the transcript (or earlier in this reply)
+    has. A model or provider may send none or repeat one; results, Approvals and resuming all
+    identify a call by its id, so a repeated id would let one stand in for another."""
+    used = {c.id for m in history if isinstance(m, AssistantMessage) for c in m.tool_calls}
+    content: list[AssistantBlock] = []
+    for block in reply.content:
+        if isinstance(block, ToolCall):
+            if not block.id or block.id in used:
+                block = replace(block, id=_fresh_id(used))
+            used.add(block.id)
+        content.append(block)
+    return replace(reply, content=tuple(content))
+
+
+def _fresh_id(used: set[str]) -> str:
+    number = len(used) + 1
+    while f"call_{number}" in used:
+        number += 1
+    return f"call_{number}"
 
 
 def _unanswered_calls(messages: Sequence[Message]) -> tuple[ToolCall, ...]:

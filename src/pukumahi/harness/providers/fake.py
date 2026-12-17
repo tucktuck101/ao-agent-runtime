@@ -42,8 +42,8 @@ class Fail:
 
 @dataclass
 class CallTool:
-    """Ask for a Tool call, optionally preceded by `text`. Without an `id`, one is made up
-    that is unique within the script."""
+    """Ask for a Tool call, optionally preceded by `text`. With no `id` (None), one is made up
+    that is unique within the script; any other value, even "", is sent as given."""
 
     name: str
     arguments: dict[str, object]
@@ -98,7 +98,7 @@ class ScriptedProvider:
             return
         if isinstance(step, CallTool):
             call = ToolCall(
-                id=step.id or f"call_{len(self.calls)}",
+                id=step.id if step.id is not None else f"call_{len(self.calls)}",
                 name=step.name,
                 arguments=dict(step.arguments),
             )

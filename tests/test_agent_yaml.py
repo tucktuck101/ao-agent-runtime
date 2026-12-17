@@ -9,7 +9,7 @@ from pathlib import Path
 import pytest
 
 from pukumahi.config import AgentConfig, AgentConfigFile, ConfigError, Settings
-from tests.support import AgentHarness
+from tests.support import AgentHarness, configured_prompt
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
@@ -19,7 +19,7 @@ async def ask(harness: AgentHarness, text: str = "hi") -> tuple[str, str]:
     harness.provider.add("ok")
     await harness.client.send(text)
     model, context = harness.provider.calls[-1]
-    return model, context.system_prompt
+    return model, configured_prompt(context.system_prompt)
 
 
 async def test_editing_the_system_prompt_changes_the_next_model_call(
@@ -46,7 +46,7 @@ async def test_edit_applies_to_a_thread_already_in_progress(harness: AgentHarnes
     harness.write_agent_yaml(system_prompt="Now terse.")
     await harness.client.send("again", first.thread_id)
 
-    prompts = [context.system_prompt for _, context in harness.provider.calls]
+    prompts = [configured_prompt(context.system_prompt) for _, context in harness.provider.calls]
     assert prompts == ["You are a test agent.", "Now terse."]
 
 

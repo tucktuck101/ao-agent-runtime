@@ -2,6 +2,9 @@
 
     POST /messages        {"thread_id": str | null, "text": str} -> SentMessage
     GET  /threads/{id}    -> ThreadView
+    GET  /memory          -> {"index": str, "topics": {name: str}}
+    POST /memory/remember {"fact": str, "topic": str | null} -> {"text": str}
+    POST /memory/forget   {"fact": str} -> {"text": str}
     GET  /threads         -> {"threads": [ThreadSummary]}   (the Inbox)
     POST /threads/{id}/read                                  mark the Thread read
     POST /threads/{id}/retry -> SentMessage   run a failed Thread's work again (409 if the
@@ -23,9 +26,10 @@ from typing import Any
 from aiohttp import web
 
 from pukumahi.agent import Agent
+from pukumahi.data.memory import MemoryRejected
 from pukumahi.data.storage import ThreadNotFailed, ThreadNotFound
 from pukumahi.events import HELLO, MESSAGE_OUT, Event
-from pukumahi.wire import SentMessage, out_message_event, summary_to_dict
+from pukumahi.wire import SentMessage, memory_to_dict, out_message_event, summary_to_dict
 
 AGENT = web.AppKey("agent", Agent)
 
@@ -40,6 +44,9 @@ def build_app(agent: Agent) -> web.Application:
     app.router.add_post("/threads/{thread_id}/retry", retry_thread)
     app.router.add_post("/messages-out/ack", ack_messages_out)
     app.router.add_get("/events", get_events)
+    app.router.add_get("/memory", get_memory)
+    app.router.add_post("/memory/remember", post_remember)
+    app.router.add_post("/memory/forget", post_forget)
     return app
 
 
@@ -106,6 +113,47 @@ async def ack_messages_out(request: web.Request) -> web.Response:
         return _error(400, 'body must be {"ids": [integer]}')
     await request.app[AGENT].acknowledge(ids)
     return web.json_response({})
+
+
+async def get_memory(request: web.Request) -> web.Response:
+    return web.json_response(memory_to_dict(await request.app[AGENT].read_memory()))
+
+
+async def _memory_body(request: web.Request, *, topic: bool) -> tuple[str, str | None]:
+    """The `fact` (and optional `topic`) of a Memory request; ValueError if malformed."""
+    try:
+        body = await request.json()
+        fact = body["fact"]
+        topic_name = body.get("topic") if topic else None
+    except (ValueError, KeyError, TypeError, AttributeError):
+        raise ValueError from None
+    if not isinstance(fact, str) or not (topic_name is None or isinstance(topic_name, str)):
+        raise ValueError
+    return fact, topic_name
+
+
+async def post_remember(request: web.Request) -> web.Response:
+    try:
+        fact, topic = await _memory_body(request, topic=True)
+    except ValueError:
+        return _error(400, 'body must be {"fact": string, "topic": string | null}')
+    try:
+        text = await request.app[AGENT].remember(fact, topic)
+    except MemoryRejected as exc:
+        return _error(400, str(exc))
+    return web.json_response({"text": text})
+
+
+async def post_forget(request: web.Request) -> web.Response:
+    try:
+        fact, _ = await _memory_body(request, topic=False)
+    except ValueError:
+        return _error(400, 'body must be {"fact": string}')
+    try:
+        text = await request.app[AGENT].forget(fact)
+    except MemoryRejected as exc:
+        return _error(400, str(exc))
+    return web.json_response({"text": text})
 
 
 async def get_events(request: web.Request) -> web.StreamResponse:

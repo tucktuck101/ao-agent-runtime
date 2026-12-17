@@ -191,18 +191,36 @@ async def test_slash_retry_in_the_cli_runs_the_failed_thread_again(harness: Agen
     thread_id = await failed_thread(harness)
     harness.provider.add("all fixed")
 
-    result = await harness.cli("send", "/retry", "--thread", thread_id)
+    result = await harness.cli("send", f"/retry {thread_id}")
 
     assert result.code == 0
-    assert result.stdout == "all fixed\n"
+    assert result.stdout == f"Thread {thread_id} is queued to run again.\n"
+
+    async def answered() -> bool:
+        view = await harness.client.get_thread(thread_id)
+        return assistant_texts([m.message for m in view.messages]) == ["all fixed"]
+
+    await eventually(answered)
     assert not (await harness.client.get_thread(thread_id)).thread.failed
 
 
 async def test_slash_retry_needs_a_thread(harness: AgentHarness) -> None:
     result = await harness.cli("send", "/retry")
 
+    assert result.code == 2
+    assert "usage: /retry <thread>" in result.stderr
+
+
+async def test_slash_retry_of_a_thread_that_has_not_failed_is_refused(
+    harness: AgentHarness,
+) -> None:
+    harness.provider.add("fine")
+    ok = await harness.client.send("hi")
+
+    result = await harness.cli("send", f"/retry {ok.thread_id}")
+
     assert result.code == 1
-    assert "--thread" in result.stderr
+    assert "has not failed" in result.stderr
 
 
 async def test_asking_the_agent_in_plain_language_retries_the_failed_thread(

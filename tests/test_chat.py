@@ -8,7 +8,7 @@ from pukumahi.client import AgentError
 from pukumahi.harness.messages import AssistantMessage, UserMessage
 from pukumahi.harness.provider import Context
 from pukumahi.harness.providers.fake import Fail, Reply
-from tests.support import AgentHarness
+from tests.support import AgentHarness, configured_prompt
 
 
 def count_user_messages(context: Context) -> str:
@@ -36,7 +36,7 @@ async def test_model_is_called_with_the_configured_prompt_and_model(
 
     [(model, context)] = harness.provider.calls
     assert model == "m1"
-    assert context.system_prompt == "You are a test agent."
+    assert configured_prompt(context.system_prompt) == "You are a test agent."
 
 
 async def test_second_send_to_the_same_thread_sees_earlier_messages(

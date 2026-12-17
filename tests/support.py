@@ -38,6 +38,7 @@ class AgentHarness:
     def __init__(self, root: Path) -> None:
         self.db_path = root / "data" / "pukumahi.db"
         self.workspace = root / "workspace"
+        self.memory_dir = root / "memory"
         self.provider = ScriptedProvider()
         self.clock = ManualClock()
         self.agent_yaml = root / "agent.yaml"
@@ -70,6 +71,7 @@ class AgentHarness:
             provider=self.provider,
             clock=self.clock,
             workspace=self.workspace,
+            memory_dir=self.memory_dir,
             config=AgentConfigFile.load(self.agent_yaml),
             port=self._port,
         )
@@ -138,6 +140,12 @@ async def take(
         return taken
 
     return await asyncio.wait_for(collect(), within)
+
+
+def configured_prompt(system_prompt: str) -> str:
+    """The `agent.yaml` part of a system prompt the model received (the Agent appends its
+    Memory section after it)."""
+    return system_prompt.split("\n\n# Memory\n", 1)[0]
 
 
 async def eventually(condition: Callable[[], bool | Awaitable[bool]], *, within: float = 5) -> None:

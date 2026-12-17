@@ -12,6 +12,7 @@ from typing import Any
 
 from pukumahi.client import AgentClient, AgentError
 from pukumahi.events import REPLY_DELTA, REPLY_FAILED, TOOL_FINISHED, TOOL_STARTED
+from pukumahi.slash import SlashCommand, SlashError, parse_slash, run_slash
 
 DEFAULT_URL = "http://127.0.0.1:8765"
 
@@ -27,11 +28,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         help=f"Agent address (default: $PUKUMAHI_URL or {DEFAULT_URL})",
     )
     commands = parser.add_subparsers(dest="command", metavar="command")
-    send = commands.add_parser("send", help="send a message and print the reply")
-    send.add_argument("text", help="the message, or a slash command (/retry)")
-    send.add_argument(
-        "--thread", "-t", help="continue this Thread instead of starting one (/retry: the one)"
+    send = commands.add_parser(
+        "send",
+        help="send a message and print the reply",
+        description="Send a message and print the reply. A message that is a Slash command "
+        "(/remember <fact>, /forget <fact>, /memory, /retry <thread>) runs that command instead.",
     )
+    send.add_argument("text", help="the message or Slash command")
+    send.add_argument("--thread", "-t", help="continue this Thread instead of starting one")
     send.add_argument(
         "--no-wait", action="store_true", help="print the Thread ID and return without the reply"
     )
@@ -41,32 +45,31 @@ def main(argv: Sequence[str] | None = None) -> int:
 
         return run(args.url)
     try:
+        command = parse_slash(args.text)
+        if command is not None:
+            return asyncio.run(_slash(args.url, command))
         return asyncio.run(_send(args.url, args.text, args.thread, args.no_wait))
+    except SlashError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
     except AgentError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
 
 
+async def _slash(url: str, command: SlashCommand) -> int:
+    async with AgentClient(url) as client:
+        print(await run_slash(client, command))
+    return 0
+
+
 async def _send(url: str, text: str, thread_id: str | None, no_wait: bool) -> int:
-    retry = text.strip() == "/retry"
-    if retry and thread_id is None:
-        print("error: /retry needs the failed Thread: use --thread ID", file=sys.stderr)
-        return 1
     async with AgentClient(url) as client:
         if no_wait:
-            if retry:
-                assert thread_id is not None
-                sent = await client.retry_thread(thread_id)
-            else:
-                sent = await client.send_message(text, thread_id)
+            sent = await client.send_message(text, thread_id)
             print(sent.thread_id)
             return 0
-        replying = (
-            client.retry_and_stream(thread_id)
-            if retry and thread_id is not None
-            else client.send_and_stream(text, thread_id)
-        )
-        async with replying as reply:
+        async with client.send_and_stream(text, thread_id) as reply:
             print(f"thread: {reply.sent.thread_id}", file=sys.stderr)
             at_line_start = True
 

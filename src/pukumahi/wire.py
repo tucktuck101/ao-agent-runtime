@@ -137,6 +137,8 @@ def task_to_dict(task: Task) -> dict[str, Any]:
         "created_at": task.created_at.isoformat(),
         "last_run_at": task.last_run_at.isoformat() if task.last_run_at else None,
         "run_count": task.run_count,
+        "ask_before_run": task.ask_before_run,
+        "skip_if_pending": task.skip_if_pending,
     }
 
 
@@ -156,6 +158,8 @@ def task_from_dict(raw: dict[str, Any]) -> Task:
         created_at=created_at,
         last_run_at=moment("last_run_at"),
         run_count=raw["run_count"],
+        ask_before_run=raw["ask_before_run"],
+        skip_if_pending=raw["skip_if_pending"],
     )
 
 

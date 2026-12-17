@@ -39,7 +39,14 @@ from pukumahi.data.storage import (
     WorkItem,
     WorkKind,
 )
-from pukumahi.harness.messages import Message, UserMessage, message_from_dict, message_to_dict
+from pukumahi.harness.messages import (
+    AssistantMessage,
+    Message,
+    TextBlock,
+    UserMessage,
+    message_from_dict,
+    message_to_dict,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -158,6 +165,11 @@ MIGRATIONS: list[str] = [
     """,
     # Watches (#10): what the last poll saw, as JSON ('{}' until the baseline is taken).
     "ALTER TABLE tasks ADD COLUMN state TEXT NOT NULL DEFAULT '{}';",
+    # Ask before each Run (#11).
+    """
+    ALTER TABLE tasks ADD COLUMN ask_before_run INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE tasks ADD COLUMN skip_if_pending INTEGER NOT NULL DEFAULT 0;
+    """,
 ]
 
 # 1 when the Thread's latest work is in the dead letter. `{t}` is the threads table alias.
@@ -335,16 +347,37 @@ class SqliteStorage:
         trigger: dict[str, Any],
         next_due_at: datetime,
         now: datetime,
+        *,
+        ask_before_run: bool = False,
+        skip_if_pending: bool = False,
     ) -> Task:
         def op(conn: sqlite3.Connection) -> Task:
             cursor = conn.execute(
-                "INSERT INTO tasks (kind, prompt, status, trigger, next_due_at, created_at)"
-                " VALUES (?, ?, 'active', ?, ?, ?)",
-                (kind, prompt, json.dumps(trigger), _ts(next_due_at), _ts(now)),
+                "INSERT INTO tasks (kind, prompt, status, trigger, next_due_at, created_at,"
+                " ask_before_run, skip_if_pending) VALUES (?, ?, 'active', ?, ?, ?, ?, ?)",
+                (
+                    kind,
+                    prompt,
+                    json.dumps(trigger),
+                    _ts(next_due_at),
+                    _ts(now),
+                    ask_before_run,
+                    skip_if_pending,
+                ),
             )
             assert cursor.lastrowid is not None
             return Task(
-                cursor.lastrowid, kind, prompt, "active", trigger, next_due_at, now, None, 0
+                cursor.lastrowid,
+                kind,
+                prompt,
+                "active",
+                trigger,
+                next_due_at,
+                now,
+                None,
+                0,
+                ask_before_run=ask_before_run,
+                skip_if_pending=skip_if_pending,
             )
 
         return await self._run(op)
@@ -361,26 +394,7 @@ class SqliteStorage:
         now: datetime,
     ) -> Approval:
         def op(conn: sqlite3.Connection) -> Approval:
-            if conn.execute("SELECT 1 FROM threads WHERE id = ?", (thread_id,)).fetchone() is None:
-                raise ThreadNotFound(thread_id)
-            cursor = conn.execute(
-                "INSERT INTO approvals (thread_id, kind, state, message_id, call_id, subject,"
-                " created_at) VALUES (?, ?, 'pending', ?, ?, ?, ?)",
-                (thread_id, kind, message_id, call_id, json.dumps(subject), _ts(now)),
-            )
-            assert cursor.lastrowid is not None
-            return Approval(
-                id=cursor.lastrowid,
-                thread_id=thread_id,
-                kind=kind,
-                state="pending",
-                answer=None,
-                message_id=message_id,
-                call_id=call_id,
-                subject=subject,
-                created_at=now,
-                answered_at=None,
-            )
+            return _insert_approval(conn, thread_id, kind, message_id, call_id, subject, now)
 
         return await self._run(op)
 
@@ -443,6 +457,7 @@ class SqliteStorage:
         *,
         state: dict[str, Any] | None = None,
         prompt: str | None = None,
+        replace_note: str = "",
     ) -> Firing | None:
         def op(conn: sqlite3.Connection) -> Firing | None:
             with _transaction(conn):
@@ -453,26 +468,46 @@ class SqliteStorage:
                     or (current.next_due_at != task.next_due_at)
                 ):
                     return None
+                waiting = _pending_run_approvals(conn, task.id) if current.ask_before_run else []
+                if waiting and current.skip_if_pending:
+                    _move_task_on(conn, task, None, next_due_at, state)
+                    return None
+                dropped = []
+                for old in waiting:
+                    dropped.append(_drop_approval(conn, old.id, now))
+                    note = AssistantMessage((TextBlock(replace_note),))
+                    _insert_message(conn, old.thread_id, note, now)
                 thread_id = _insert_thread(conn, now)
                 stored = _insert_message(conn, thread_id, UserMessage(prompt or task.prompt), now)
-                _insert_work(conn, "run", thread_id, stored.id, now)
+                approval = None
+                if current.ask_before_run:
+                    subject = {"summary": f"run task #{task.id}: {task.prompt}", "task_id": task.id}
+                    approval = _insert_approval(
+                        conn, thread_id, "run", stored.id, None, subject, now
+                    )
+                else:
+                    _insert_work(conn, "run", thread_id, stored.id, now)
                 run_id = conn.execute(
                     "INSERT INTO runs (task_id, thread_id, fired_at) VALUES (?, ?, ?)",
                     (task.id, thread_id, _ts(now)),
                 ).lastrowid
                 assert run_id is not None
-                conn.execute(
-                    "UPDATE tasks SET status = ?, next_due_at = ?, last_run_at = ?,"
-                    " run_count = run_count + 1, state = COALESCE(?, state) WHERE id = ?",
-                    (
-                        "active" if next_due_at else "done",
-                        _ts(next_due_at) if next_due_at else None,
-                        _ts(now),
-                        json.dumps(state) if state is not None else None,
-                        task.id,
-                    ),
-                )
-                return Firing(run_id, task.id, thread_id)
+                _move_task_on(conn, task, now, next_due_at, state)
+                return Firing(run_id, task.id, thread_id, approval, tuple(dropped))
+
+        return await self._run(op)
+
+    async def enqueue_run(self, thread_id: str, message_id: int, now: datetime) -> bool:
+        def op(conn: sqlite3.Connection) -> bool:
+            with _transaction(conn):
+                queued = conn.execute(
+                    "SELECT 1 FROM work_in WHERE kind = 'run' AND thread_id = ? AND message_id = ?",
+                    (thread_id, message_id),
+                ).fetchone()
+                if queued is not None:
+                    return False
+                _insert_work(conn, "run", thread_id, message_id, now)
+                return True
 
         return await self._run(op)
 
@@ -535,12 +570,7 @@ class SqliteStorage:
     async def drop_approval(self, approval_id: int, now: datetime) -> Approval:
         def op(conn: sqlite3.Connection) -> Approval:
             with _transaction(conn):
-                approval = _pending_approval(conn, approval_id)
-                conn.execute(
-                    "UPDATE approvals SET state = 'dropped', answered_at = ? WHERE id = ?",
-                    (_ts(now), approval_id),
-                )
-                return replace(approval, state="dropped", answered_at=now)
+                return _drop_approval(conn, approval_id, now)
 
         return await self._run(op)
 
@@ -723,8 +753,82 @@ def _insert_work(
 
 
 _TASK_COLUMNS = (
-    "id, kind, prompt, status, trigger, next_due_at, created_at, last_run_at, run_count, state"
+    "id, kind, prompt, status, trigger, next_due_at, created_at, last_run_at, run_count, state,"
+    " ask_before_run, skip_if_pending"
 )
+
+
+def _move_task_on(
+    conn: sqlite3.Connection,
+    task: Task,
+    ran_at: datetime | None,
+    next_due_at: datetime | None,
+    state: dict[str, Any] | None,
+) -> None:
+    """A firing is over: the Task is next due at `next_due_at` (None: done). `ran_at` is when a
+    Run started; None for a firing that was skipped."""
+    conn.execute(
+        "UPDATE tasks SET status = ?, next_due_at = ?, state = COALESCE(?, state),"
+        " last_run_at = COALESCE(?, last_run_at), run_count = run_count + ? WHERE id = ?",
+        (
+            "active" if next_due_at else "done",
+            _ts(next_due_at) if next_due_at else None,
+            json.dumps(state) if state is not None else None,
+            _ts(ran_at) if ran_at else None,
+            1 if ran_at else 0,
+            task.id,
+        ),
+    )
+
+
+def _pending_run_approvals(conn: sqlite3.Connection, task_id: int) -> list[Approval]:
+    """The Task's Runs that are waiting for the person to approve their start, oldest first."""
+    rows = conn.execute(
+        _APPROVAL_COLUMNS + " WHERE kind = 'run' AND state = 'pending' AND thread_id IN"
+        " (SELECT thread_id FROM runs WHERE task_id = ?) ORDER BY id",
+        (task_id,),
+    ).fetchall()
+    return [_approval(r) for r in rows]
+
+
+def _insert_approval(
+    conn: sqlite3.Connection,
+    thread_id: str,
+    kind: str,
+    message_id: int,
+    call_id: str | None,
+    subject: dict[str, Any],
+    now: datetime,
+) -> Approval:
+    if conn.execute("SELECT 1 FROM threads WHERE id = ?", (thread_id,)).fetchone() is None:
+        raise ThreadNotFound(thread_id)
+    cursor = conn.execute(
+        "INSERT INTO approvals (thread_id, kind, state, message_id, call_id, subject,"
+        " created_at) VALUES (?, ?, 'pending', ?, ?, ?, ?)",
+        (thread_id, kind, message_id, call_id, json.dumps(subject), _ts(now)),
+    )
+    assert cursor.lastrowid is not None
+    return Approval(
+        id=cursor.lastrowid,
+        thread_id=thread_id,
+        kind=kind,
+        state="pending",
+        answer=None,
+        message_id=message_id,
+        call_id=call_id,
+        subject=subject,
+        created_at=now,
+        answered_at=None,
+    )
+
+
+def _drop_approval(conn: sqlite3.Connection, approval_id: int, now: datetime) -> Approval:
+    approval = _pending_approval(conn, approval_id)
+    conn.execute(
+        "UPDATE approvals SET state = 'dropped', answered_at = ? WHERE id = ?",
+        (_ts(now), approval_id),
+    )
+    return replace(approval, state="dropped", answered_at=now)
 
 
 def _get_task(conn: sqlite3.Connection, task_id: int) -> Task | None:
@@ -744,6 +848,8 @@ def _task(row: Any) -> Task:
         last_run_at=_dt(row[7]) if row[7] else None,
         run_count=row[8],
         state=json.loads(row[9]),
+        ask_before_run=bool(row[10]),
+        skip_if_pending=bool(row[11]),
     )
 
 

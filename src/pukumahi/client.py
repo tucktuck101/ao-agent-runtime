@@ -139,17 +139,40 @@ class AgentClient:
         body = await self._request("GET", "/tasks")
         return [task_from_dict(raw) for raw in body["tasks"]]
 
-    async def create_schedule(self, cron: str, prompt: str) -> Task:
+    async def create_schedule(
+        self, cron: str, prompt: str, *, ask_before_run: bool = False, skip_if_pending: bool = False
+    ) -> Task:
         """Create a Schedule from a five-field cron expression (read in the Agent's local
-        time zone)."""
-        body = {"kind": "schedule", "cron": cron, "prompt": prompt}
+        time zone). `ask_before_run`: every Run waits for the person's Approval; with
+        `skip_if_pending` an Approval still pending at the next firing is kept and that firing
+        skipped (otherwise it is dropped and replaced)."""
+        body = {
+            "kind": "schedule",
+            "cron": cron,
+            "prompt": prompt,
+            "ask_before_run": ask_before_run,
+            "skip_if_pending": skip_if_pending,
+        }
         return task_from_dict(await self._request("POST", "/tasks", body))
 
     async def create_timer(
-        self, prompt: str, *, in_seconds: float | None = None, at: str | None = None
+        self,
+        prompt: str,
+        *,
+        in_seconds: float | None = None,
+        at: str | None = None,
+        ask_before_run: bool = False,
+        skip_if_pending: bool = False,
     ) -> Task:
         """Create a Timer due in `in_seconds`, or at `at` (ISO date and time, local)."""
-        body = {"kind": "timer", "prompt": prompt, "in_seconds": in_seconds, "at": at}
+        body = {
+            "kind": "timer",
+            "prompt": prompt,
+            "in_seconds": in_seconds,
+            "at": at,
+            "ask_before_run": ask_before_run,
+            "skip_if_pending": skip_if_pending,
+        }
         return task_from_dict(await self._request("POST", "/tasks", body))
 
     async def create_watch(
@@ -159,6 +182,8 @@ class AgentClient:
         *,
         folder: str | None = None,
         url: str | None = None,
+        ask_before_run: bool = False,
+        skip_if_pending: bool = False,
     ) -> Task:
         """Create a Watch on a workspace `folder` or a `url`, polled every `interval_seconds`;
         a Run starts only when its content changes."""
@@ -168,6 +193,8 @@ class AgentClient:
             "interval_seconds": interval_seconds,
             "folder": folder,
             "url": url,
+            "ask_before_run": ask_before_run,
+            "skip_if_pending": skip_if_pending,
         }
         return task_from_dict(await self._request("POST", "/tasks", body))
 

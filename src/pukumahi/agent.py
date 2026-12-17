@@ -159,8 +159,8 @@ class Agent:
         # on an Approval. Tests may replace it.
         self.gate: Callable[[WorkItem, ToolCall, Tool], Awaitable[Decision]] = self.permission_gate
         # How a Run resumes after an Approval of this `kind` is answered (`tool` is built in).
-        # Later tickets add theirs (#11: `run`, an Approval asked before a Run starts).
-        self.approval_handlers: dict[str, ApprovalHandler] = {}
+        # `run`: the Approval a Task that asks first posts before each Run.
+        self.approval_handlers: dict[str, ApprovalHandler] = {"run": self._start_approved_run}
         self._answering = asyncio.Lock()
         self.events = EventBus()
         self._host = host
@@ -307,10 +307,15 @@ class Agent:
         approval = await self.storage.create_approval(
             thread_id, kind, message_id, call_id, subject, self.clock.now()
         )
-        self.events.publish(approval_event(APPROVAL_REQUESTED, approval))
-        summary = subject.get("summary", "")
-        await self.send_out(thread_id, "approval", {"approval_id": approval.id, "summary": summary})
+        await self._announce_approval(approval)
         return approval
+
+    async def _announce_approval(self, approval: Approval) -> None:
+        self.events.publish(approval_event(APPROVAL_REQUESTED, approval))
+        summary = approval.subject.get("summary", "")
+        await self.send_out(
+            approval.thread_id, "approval", {"approval_id": approval.id, "summary": summary}
+        )
 
     async def answer_approval(self, approval_id: int, answer: ApprovalAnswer) -> Approval:
         """The person's answer. `always` first adds the Permission to `permissions.yaml`. The
@@ -388,15 +393,31 @@ class Agent:
         """The active Tasks."""
         return await self.scheduler.list_tasks()
 
-    async def create_schedule(self, cron: str, prompt: str) -> Task:
-        """Raises `TaskError`."""
-        return await self.scheduler.create_schedule(cron, prompt)
-
-    async def create_timer(
-        self, prompt: str, *, in_seconds: float | None = None, at: str | None = None
+    async def create_schedule(
+        self, cron: str, prompt: str, *, ask_before_run: bool = False, skip_if_pending: bool = False
     ) -> Task:
         """Raises `TaskError`."""
-        return await self.scheduler.create_timer(prompt, in_seconds=in_seconds, at=at)
+        return await self.scheduler.create_schedule(
+            cron, prompt, ask_before_run=ask_before_run, skip_if_pending=skip_if_pending
+        )
+
+    async def create_timer(
+        self,
+        prompt: str,
+        *,
+        in_seconds: float | None = None,
+        at: str | None = None,
+        ask_before_run: bool = False,
+        skip_if_pending: bool = False,
+    ) -> Task:
+        """Raises `TaskError`."""
+        return await self.scheduler.create_timer(
+            prompt,
+            in_seconds=in_seconds,
+            at=at,
+            ask_before_run=ask_before_run,
+            skip_if_pending=skip_if_pending,
+        )
 
     async def create_watch(
         self,
@@ -405,22 +426,54 @@ class Agent:
         *,
         folder: str | None = None,
         url: str | None = None,
+        ask_before_run: bool = False,
+        skip_if_pending: bool = False,
     ) -> Task:
         """Raises `TaskError`."""
-        return await self.scheduler.create_watch(prompt, interval_seconds, folder=folder, url=url)
+        return await self.scheduler.create_watch(
+            prompt,
+            interval_seconds,
+            folder=folder,
+            url=url,
+            ask_before_run=ask_before_run,
+            skip_if_pending=skip_if_pending,
+        )
 
     async def cancel_task(self, task_id: int) -> Task:
         """Raises `TaskNotFound`, `TaskNotActive`."""
         return await self.scheduler.cancel_task(task_id)
 
-    def _task_fired(self, firing: Firing) -> None:
-        """A Task fired: its Run is queued as Work in and its Thread is in the Inbox."""
+    async def _task_fired(self, firing: Firing) -> None:
+        """A Task fired: its Thread is in the Inbox and its Run is queued as Work in, or (a Task
+        that asks first) waits on the Approval posted in the Thread, which replaced the ones
+        the Task still had pending."""
         self._wake.set()
         self.events.publish(
             Event(
                 TASK_FIRED, firing.thread_id, {"task_id": firing.task_id, "run_id": firing.run_id}
             )
         )
+        for dropped in firing.dropped:
+            await self._settle(dropped)
+        if firing.approval is not None:
+            await self._announce_approval(firing.approval)
+
+    async def _start_approved_run(self, item: WorkItem, approval: Approval) -> None:
+        """The person answered the Approval a Run waits on: approved, the Run is queued; denied,
+        it ends here and the Thread says so."""
+        now = self.clock.now()
+        if approval.state == "denied":
+            note = AssistantMessage((TextBlock("This run was denied, so it never started."),))
+            await self.storage.append_message(approval.thread_id, note, now)
+            self.events.publish(
+                Event(
+                    REPLY_FAILED,
+                    approval.thread_id,
+                    {"in_reply_to": approval.message_id, "error": "run denied"},
+                )
+            )
+        elif await self.storage.enqueue_run(approval.thread_id, approval.message_id, now):
+            self._wake.set()
 
     async def get_thread(self, thread_id: str) -> ThreadView:
         """Raises `ThreadNotFound`."""

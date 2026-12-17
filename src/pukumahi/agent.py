@@ -28,6 +28,8 @@ from pukumahi.events import (
     REPLY_DONE,
     REPLY_FAILED,
     REPLY_STARTED,
+    THREAD_ARCHIVED,
+    THREAD_DELETED,
     TOOL_FINISHED,
     TOOL_STARTED,
     Event,
@@ -39,6 +41,7 @@ from pukumahi.harness.messages import Message, ToolCall, ToolResultMessage
 from pukumahi.harness.provider import Provider, TextDelta
 from pukumahi.harness.tools import Allow, Decision, Tool, ToolRegistry
 from pukumahi.runner.memory_tools import memory_tools
+from pukumahi.runner.thread_tools import thread_tools
 from pukumahi.runner.tools import workspace_tools
 from pukumahi.wire import ThreadView, out_message_event
 
@@ -69,7 +72,9 @@ class Agent:
             raise ValueError(f"the Memory folder {memory_dir} must be outside the workspace")
         self.memory = Memory(memory_dir)
         # Tools the model can call. Later tickets register theirs (Task: gated=False).
-        self.tools = ToolRegistry([*workspace_tools(workspace), *memory_tools(self.memory)])
+        self.tools = ToolRegistry(
+            [*workspace_tools(workspace), *memory_tools(self.memory), *thread_tools(self)]
+        )
         # Asked before every call to a gated Tool. #7 replaces it with the Permission check.
         self.gate: Callable[[WorkItem, ToolCall, Tool], Awaitable[Decision]] = _allow_all
         self.events = EventBus()
@@ -129,6 +134,16 @@ class Agent:
         """Raises `ThreadNotFound`."""
         await self.storage.mark_thread_read(thread_id)
 
+    async def archive_thread(self, thread_id: str) -> None:
+        """Hide the Thread from the Inbox. Raises `ThreadNotFound`."""
+        await self.storage.archive_thread(thread_id)
+        self.events.publish(Event(THREAD_ARCHIVED, thread_id))
+
+    async def delete_thread(self, thread_id: str) -> None:
+        """Remove the Thread. A reply being written to it is dropped. Raises `ThreadNotFound`."""
+        await self.storage.delete_thread(thread_id)
+        self.events.publish(Event(THREAD_DELETED, thread_id))
+
     async def undelivered_out(self) -> list[OutMessage]:
         """Messages out no CLI has acknowledged yet, in production order."""
         return await self.storage.list_undelivered_out()
@@ -177,6 +192,13 @@ class Agent:
     async def _handle(self, item: WorkItem) -> None:
         try:
             reply = await self._chat(item)
+            await self.storage.complete_work(item.id, self.clock.now())
+            await self.send_out(item.thread_id, "message", {"message_id": reply.id})
+        except ThreadNotFound:
+            # Deleted while the Agent was answering (e.g. "delete this thread"): nothing is
+            # left to answer into, and its Work in went with it.
+            self._publish_reply_done(item, None)
+            return
         except Exception as exc:
             log.exception("work item %s failed", item.id)
             await self.storage.fail_work(item.id, str(exc), self.clock.now())
@@ -188,13 +210,14 @@ class Agent:
                 )
             )
             return
-        await self.storage.complete_work(item.id, self.clock.now())
-        await self.send_out(item.thread_id, "message", {"message_id": reply.id})
+        self._publish_reply_done(item, reply.id)
+
+    def _publish_reply_done(self, item: WorkItem, message_id: int | None) -> None:
         self.events.publish(
             Event(
                 REPLY_DONE,
                 item.thread_id,
-                {"in_reply_to": item.message_id, "message_id": reply.id},
+                {"in_reply_to": item.message_id, "message_id": message_id},
             )
         )
 
@@ -213,7 +236,9 @@ class Agent:
             # The Memory index is rebuilt on every model call, so it is in view from the first
             # turn of every Thread and follows what `remember`/`forget` change mid-Run.
             return ModelChoice(
-                config.model, f"{config.system_prompt}\n\n{self.memory.prompt_section()}"
+                config.model,
+                f"{config.system_prompt}\n\n{self.memory.prompt_section()}\n\n"
+                f"{_current_thread_section(item.thread_id)}",
             )
 
         await run_agent_loop(
@@ -226,6 +251,14 @@ class Agent:
         )
         assert run.last_assistant is not None
         return run.last_assistant
+
+
+def _current_thread_section(thread_id: str) -> str:
+    return (
+        "# Current Thread\n\n"
+        f"You are replying in Thread `{thread_id}`. Use this ID for `archive_thread` and "
+        "`delete_thread` when the person means this Thread."
+    )
 
 
 async def _allow_all(item: WorkItem, call: ToolCall, tool: Tool) -> Decision:

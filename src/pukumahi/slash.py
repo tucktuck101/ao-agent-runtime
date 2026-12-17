@@ -2,10 +2,14 @@
 same client API operations that the matching plain-language request makes the Agent perform.
 
     command = parse_slash(text)             # None: ordinary message; SlashError: bad command
-    if command: print(await run_slash(client, command))
+    if command:
+        outcome = await run_slash(SlashContext(client, thread_id, interactive=False), command)
+        print(outcome.text)
 
-To add a command, add an entry to `COMMANDS`: its usage line, whether it takes an argument,
-and an async function from (client, argument) to the text shown to the person.
+To add a command, add an entry to `COMMANDS`: its usage line, a one-line summary for `/help`,
+whether it takes an argument, and an async function from (context, argument) to the
+`SlashOutcome`: the text shown to the person and, in the full-screen CLI, where to go next.
+Add the command's plain-language twin to the parity table in `tests/test_command_parity.py`.
 """
 
 from __future__ import annotations
@@ -16,6 +20,8 @@ from dataclasses import dataclass
 
 from pukumahi.client import AgentClient
 from pukumahi.data.memory import MemoryView
+from pukumahi.harness.messages import AssistantMessage, Message, ToolCall, UserMessage
+from pukumahi.wire import ThreadView
 
 
 class SlashError(Exception):
@@ -29,10 +35,37 @@ class SlashCommand:
 
 
 @dataclass(frozen=True)
+class SlashContext:
+    """Where a command runs."""
+
+    client: AgentClient
+    thread_id: str | None  # the Thread the person is in: `send --thread`, the open or selected one
+    interactive: bool  # the full-screen CLI (can navigate); False for `pukumahi send`
+
+
+@dataclass(frozen=True)
+class OpenThread:
+    """Go to a Thread; `None` is a blank new Thread, started by the first message."""
+
+    thread_id: str | None
+
+
+class ToInbox:
+    """Go back to the Inbox."""
+
+
+@dataclass(frozen=True)
+class SlashOutcome:
+    text: str  # shown to the person ("" shows nothing)
+    navigate: OpenThread | ToInbox | None = None  # honoured by the full-screen CLI only
+
+
+@dataclass(frozen=True)
 class SlashSpec:
     usage: str
+    summary: str
     takes_argument: bool
-    run: Callable[[AgentClient, str], Awaitable[str]]
+    run: Callable[[SlashContext, str], Awaitable[SlashOutcome]]
 
 
 # `/word`, optionally followed by whitespace and an argument. Text such as `/etc/hosts` has more
@@ -54,21 +87,25 @@ def parse_slash(text: str) -> SlashCommand | None:
     return SlashCommand(name, argument)
 
 
-async def run_slash(client: AgentClient, command: SlashCommand) -> str:
-    """Do the command; returns the text to show. Raises `AgentError` if the Agent refuses."""
-    return await COMMANDS[command.name].run(client, command.argument)
+async def run_slash(context: SlashContext, command: SlashCommand) -> SlashOutcome:
+    """Do the command. Raises `SlashError` if it makes no sense here, `AgentError` if the Agent
+    refuses."""
+    return await COMMANDS[command.name].run(context, command.argument)
 
 
-async def _remember(client: AgentClient, fact: str) -> str:
-    return await client.remember(fact)
+# Memory
 
 
-async def _forget(client: AgentClient, fact: str) -> str:
-    return await client.forget(fact)
+async def _remember(context: SlashContext, fact: str) -> SlashOutcome:
+    return SlashOutcome(await context.client.remember(fact))
 
 
-async def _memory(client: AgentClient, _: str) -> str:
-    return format_memory(await client.get_memory())
+async def _forget(context: SlashContext, fact: str) -> SlashOutcome:
+    return SlashOutcome(await context.client.forget(fact))
+
+
+async def _memory(context: SlashContext, _: str) -> SlashOutcome:
+    return SlashOutcome(format_memory(await context.client.get_memory()))
 
 
 def format_memory(view: MemoryView) -> str:
@@ -78,8 +115,82 @@ def format_memory(view: MemoryView) -> str:
     return "\n\n".join(parts)
 
 
+# Threads
+
+
+def _current_thread(context: SlashContext, command: str) -> str:
+    if context.thread_id is not None:
+        return context.thread_id
+    where = "open or select a Thread first" if context.interactive else "pass --thread <id>"
+    raise SlashError(f"/{command} needs a Thread: {where}")
+
+
+async def _new(context: SlashContext, _: str) -> SlashOutcome:
+    if not context.interactive:
+        raise SlashError(
+            "/new is for the full-screen CLI; `pukumahi send` starts a new Thread "
+            "when --thread is not given"
+        )
+    return SlashOutcome("", OpenThread(None))
+
+
+async def _open(context: SlashContext, thread_id: str) -> SlashOutcome:
+    view = await context.client.get_thread(thread_id)
+    return SlashOutcome(format_transcript(view), OpenThread(thread_id))
+
+
+async def _archive(context: SlashContext, _: str) -> SlashOutcome:
+    thread_id = _current_thread(context, "archive")
+    await context.client.archive_thread(thread_id)
+    return SlashOutcome(f"Archived thread {thread_id}.", ToInbox())
+
+
+async def _delete(context: SlashContext, _: str) -> SlashOutcome:
+    thread_id = _current_thread(context, "delete")
+    await context.client.delete_thread(thread_id)
+    return SlashOutcome(f"Deleted thread {thread_id}.", ToInbox())
+
+
+async def _help(context: SlashContext, _: str) -> SlashOutcome:
+    return SlashOutcome(format_help())
+
+
+def format_transcript(view: ThreadView) -> str:
+    """What `/open` prints in `pukumahi send`: the Thread as plain text."""
+    lines = [f"thread: {view.thread.id}"]
+    for stored in view.messages:
+        lines += _transcript_lines(stored.message)
+    return "\n".join(lines)
+
+
+def _transcript_lines(message: Message) -> list[str]:
+    if isinstance(message, UserMessage):
+        return [f"you: {message.text}"]
+    if isinstance(message, AssistantMessage):
+        lines = [message.text] if message.text else []
+        lines += [_call_line(call) for call in message.tool_calls]
+        return lines
+    return []  # Tool results are detail; the Thread screen shows them
+
+
+def _call_line(call: ToolCall) -> str:
+    return f"[tool] {call.name}"
+
+
+def format_help() -> str:
+    width = max(len(spec.usage) for spec in COMMANDS.values())
+    return "\n".join(f"{spec.usage.ljust(width)}  {spec.summary}" for spec in COMMANDS.values())
+
+
 COMMANDS: dict[str, SlashSpec] = {
-    "remember": SlashSpec("/remember <fact>", True, _remember),
-    "forget": SlashSpec("/forget <fact>", True, _forget),
-    "memory": SlashSpec("/memory", False, _memory),
+    "new": SlashSpec("/new", "Start a new Thread", False, _new),
+    "open": SlashSpec("/open <thread>", "Open a Thread by its ID", True, _open),
+    "archive": SlashSpec(
+        "/archive", "Archive this Thread (hide it from the Inbox)", False, _archive
+    ),
+    "delete": SlashSpec("/delete", "Delete this Thread", False, _delete),
+    "remember": SlashSpec("/remember <fact>", "Save a fact to Memory", True, _remember),
+    "forget": SlashSpec("/forget <fact>", "Remove a fact from Memory", True, _forget),
+    "memory": SlashSpec("/memory", "Show what Memory holds", False, _memory),
+    "help": SlashSpec("/help", "List the commands", False, _help),
 }

@@ -17,19 +17,6 @@ from pukumahi.harness.messages import (
 )
 
 
-def preview(message: Message) -> str:
-    """One line describing a message, for the Inbox and Notifications."""
-    match message:
-        case UserMessage(text):
-            text = f"you: {text}"
-        case AssistantMessage():
-            text = message.text or "".join(f"[{c.name}]" for c in message.tool_calls)
-            text = text or (message.error or "")
-        case ToolResultMessage():
-            text = f"[{message.tool_name}] {message.text}"
-    return " ".join(text.split())
-
-
 def clock_time(moment: datetime) -> str:
     return moment.astimezone().strftime("%Y-%m-%d %H:%M")
 

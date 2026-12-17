@@ -7,6 +7,8 @@
     POST /memory/forget   {"fact": str} -> {"text": str}
     GET  /threads         -> {"threads": [ThreadSummary]}   (the Inbox)
     POST /threads/{id}/read                                  mark the Thread read
+    POST /threads/{id}/archive                               hide the Thread from the Inbox
+    DELETE /threads/{id}                                     delete the Thread
     GET  /events[?replay=1]  text/event-stream of `Event`s (first one is `hello`); with
                           `replay`, undelivered Messages out follow `hello` in order
     POST /messages-out/ack {"ids": [int]}                    mark Messages out delivered
@@ -39,6 +41,8 @@ def build_app(agent: Agent) -> web.Application:
     app.router.add_get("/threads", list_threads)
     app.router.add_get("/threads/{thread_id}", get_thread)
     app.router.add_post("/threads/{thread_id}/read", mark_read)
+    app.router.add_post("/threads/{thread_id}/archive", archive_thread)
+    app.router.add_delete("/threads/{thread_id}", delete_thread)
     app.router.add_post("/messages-out/ack", ack_messages_out)
     app.router.add_get("/events", get_events)
     app.router.add_get("/memory", get_memory)
@@ -86,6 +90,22 @@ async def list_threads(request: web.Request) -> web.Response:
 async def mark_read(request: web.Request) -> web.Response:
     try:
         await request.app[AGENT].mark_read(request.match_info["thread_id"])
+    except ThreadNotFound as exc:
+        return _error(404, str(exc))
+    return web.json_response({})
+
+
+async def archive_thread(request: web.Request) -> web.Response:
+    try:
+        await request.app[AGENT].archive_thread(request.match_info["thread_id"])
+    except ThreadNotFound as exc:
+        return _error(404, str(exc))
+    return web.json_response({})
+
+
+async def delete_thread(request: web.Request) -> web.Response:
+    try:
+        await request.app[AGENT].delete_thread(request.match_info["thread_id"])
     except ThreadNotFound as exc:
         return _error(404, str(exc))
     return web.json_response({})

@@ -13,7 +13,8 @@ from typing import Any
 # every reply event carries `in_reply_to`, the id of the person's message being answered.
 REPLY_STARTED = "reply.started"
 REPLY_DELTA = "reply.delta"  # data: in_reply_to, text
-REPLY_DONE = "reply.done"  # data: in_reply_to, message_id
+# data: in_reply_to, message_id (None when the Thread was deleted while the Agent was answering)
+REPLY_DONE = "reply.done"
 REPLY_FAILED = "reply.failed"  # data: in_reply_to, error
 MESSAGE_RECEIVED = "message.received"  # a person's message was stored. data: message_id
 # The Agent produced something for the person (an entry of Messages out). Delivered live to
@@ -25,6 +26,9 @@ MESSAGE_OUT = "message.out"
 # `in_reply_to` and the model's `call_id`.
 TOOL_STARTED = "tool.started"  # data: call_id, name, arguments
 TOOL_FINISHED = "tool.finished"  # data: call_id, name, text, is_error
+# A Thread left the Inbox (archived) or no longer exists (deleted). Lets other CLIs refresh.
+THREAD_ARCHIVED = "thread.archived"
+THREAD_DELETED = "thread.deleted"
 HELLO = "hello"  # first event on every stream: the subscription is live
 
 

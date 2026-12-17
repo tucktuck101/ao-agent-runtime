@@ -13,6 +13,8 @@ uv run pukumahi send "hello"                     # --no-wait prints the Thread I
 
 The Agent keeps **Memory** as Markdown files in `$PUKUMAHI_MEMORY` (default `~/pukumahi/memory`, outside the workspace): an `index.md` it sees on every turn plus topic files it reads on demand. Say "remember that…" / "forget that…", or use `uv run pukumahi send "/remember <fact>"`, `"/forget <fact>"` and `"/memory"`. You can edit the files too.
 
+Manage **Threads** from the keyboard: in the full-screen CLI (`uv run pukumahi`) press `/` in the Inbox, or type in a Thread, to run `/new`, `/open <thread>`, `/archive`, `/delete` and `/help` (in the Inbox they act on the selected Thread). `uv run pukumahi send "/archive" --thread ID` (also `/delete`, `/open ID`, `/help`) does the same without the full-screen CLI. An archived Thread leaves the Inbox, and comes back when you write in it again (`/open ID` still reaches it). You can also just ask the Agent to archive or delete a Thread.
+
 The Agent's name, system prompt and model live in `agent.yaml` (path: `$PUKUMAHI_AGENT_CONFIG`, default `./agent.yaml`). Edit it while the Agent runs; the next model call uses the new values. An invalid edit is logged and the last good config stays in use. The OpenRouter key stays in the environment.
 
 ## Run the Agent (Colima)

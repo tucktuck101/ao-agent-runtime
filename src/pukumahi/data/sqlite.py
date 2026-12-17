@@ -74,6 +74,10 @@ MIGRATIONS: list[str] = [
     CREATE INDEX messages_out_by_thread ON messages_out(thread_id, id);
     ALTER TABLE threads ADD COLUMN last_read_out_id INTEGER NOT NULL DEFAULT 0;
     """,
+    # Archive (#13): an archived Thread is hidden from the Inbox until the person writes in it.
+    """
+    ALTER TABLE threads ADD COLUMN archived INTEGER NOT NULL DEFAULT 0;
+    """,
 ]
 
 
@@ -157,6 +161,7 @@ class SqliteStorage:
                 " m.id, m.thread_id, m.body, m.created_at"
                 " FROM threads t JOIN messages m"
                 "  ON m.id = (SELECT MAX(id) FROM messages WHERE thread_id = t.id)"
+                " WHERE t.archived = 0"
                 " ORDER BY t.updated_at DESC, m.id DESC"
             ).fetchall()
             return [ThreadSummary(_thread(r), bool(r[3]), _stored_message(r[4:])) for r in rows]
@@ -171,6 +176,23 @@ class SqliteStorage:
                 " WHERE id = ?",
                 (thread_id,),
             )
+            if cursor.rowcount == 0:
+                raise ThreadNotFound(thread_id)
+
+        await self._run(op)
+
+    async def archive_thread(self, thread_id: str) -> None:
+        def op(conn: sqlite3.Connection) -> None:
+            cursor = conn.execute("UPDATE threads SET archived = 1 WHERE id = ?", (thread_id,))
+            if cursor.rowcount == 0:
+                raise ThreadNotFound(thread_id)
+
+        await self._run(op)
+
+    async def delete_thread(self, thread_id: str) -> None:
+        def op(conn: sqlite3.Connection) -> None:
+            # Messages, Work in and Messages out go with it (ON DELETE CASCADE).
+            cursor = conn.execute("DELETE FROM threads WHERE id = ?", (thread_id,))
             if cursor.rowcount == 0:
                 raise ThreadNotFound(thread_id)
 
@@ -228,6 +250,7 @@ class SqliteStorage:
                         (tid, _ts(now), _ts(now)),
                     )
                 stored = _insert_message(conn, tid, UserMessage(text), now)
+                conn.execute("UPDATE threads SET archived = 0 WHERE id = ?", (tid,))
                 conn.execute(
                     "INSERT INTO work_in (kind, thread_id, message_id, status, created_at,"
                     " updated_at) VALUES ('chat', ?, ?, 'pending', ?, ?)",

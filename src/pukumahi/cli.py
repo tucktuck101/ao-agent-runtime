@@ -12,7 +12,7 @@ from typing import Any
 
 from pukumahi.client import AgentClient, AgentError
 from pukumahi.events import REPLY_DELTA, REPLY_FAILED, TOOL_FINISHED, TOOL_STARTED
-from pukumahi.slash import SlashCommand, SlashError, parse_slash, run_slash
+from pukumahi.slash import SlashCommand, SlashContext, SlashError, parse_slash, run_slash
 
 DEFAULT_URL = "http://127.0.0.1:8765"
 
@@ -32,7 +32,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         "send",
         help="send a message and print the reply",
         description="Send a message and print the reply. A message that is a Slash command "
-        "(/remember <fact>, /forget <fact>, /memory) runs that command instead.",
+        "(/remember <fact>, /forget <fact>, /memory, /open <thread>, /archive, /delete, /help) "
+        "runs that command instead; /archive and /delete act on the Thread given by --thread.",
     )
     send.add_argument("text", help="the message or Slash command")
     send.add_argument("--thread", "-t", help="continue this Thread instead of starting one")
@@ -47,7 +48,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         command = parse_slash(args.text)
         if command is not None:
-            return asyncio.run(_slash(args.url, command))
+            return asyncio.run(_slash(args.url, command, args.thread))
         return asyncio.run(_send(args.url, args.text, args.thread, args.no_wait))
     except SlashError as exc:
         print(f"error: {exc}", file=sys.stderr)
@@ -57,9 +58,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 1
 
 
-async def _slash(url: str, command: SlashCommand) -> int:
+async def _slash(url: str, command: SlashCommand, thread_id: str | None) -> int:
     async with AgentClient(url) as client:
-        print(await run_slash(client, command))
+        outcome = await run_slash(SlashContext(client, thread_id, interactive=False), command)
+        print(outcome.text)
     return 0
 
 

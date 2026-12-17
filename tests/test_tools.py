@@ -115,6 +115,9 @@ async def test_model_sees_tool_results_and_the_tool_definitions(harness: AgentHa
         "remember",
         "forget",
         "read_memory",
+        "list_threads",
+        "archive_thread",
+        "delete_thread",
     }
     assert all(t.parameters["type"] == "object" for t in first.tools)
     assert second.messages[-1] == ToolResultMessage("b1", "bash", "hi\n")

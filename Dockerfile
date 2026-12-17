@@ -12,10 +12,18 @@ RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates curl gh git tzdata \
     && rm -rf /var/lib/apt/lists/*
 
-# The account bash commands run as (PUKUMAHI_TOOL_UID/GID/HOME below). git must accept a
-# workspace that belongs to another user (bind mounts show up owned by root).
-RUN useradd --uid 10001 --user-group --create-home --home-dir /home/tool --shell /bin/bash tool \
-    && git config --system --add safe.directory '*'
+# The account bash commands run as, and what the Agent reads to apply it. These are the only
+# place the container names it: the account is created from them, and compose.yaml mounts its
+# home as a fresh folder that the Agent hands over to this uid on every start.
+ENV PUKUMAHI_TOOL_UID=10001 \
+    PUKUMAHI_TOOL_GID=10001 \
+    PUKUMAHI_TOOL_HOME=/home/tool
+# git must accept the workspace and the folders in it, which belong to another user (bind
+# mounts show up owned by root), and nothing else.
+RUN useradd --uid "$PUKUMAHI_TOOL_UID" --user-group --create-home \
+        --home-dir "$PUKUMAHI_TOOL_HOME" --shell /bin/bash tool \
+    && git config --system --add safe.directory /workspace \
+    && git config --system --add safe.directory '/workspace/*'
 
 ENV UV_COMPILE_BYTECODE=1 \
     UV_LINK_MODE=copy \
@@ -42,10 +50,7 @@ ENV PUKUMAHI_HOST=0.0.0.0 \
     PUKUMAHI_WORKSPACE=/workspace \
     PUKUMAHI_MEMORY=/srv/pukumahi/memory \
     PUKUMAHI_AGENT_CONFIG=/srv/pukumahi/config/agent.yaml \
-    PUKUMAHI_PERMISSIONS=/srv/pukumahi/config/permissions.yaml \
-    PUKUMAHI_TOOL_UID=10001 \
-    PUKUMAHI_TOOL_GID=10001 \
-    PUKUMAHI_TOOL_HOME=/home/tool
+    PUKUMAHI_PERMISSIONS=/srv/pukumahi/config/permissions.yaml
 VOLUME /srv/pukumahi/data
 EXPOSE 8765
 

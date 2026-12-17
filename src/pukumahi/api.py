@@ -32,6 +32,11 @@ The API has no login, so it is closed to web pages (`_guard`): a request with an
 header (what a browser adds to a cross-site request) is refused, a body must be
 `application/json` (a `text/plain` form post needs no CORS preflight), and the `Host` header
 must name this machine, which stops DNS rebinding.
+
+Commands the bash Tool runs share the container's network with the Agent, so when the Tool user
+is in force (`refuse_uid`) a connection opened by that account is refused too, whatever it asks
+for (ADR-0006). The kernel names a connection's owner (`peers.socket_owner`), so nothing has to
+be configured on the client side.
 """
 
 from __future__ import annotations
@@ -66,19 +71,30 @@ from pukumahi.harness.wire import (
     summary_to_dict,
     task_to_dict,
 )
+from pukumahi.peers import ToolUserGuard
 
 AGENT = web.AppKey("agent", Agent)
+TOOL_USER_GUARD = web.AppKey("tool_user_guard", ToolUserGuard)
 LOCAL_HOSTS = frozenset({"localhost", "127.0.0.1", "[::1]"})
 
 
 class ApiServer:
     """Serves an Agent's client API on `host:port` (port 0: pick a free one, see `port`).
-    Stop it before the Agent: closing the event bus ends the open event streams."""
+    Stop it before the Agent: closing the event bus ends the open event streams.
+    `guard`: refuses the connections the Tool user opens."""
 
-    def __init__(self, agent: Agent, host: str = "127.0.0.1", port: int = 0) -> None:
+    def __init__(
+        self,
+        agent: Agent,
+        host: str = "127.0.0.1",
+        port: int = 0,
+        *,
+        guard: ToolUserGuard | None = None,
+    ) -> None:
         self._agent = agent
         self._host = host
         self.port = port
+        self._guard = guard
         self._runner: web.AppRunner | None = None
 
     @property
@@ -86,7 +102,7 @@ class ApiServer:
         return f"http://{self._host}:{self.port}"
 
     async def start(self) -> None:
-        self._runner = web.AppRunner(build_app(self._agent))
+        self._runner = web.AppRunner(build_app(self._agent, self._guard))
         await self._runner.setup()
         await web.TCPSite(self._runner, self._host, self.port).start()
         self.port = self._runner.addresses[0][1]
@@ -97,9 +113,11 @@ class ApiServer:
             await self._runner.cleanup()
 
 
-def build_app(agent: Agent) -> web.Application:
+def build_app(agent: Agent, guard: ToolUserGuard | None = None) -> web.Application:
     app = web.Application(middlewares=[_guard])
     app[AGENT] = agent
+    if guard is not None:
+        app[TOOL_USER_GUARD] = guard
     app.router.add_post("/messages", post_message)
     app.router.add_get("/threads", list_threads)
     app.router.add_get("/threads/{thread_id}", get_thread)
@@ -124,6 +142,16 @@ def _error(status: int, message: str) -> web.Response:
     return web.json_response({"error": message}, status=status)
 
 
+def _is_the_tool_user(request: web.Request) -> bool:
+    guard = request.app.get(TOOL_USER_GUARD)
+    transport = request.transport
+    peer = transport.get_extra_info("peername") if transport else None
+    local = transport.get_extra_info("sockname") if transport else None
+    if guard is None or not isinstance(peer, tuple) or not isinstance(local, tuple):
+        return False  # not applied, or a Unix socket
+    return guard.refuses(peer, local)
+
+
 @web.middleware
 async def _guard(
     request: web.Request, handler: Callable[[web.Request], Awaitable[web.StreamResponse]]
@@ -134,6 +162,8 @@ async def _guard(
         return _error(403, "this API answers only to localhost")
     if "Origin" in request.headers:
         return _error(403, "this API does not take requests from web pages")
+    if _is_the_tool_user(request):
+        return _error(403, "this API does not take requests from the Tool user's commands")
     if request.body_exists and request.content_type != "application/json":
         return _error(415, "the body must be application/json")
     return await handler(request)

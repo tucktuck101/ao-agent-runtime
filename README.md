@@ -43,10 +43,13 @@ The API is published on `127.0.0.1:8765` only (`PUKUMAHI_PORT` changes the host 
 
 ### What `bash` can touch
 
-The Agent process runs as root: it writes `permissions.yaml`, Memory and the database. The commands the `bash` Tool runs do not. They run as the unprivileged user `tool` (uid and gid `10001`; `PUKUMAHI_TOOL_UID`, `PUKUMAHI_TOOL_GID` and `PUKUMAHI_TOOL_HOME` change them; the user is only applied when the Agent is root, so local runs keep your own identity). A command can write `/workspace` and its own home, and nothing else the Agent relies on:
+The Agent process runs as root: it writes `permissions.yaml`, Memory and the database. The commands the `bash` Tool runs do not. They run as the unprivileged Tool user `tool` (uid and gid `10001`; `PUKUMAHI_TOOL_UID`, `PUKUMAHI_TOOL_GID` and `PUKUMAHI_TOOL_HOME` change them; it is only applied when the Agent is root, so **a local run (`pukumahi-agent` as yourself) keeps your own identity and has none of the protection below**: commands can read and write whatever you can, `cat ../.env` included, and use the API). In the container a command can write `/workspace` and its own scratch folders, and nothing else the Agent relies on:
 
 - It cannot read the Agent's environment under `/proc/<pid>/environ` (Linux lets only the same user or root), so `OPENROUTER_API_KEY` is out of reach (it is also removed from the command's environment).
 - `/srv/pukumahi` (config, Memory and the database) can only be entered by root. A bind mount on Colima ignores file permissions inside the container (everything shows as `root`, and the Mac decides what may be written), so root-owned files alone would not stop a command from editing `permissions.yaml`; hiding the folders does.
+- It cannot use the Agent's API (answer an Approval, add a Task, write Memory): the Agent refuses connections opened by the Tool user's account, including from a process a command left running. Your CLI and TUI are unaffected.
+- The Agent's `read` and `write` Tools do not follow a symbolic link a command puts in place after the path was checked.
+- The image is read-only; the Tool user's home, `/tmp`, `/var/tmp` and `/dev/shm` are emptied on every start, so nothing a command leaves there survives `docker compose restart`.
 - Setuid escalation is off (`no-new-privileges`), and stopping the Agent still kills a command's whole process group.
 
 Commands still have the network and everything else in the container's environment, notably `GITHUB_TOKEN`/`GH_TOKEN`, which `gh` needs. Create a **fine-grained, read-only token** for it (repository permissions: Metadata read, plus Issues/Pull requests/Contents read only on the repositories the Agent needs; no write access, no other repositories) and set an expiry: anything a command can run can use that token.

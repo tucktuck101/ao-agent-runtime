@@ -8,8 +8,9 @@
 #
 # Edit this file while the Agent runs: the next action uses your edit. Delete a rule to revoke it.
 # If the file is not valid YAML, or a rule is wrong, the Agent logs it and ignores those rules,
-# so it asks instead of guessing. Tools cannot read or change this file (in the container the bash
-# Tool runs as an unprivileged user that cannot reach it).
+# so it asks instead of guessing. The read and write Tools cannot read or change this file, and in
+# the container neither can bash (it runs as an unprivileged user that cannot reach it). In a local
+# run bash has your own rights, so a bash rule can read or change anything you can.
 #
 # A rule is one Tool plus a pattern. Keep the rules as one list in this file.
 #
@@ -34,7 +35,9 @@
 # - Commands that print secrets: `env`, `printenv`. In the container, bash runs as an unprivileged
 #   user, so it cannot read the Agent's environment under /proc or the config, Memory and database
 #   (`cat *`, `head *`, `grep *` stay out of reach of those). It still has GITHUB_TOKEN, and
-#   whatever is in the workspace: do not allow reads of workspace secrets (`.env` files).
+#   whatever is in the workspace: do not allow reads of workspace secrets (`.env` files). In a
+#   local run (not the container) bash keeps your own rights: `cat *` can read `../.env` or the
+#   Agent's environment, so do not allow `cat *`, `head *` or `grep *` there.
 # - Commands that never finish (`tail -f`, `watch`): the bash Tool has no timeout.
 
 # Reads: the read Tool is confined to the workspace. Keep secrets (.env files) out of it.

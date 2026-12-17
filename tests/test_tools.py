@@ -19,8 +19,17 @@ from pukumahi.harness.messages import (
 )
 from pukumahi.harness.provider import TextDelta, ToolSpec
 from pukumahi.harness.providers.fake import CallTool, Reply, ScriptedProvider
-from pukumahi.harness.tools import Allow, Block, Decision, Tool, ToolOutput, ToolRegistry
-from pukumahi.runner.tools import ToolUser
+from pukumahi.harness.tool_user import ToolUser
+from pukumahi.harness.tools import (
+    Allow,
+    Block,
+    Decision,
+    Tool,
+    ToolError,
+    ToolOutput,
+    ToolRegistry,
+)
+from pukumahi.runner.tools import confine, read_confined, write_confined
 from tests.support import AgentHarness, eventually
 
 
@@ -308,8 +317,35 @@ def test_the_tool_user_is_configurable_from_the_environment() -> None:
         }
     )
 
-    assert (default.tool_user.uid, default.tool_user.gid) == (10001, 10001)
+    assert default.tool_user == ToolUser(uid=10001, gid=10001, home=Path("/home/tool"))
     assert custom.tool_user == ToolUser(uid=1000, gid=1001, home=Path("/home/tool"))
+
+
+def test_the_tool_user_is_in_force_only_when_the_agent_is_root() -> None:
+    user = ToolUser(uid=10001, gid=10001, home=Path("/home/tool"))
+
+    assert user.in_force(euid=0)
+    assert not user.in_force(euid=501)
+    assert not ToolUser(uid=0, gid=0, home=Path("/root")).in_force(euid=0)
+
+
+def test_the_agent_hands_a_fresh_home_to_the_tool_user(tmp_path: Path) -> None:
+    home = tmp_path / "home"
+    home.mkdir(mode=0o755)
+    user = ToolUser(uid=os.getuid(), gid=os.getgid(), home=home)
+
+    user.prepare_home(euid=0)
+
+    assert home.stat().st_mode & 0o777 == 0o700
+
+
+def test_a_home_is_left_alone_when_the_tool_user_is_not_in_force(tmp_path: Path) -> None:
+    home = tmp_path / "home"
+    home.mkdir(mode=0o755)
+
+    ToolUser(uid=10001, gid=10001, home=home).prepare_home(euid=501)
+
+    assert home.stat().st_mode & 0o777 == 0o755
 
 
 async def test_bash_returns_when_the_shell_exits_even_if_it_left_a_process_behind(
@@ -465,3 +501,76 @@ async def test_loop_resumes_from_a_history_that_ends_in_unanswered_tool_calls() 
         ToolResultMessage,
         ToolResultMessage,
     ]
+
+
+# The Tool user shares the workspace with the Agent, which writes it as root: a path confined to
+# the workspace must not be redirected by a symbolic link put in its place afterwards.
+
+
+@pytest.fixture
+def outside(tmp_path: Path) -> Path:
+    folder = tmp_path / "outside"
+    folder.mkdir()
+    (folder / "secret.txt").write_text("top secret")
+    return folder
+
+
+def test_a_folder_replaced_by_a_link_after_confinement_is_not_followed(
+    tmp_path: Path, outside: Path
+) -> None:
+    workspace = tmp_path / "workspace"
+    (workspace / "notes").mkdir(parents=True)
+    path = confine(workspace, "notes/a.txt")
+    (workspace / "notes").rmdir()
+    (workspace / "notes").symlink_to(outside)
+
+    with pytest.raises(ToolError, match="symbolic link"):
+        write_confined(workspace, path, b"overwritten")
+    with pytest.raises(ToolError, match="symbolic link"):
+        read_confined(workspace, path, 100)
+
+    assert sorted(p.name for p in outside.iterdir()) == ["secret.txt"]
+
+
+def test_a_file_replaced_by_a_link_after_confinement_is_not_followed(
+    tmp_path: Path, outside: Path
+) -> None:
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    (workspace / "a.txt").write_text("mine")
+    path = confine(workspace, "a.txt")
+    (workspace / "a.txt").unlink()
+    (workspace / "a.txt").symlink_to(outside / "secret.txt")
+
+    with pytest.raises(ToolError, match="symbolic link"):
+        write_confined(workspace, path, b"overwritten")
+    with pytest.raises(ToolError, match="symbolic link"):
+        read_confined(workspace, path, 100)
+
+    assert (outside / "secret.txt").read_text() == "top secret"
+
+
+def test_a_folder_the_write_is_about_to_create_cannot_be_a_link_to_elsewhere(
+    tmp_path: Path, outside: Path
+) -> None:
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    path = confine(workspace, "new/deeper/a.txt")
+    (workspace / "new").symlink_to(outside)
+
+    with pytest.raises(ToolError, match="symbolic link"):
+        write_confined(workspace, path, b"x")
+
+    assert sorted(p.name for p in outside.iterdir()) == ["secret.txt"]
+
+
+def test_links_that_stay_inside_the_workspace_are_resolved_before_the_io(tmp_path: Path) -> None:
+    workspace = tmp_path / "workspace"
+    (workspace / "real").mkdir(parents=True)
+    (workspace / "alias").symlink_to(workspace / "real")
+
+    path = confine(workspace, "alias/a.txt")
+    write_confined(workspace, path, b"hello")
+
+    assert (workspace / "real" / "a.txt").read_text() == "hello"
+    assert read_confined(workspace, confine(workspace, "alias/a.txt"), 100) == b"hello"

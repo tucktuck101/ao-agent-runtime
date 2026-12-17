@@ -12,7 +12,8 @@
 # SQLite lives on the named volume `data`.
 #
 # /srv/pukumahi is root-only inside the container (see the Dockerfile): the bash Tool runs as an
-# unprivileged user that can write /workspace and nothing else the Agent relies on.
+# unprivileged user that can write /workspace and nothing else the Agent relies on (see
+# README "What bash can touch").
 name: ${COMPOSE_PROJECT_NAME:-pukumahi}
 
 services:
@@ -23,6 +24,15 @@ services:
     security_opt:
       - no-new-privileges:true
     restart: unless-stopped
+    # Nothing a command writes outside the workspace outlives a restart: the image is read-only
+    # and the places a command may write (its home and the scratch folders; /dev/shm is already
+    # one) are tmpfs, emptied whenever the container starts. The Agent gives the home to the Tool
+    # user at startup (`ToolUser.prepare_home`).
+    read_only: true
+    tmpfs:
+      - /home/tool:exec
+      - /tmp:exec,mode=1777
+      - /var/tmp:exec,mode=1777
     env_file:
       - path: ${PUKUMAHI_HOME:-${HOME}/pukumahi}/.env
         required: false

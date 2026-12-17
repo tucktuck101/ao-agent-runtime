@@ -1,11 +1,13 @@
 """The workspace Tools: `read`, `write` and `bash`.
 
-`read` and `write` are confined to the workspace folder (symlinks are resolved first, so a link
-out of the workspace does not escape it). `bash` runs with the workspace as its working
-directory; it is not sandboxed (the container is the boundary, see the spec), but when the Agent
-runs as root (the container) it runs as the unprivileged `ToolUser`, so a command cannot read the
-Agent's `/proc/<pid>/environ`, nor write what only the Agent may (the config, Memory and data
-folders the image keeps out of the Tool user's reach).
+`read` and `write` are confined to the workspace folder: symlinks are resolved first, so a link
+out of the workspace does not escape it, and the file is then opened without following any link,
+so one put in its place afterwards (the Tool user shares the workspace) does not redirect it
+either. `bash` runs with the workspace as its working directory; it is not sandboxed (the
+container is the boundary, see the spec), but when the Agent runs as root (the container) it
+runs as the unprivileged `ToolUser`, so a command cannot read the Agent's `/proc/<pid>/environ`,
+nor write what only the Agent may (the config, Memory and data folders the image keeps out of
+the Tool user's reach).
 """
 
 from __future__ import annotations
@@ -15,37 +17,17 @@ import contextlib
 import os
 import signal
 import tempfile
-from dataclasses import dataclass
 from pathlib import Path
 from typing import IO, Any
 
 from pukumahi.harness.provider import ToolSpec
+from pukumahi.harness.tool_user import ToolUser
 from pukumahi.harness.tools import Tool, ToolError, ToolOutput
+from pukumahi.runner.beneath import open_beneath
 
 MAX_OUTPUT_CHARS = 50_000
 # Never handed to commands the model runs.
 _SECRET_ENV = ("OPENROUTER_API_KEY",)
-
-
-@dataclass(frozen=True)
-class ToolUser:
-    """The unprivileged account the bash Tool runs as, when the Agent itself is root."""
-
-    uid: int
-    gid: int
-    home: Path  # HOME for commands: the Agent's own (root's) home is not theirs to use
-
-    def spawn_options(self, env: dict[str, str], euid: int) -> dict[str, Any]:
-        """Keyword arguments for starting a command from the Agent's `env`. Not root, so
-        nothing to drop: the command keeps the Agent's identity (local runs and tests)."""
-        if euid != 0:
-            return {"env": env}
-        return {
-            "env": {**env, "HOME": str(self.home)},
-            "user": self.uid,
-            "group": self.gid,
-            "extra_groups": [],  # not root's supplementary groups either
-        }
 
 
 def workspace_tools(workspace: Path, tool_user: ToolUser) -> list[Tool]:
@@ -107,14 +89,29 @@ def confine(workspace: Path, raw: str) -> Path:
     return path
 
 
+def read_confined(workspace: Path, path: Path, limit: int) -> bytes:
+    """Up to `limit` bytes of the file at `path`, which `confine` returned for this workspace."""
+    fd = open_beneath(_root(workspace), path, os.O_RDONLY)
+    with os.fdopen(fd, "rb") as f:
+        return f.read(limit)
+
+
+def write_confined(workspace: Path, path: Path, data: bytes) -> int:
+    """Replace the file at `path`, which `confine` returned for this workspace, with `data`
+    (missing folders are created); the number of bytes written."""
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
+    fd = open_beneath(_root(workspace), path, flags, make_parents=True)
+    with os.fdopen(fd, "wb") as f:
+        return f.write(data)
+
+
 async def _read(workspace: Path, arguments: dict[str, Any]) -> ToolOutput:
     raw = _string(arguments, "path")
     path = confine(workspace, raw)
 
     def read() -> str:
         try:
-            with path.open("rb") as f:
-                data = f.read(MAX_OUTPUT_CHARS * 4 + 1)
+            data = read_confined(workspace, path, MAX_OUTPUT_CHARS * 4 + 1)
         except FileNotFoundError:
             raise ToolError(f"no such file: {raw}") from None
         except IsADirectoryError:
@@ -135,8 +132,7 @@ async def _write(workspace: Path, arguments: dict[str, Any]) -> ToolOutput:
 
     def write() -> int:
         try:
-            path.parent.mkdir(parents=True, exist_ok=True)
-            return path.write_bytes(content.encode())
+            return write_confined(workspace, path, content.encode())
         except (IsADirectoryError, FileExistsError, NotADirectoryError) as exc:
             raise ToolError(f"cannot write {raw}: {exc.strerror}") from None
 

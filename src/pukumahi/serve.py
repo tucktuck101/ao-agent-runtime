@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 import signal
 
 from pukumahi.api import ApiServer
@@ -15,6 +16,7 @@ from pukumahi.harness.clock import SystemClock
 from pukumahi.harness.provider import Provider
 from pukumahi.harness.providers.fake import RuleProvider, ScriptedProvider, echo
 from pukumahi.harness.providers.openrouter import OpenRouterProvider
+from pukumahi.peers import ToolUserGuard
 
 
 def make_provider(settings: Settings) -> Provider:
@@ -50,7 +52,11 @@ async def run(settings: Settings) -> None:
     except ValueError as e:
         await storage.close()
         raise SystemExit(str(e)) from e
-    server = ApiServer(agent, settings.host, settings.port)
+    tool_user = settings.tool_user
+    tool_user.prepare_home(os.geteuid())
+    # Commands run as the Tool user share the container's network: keep them off the API.
+    guard = ToolUserGuard(tool_user.uid) if tool_user.in_force(os.geteuid()) else None
+    server = ApiServer(agent, settings.host, settings.port, guard=guard)
     await server.start()
     await agent.start()
     logging.getLogger(__name__).info("Agent listening on %s", server.url)

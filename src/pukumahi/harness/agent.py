@@ -55,12 +55,13 @@ from pukumahi.harness.permissions import Permissions
 from pukumahi.harness.prompt import system_prompt
 from pukumahi.harness.provider import Provider, TextDelta
 from pukumahi.harness.scheduler import Scheduler
+from pukumahi.harness.tool_user import ToolUser
 from pukumahi.harness.tools import Decision, RunEnded, RunParked, Tool, ToolRegistry
 from pukumahi.harness.wire import SentMessage, ThreadView
 from pukumahi.runner.memory_tools import memory_tools
 from pukumahi.runner.task_tools import task_tools
 from pukumahi.runner.thread_tools import thread_tools
-from pukumahi.runner.tools import ToolUser, workspace_tools
+from pukumahi.runner.tools import workspace_tools
 
 log = logging.getLogger(__name__)
 

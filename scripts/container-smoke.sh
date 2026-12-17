@@ -83,6 +83,14 @@ done
 as_tool ls /srv/pukumahi >/dev/null 2>&1 && fail "the Tool user entered /srv/pukumahi"
 as_tool sh -c 'cd /workspace && git init -q repo && cd repo && git status --short' \
     || fail "git does not work for the Tool user in the workspace"
+as_tool sh -c 'echo x > /usr/local/bin/left' 2>/dev/null && fail "the Tool user wrote the image"
+for scratch in /home/tool /tmp /var/tmp; do
+    as_tool sh -c "echo x > $scratch/left" || fail "the Tool user cannot write $scratch"
+done
+status="$(as_tool curl -s -o /dev/null -w '%{http_code}' "http://localhost:8765/threads")"
+[ "$status" = 403 ] || fail "the Tool user reached the Agent's API (HTTP $status)"
+[ "$(compose exec -T agent git config --system --get-all safe.directory | tr '\n' ' ')" = \
+    "/workspace /workspace/* " ] || fail "git trusts more than the workspace"
 cmp -s "$repo/permissions.example.yaml" "$PUKUMAHI_HOME/config/permissions.yaml" \
     || fail "permissions.yaml was changed"
 
@@ -105,6 +113,10 @@ compose restart agent
 compose up --detach --wait
 view="$(curl -fsS "$PUKUMAHI_URL/threads/$thread")" || fail "thread lost after restart"
 echo "$view" | grep -q "hello from the smoke test" || fail "thread content lost after restart"
+for scratch in /home/tool /tmp /var/tmp; do
+    compose exec -T agent test -e "$scratch/left" && fail "$scratch/left survived the restart"
+done
+as_tool sh -c 'echo x > /home/tool/left' || fail "the Tool user cannot write its new home"
 
 echo
 echo "SMOKE OK"

@@ -10,7 +10,7 @@ from pathlib import Path
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from pukumahi.harness.agent_config import ConfigError
-from pukumahi.runner.tools import ToolUser
+from pukumahi.harness.tool_user import ToolUser
 
 
 def local_timezone(env: Mapping[str, str], localtime: Path = Path("/etc/localtime")) -> ZoneInfo:
@@ -61,9 +61,5 @@ class Settings:
             agent_config_path=Path(e.get("PUKUMAHI_AGENT_CONFIG", "agent.yaml")).expanduser(),
             timezone=local_timezone(e),
             permissions_path=Path(e.get("PUKUMAHI_PERMISSIONS", "permissions.yaml")).expanduser(),
-            tool_user=ToolUser(
-                uid=int(e.get("PUKUMAHI_TOOL_UID", "10001")),
-                gid=int(e.get("PUKUMAHI_TOOL_GID", "10001")),
-                home=Path(e.get("PUKUMAHI_TOOL_HOME", "/tmp")),
-            ),
+            tool_user=ToolUser.from_env(e),
         )

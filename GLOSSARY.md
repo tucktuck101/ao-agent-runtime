@@ -46,6 +46,14 @@ _Avoid_: Allowlist entry, grant, policy
 An action the **Agent** can take beyond replying, such as reading or writing a file or running a shell command.
 _Avoid_: Function, skill, capability
 
+**Tool user**:
+The unprivileged account the commands of the bash **Tool** run as, so that a command can change the workspace but not the **Agent's state**, and cannot use the **Agent**'s own API. It applies when the **Agent** runs as root (the container); a local run keeps the person's own account and has none of that protection.
+_Avoid_: Sandbox user, worker account
+
+**Agent's state**:
+What only the **Agent** and the person may change, and which no **Tool** reaches: `agent.yaml`, `permissions.yaml`, **Memory** and the database, kept outside the workspace.
+_Avoid_: Config, internal files, data folder
+
 **Memory**:
 Plain-text notes the **Agent** keeps and reads across **Threads**, so facts it learned in one **Thread** are available in others.
 _Avoid_: Knowledge base, long-term memory, context

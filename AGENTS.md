@@ -11,7 +11,7 @@ Pukumahi: a Python template for always-on AI agents. Pi is its reference archite
 - `src/pukumahi/harness/`: the agent harness: the agent loop, Tools and providers, and the always-on core (ADR-0003): the `Agent` and its worker, Scheduler and Watches, Approvals and Permissions, Messages out, events. Must stay project-agnostic (nothing about what a particular agent is for). It depends on the `data` Storage protocol and `runner` tools, never on the surface below.
 - `src/pukumahi/data/`: the data layer.
 - `src/pukumahi/runner/`: the tool runner: every Tool the model can call (workspace, Memory, Task and Thread tools).
-- `src/pukumahi/` (outside `harness/`): the surface over the Agent: `api.py` (HTTP server), `client.py`, `cli.py`, `slash.py`, `tui/`, `serve.py` and `config.py` (process wiring). They may import `harness/`; it never imports them.
+- `src/pukumahi/` (outside `harness/`): the surface over the Agent: `api.py` (HTTP server) and `peers.py` (who opened a connection to it), `client.py`, `cli.py`, `slash.py`, `tui/`, `serve.py` and `config.py` (process wiring). They may import `harness/`; it never imports them.
 - `agent/`: application layer owned by projects created from the template.
 - `.agents/skills/` (symlinked in `.claude/skills/`): development skills from mattpocock/skills, tracked in `skills-lock.json`. Update with `npx skills@latest update`; do not hand-edit them unless deliberately forking.
 

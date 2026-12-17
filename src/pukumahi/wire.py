@@ -40,6 +40,7 @@ class ThreadView:
             "id": self.thread.id,
             "created_at": self.thread.created_at.isoformat(),
             "updated_at": self.thread.updated_at.isoformat(),
+            "failed": self.thread.failed,
             "messages": [_stored_to_dict(m) for m in self.messages],
         }
 
@@ -49,9 +50,15 @@ class ThreadView:
             id=raw["id"],
             created_at=datetime.fromisoformat(raw["created_at"]),
             updated_at=datetime.fromisoformat(raw["updated_at"]),
+            failed=raw["failed"],
         )
         messages = [_stored_from_dict(thread.id, m) for m in raw["messages"]]
         return cls(thread=thread, messages=messages)
+
+
+def retry_queued_text(thread_id: str) -> str:
+    """What `/retry` and the Agent's `retry_thread` Tool answer, so both read the same."""
+    return f"Thread {thread_id} is queued to run again."
 
 
 def summary_to_dict(summary: ThreadSummary) -> dict[str, Any]:
@@ -60,6 +67,7 @@ def summary_to_dict(summary: ThreadSummary) -> dict[str, Any]:
         "id": thread.id,
         "created_at": thread.created_at.isoformat(),
         "updated_at": thread.updated_at.isoformat(),
+        "failed": thread.failed,
         "unread": summary.unread,
         "last_message": _stored_to_dict(summary.last_message),
     }
@@ -70,6 +78,7 @@ def summary_from_dict(raw: dict[str, Any]) -> ThreadSummary:
         id=raw["id"],
         created_at=datetime.fromisoformat(raw["created_at"]),
         updated_at=datetime.fromisoformat(raw["updated_at"]),
+        failed=raw["failed"],
     )
     return ThreadSummary(thread, raw["unread"], _stored_from_dict(thread.id, raw["last_message"]))
 

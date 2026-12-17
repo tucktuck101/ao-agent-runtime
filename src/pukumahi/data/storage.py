@@ -21,11 +21,18 @@ class ThreadNotFound(Exception):
         self.thread_id = thread_id
 
 
+class ThreadNotFailed(Exception):
+    def __init__(self, thread_id: str) -> None:
+        super().__init__(f"thread {thread_id} has not failed")
+        self.thread_id = thread_id
+
+
 @dataclass(frozen=True)
 class Thread:
     id: str
     created_at: datetime
     updated_at: datetime  # latest activity; the Inbox sorts on it
+    failed: bool = False  # its latest work is in the dead letter (retry it with `retry_failed`)
 
 
 @dataclass(frozen=True)
@@ -201,9 +208,46 @@ class Storage(Protocol):
         ...
 
     async def claim_next_work(self, now: datetime) -> WorkItem | None:
-        """Take the oldest pending item and mark it running, or return None."""
+        """Take the next pending item that is due and mark it running, or return None.
+
+        Order: items put back by `requeue_interrupted` first, then oldest first. An item
+        waiting for a retry (`retry_work`) is skipped until its time has come."""
         ...
 
     async def complete_work(self, work_id: int, now: datetime) -> None: ...
 
-    async def fail_work(self, work_id: int, error: str, now: datetime) -> None: ...
+    async def retry_work(
+        self, work_id: int, error: str, not_before: datetime, now: datetime
+    ) -> None:
+        """The attempt failed: put the item back to pending, not to be claimed before
+        `not_before`."""
+        ...
+
+    async def next_retry_at(self) -> datetime | None:
+        """When the earliest item waiting for a retry is due, if any."""
+        ...
+
+    async def fail_work(self, work_id: int, error: str, now: datetime) -> None:
+        """Move the item to the dead letter: its Thread is now failed."""
+        ...
+
+    async def retry_failed(self, thread_id: str, now: datetime) -> WorkItem:
+        """Enqueue the Thread's dead-lettered work again (at the back of the queue) and return
+        the new pending item. Raises `ThreadNotFound`, and `ThreadNotFailed` unless the
+        Thread's latest work is in the dead letter."""
+        ...
+
+    async def requeue_interrupted(self, now: datetime) -> list[WorkItem]:
+        """Startup: work left `running` by a stopped Agent goes back to the front of the queue
+        (the stopped attempt does not count as a failure). Returns those items. Parked work
+        is not interrupted: it is waiting for an Approval."""
+        ...
+
+    async def park_work(self, work_id: int, now: datetime) -> None:
+        """Take a running item out of the queue until `unpark_work` (waiting for an Approval).
+        Parking is not an attempt and not a failure."""
+        ...
+
+    async def unpark_work(self, work_id: int, now: datetime) -> None:
+        """Make a parked item pending again, in its original place in the queue."""
+        ...

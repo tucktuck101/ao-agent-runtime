@@ -11,6 +11,8 @@ PUKUMAHI_PROVIDER=fake uv run pukumahi-agent &   # or set OPENROUTER_API_KEY and
 uv run pukumahi send "hello"                     # --no-wait prints the Thread ID; --thread ID continues one
 ```
 
+The Agent keeps **Memory** as Markdown files in `$PUKUMAHI_MEMORY` (default `~/pukumahi/memory`, outside the workspace): an `index.md` it sees on every turn plus topic files it reads on demand. Say "remember that…" / "forget that…", or use `uv run pukumahi send "/remember <fact>"`, `"/forget <fact>"` and `"/memory"`. You can edit the files too.
+
 The Agent's name, system prompt and model live in `agent.yaml` (path: `$PUKUMAHI_AGENT_CONFIG`, default `./agent.yaml`). Edit it while the Agent runs; the next model call uses the new values. An invalid edit is logged and the last good config stays in use. The OpenRouter key stays in the environment.
 
 Every Tool action (`read`, `write` and `bash`, reads included) needs your **Approval** unless a **Permission** in `permissions.yaml` allows it (`$PUKUMAHI_PERMISSIONS`, default `./permissions.yaml`). The file ships empty with commented examples. Answer an Approval with approve once, always allow (the Agent appends the Permission to the file) or deny (which ends the Run). Edits to the file apply to the next action. Tools cannot read or change it, but `bash` is not sandboxed: a command you approve can edit any file the Agent can write, so read the command before approving.
@@ -21,7 +23,7 @@ The Agent runs in a container, started with `docker compose`, and keeps running 
 
 ```bash
 colima start                  # once; Colima shares only $HOME with its VM
-make container-init           # creates ~/pukumahi/{workspace,config,.env}; edit .env (OPENROUTER_API_KEY)
+make container-init           # creates ~/pukumahi/{workspace,memory,config,.env}; edit .env (OPENROUTER_API_KEY)
 make container-up             # docker compose up --detach --build --wait
 uv run pukumahi send "hello"
 make container-down           # stop (state is kept in the `data` volume)
@@ -30,6 +32,7 @@ make container-down           # stop (state is kept in the `data` volume)
 | On the Mac | In the container | |
 |---|---|---|
 | `~/pukumahi/workspace` | `/workspace` | shared with the Agent |
+| `~/pukumahi/memory/` | `/memory` | the Agent's Memory: plain Markdown (`index.md` plus topic files) you can read and edit |
 | `~/pukumahi/config/` | `/config` | `agent.yaml` and `permissions.yaml`; a directory, not single files, so editors that replace a file on save keep working |
 | `~/pukumahi/.env` | environment | `TZ`, `OPENROUTER_API_KEY`, `GITHUB_TOKEN`, ...; never in the image |
 | (named volume `data`) | `/data` | SQLite; survives `docker compose restart` |

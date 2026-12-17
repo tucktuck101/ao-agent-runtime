@@ -629,3 +629,21 @@ async def test_send_will_not_offer_always_allow_for_what_cannot_be_allowed_for_g
     assert "[a] always allow" not in result.stderr
     assert "cannot be always allowed" in result.stderr
     assert rules(harness) == [{"tool": "bash", "pattern": "*"}]
+
+
+async def test_a_scheduled_run_asks_in_its_own_thread_and_continues_when_approved(
+    harness: AgentHarness,
+) -> None:
+    harness.provider.add(CallTool("bash", {"command": "echo checked"}, id="1"), "all checked")
+    await harness.client.create_timer("check things", in_seconds=60)
+    async with harness.client.events() as events:
+        await harness.clock.advance(60)
+        [out] = await take(events, 1, types={MESSAGE_OUT})
+
+    assert out.data["kind"] == "approval"
+    approval = await next_approval(harness)
+    assert approval.thread_id == out.thread_id
+    await harness.client.answer_approval(approval.id, "once")
+    await eventually(lambda: len(harness.provider.calls) == 2)
+    results = await tool_results(harness, out.thread_id)
+    assert [r.text for r in results] == ["checked\n"]

@@ -108,7 +108,9 @@ async def test_model_sees_tool_results_and_the_tool_definitions(harness: AgentHa
     await harness.client.send("run it")
 
     (_, first), (_, second) = harness.provider.calls
-    assert {t.name for t in first.tools} == {"read", "write", "bash"}
+    names = {t.name for t in first.tools}
+    assert {"read", "write", "bash", "remember", "forget", "read_memory"} <= names
+    assert {"create_schedule", "create_timer", "list_tasks", "cancel_task"} <= names
     assert all(t.parameters["type"] == "object" for t in first.tools)
     assert second.messages[-1] == ToolResultMessage("b1", "bash", "hi\n")
 

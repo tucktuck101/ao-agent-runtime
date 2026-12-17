@@ -12,9 +12,17 @@ from urllib.parse import quote
 
 import aiohttp
 
-from pukumahi.data.storage import Approval, ApprovalAnswer, ThreadSummary
+from pukumahi.data.memory import MemoryView
+from pukumahi.data.storage import Approval, ApprovalAnswer, Task, ThreadSummary
 from pukumahi.events import HELLO, REPLY_DELTA, REPLY_DONE, REPLY_FAILED, TOOL_STARTED, Event
-from pukumahi.wire import SentMessage, ThreadView, approval_from_dict, summary_from_dict
+from pukumahi.wire import (
+    SentMessage,
+    ThreadView,
+    approval_from_dict,
+    memory_from_dict,
+    summary_from_dict,
+    task_from_dict,
+)
 
 
 class AgentError(Exception):
@@ -109,6 +117,41 @@ class AgentClient:
         `deny` (ends the Run). Raises `AgentError` if it was already answered."""
         body = await self._request("POST", f"/approvals/{approval_id}/answer", {"answer": answer})
         return approval_from_dict(body)
+
+    async def list_tasks(self) -> list[Task]:
+        """The active Tasks (Schedules and Timers)."""
+        body = await self._request("GET", "/tasks")
+        return [task_from_dict(raw) for raw in body["tasks"]]
+
+    async def create_schedule(self, cron: str, prompt: str) -> Task:
+        """Create a Schedule from a five-field cron expression (read in the Agent's local
+        time zone)."""
+        body = {"kind": "schedule", "cron": cron, "prompt": prompt}
+        return task_from_dict(await self._request("POST", "/tasks", body))
+
+    async def create_timer(
+        self, prompt: str, *, in_seconds: float | None = None, at: str | None = None
+    ) -> Task:
+        """Create a Timer due in `in_seconds`, or at `at` (ISO date and time, local)."""
+        body = {"kind": "timer", "prompt": prompt, "in_seconds": in_seconds, "at": at}
+        return task_from_dict(await self._request("POST", "/tasks", body))
+
+    async def cancel_task(self, task_id: int) -> Task:
+        return task_from_dict(await self._request("POST", f"/tasks/{task_id}/cancel"))
+
+    async def get_memory(self) -> MemoryView:
+        return memory_from_dict(await self._request("GET", "/memory"))
+
+    async def remember(self, fact: str, topic: str | None = None) -> str:
+        """Save a fact; returns what the Agent did. Raises `AgentError` if it is rejected."""
+        body = await self._request("POST", "/memory/remember", {"fact": fact, "topic": topic})
+        return str(body["text"])
+
+    async def forget(self, fact: str) -> str:
+        """Remove a fact; returns what was removed. Raises `AgentError` if no single stored
+        fact matches."""
+        body = await self._request("POST", "/memory/forget", {"fact": fact})
+        return str(body["text"])
 
     @asynccontextmanager
     async def events(self, *, replay: bool = False) -> AsyncIterator[AsyncIterator[Event]]:

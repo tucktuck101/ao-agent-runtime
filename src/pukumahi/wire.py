@@ -9,7 +9,15 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
 
-from pukumahi.data.storage import Approval, OutMessage, StoredMessage, Thread, ThreadSummary
+from pukumahi.data.memory import MemoryView
+from pukumahi.data.storage import (
+    Approval,
+    OutMessage,
+    StoredMessage,
+    Task,
+    Thread,
+    ThreadSummary,
+)
 from pukumahi.events import MESSAGE_OUT, Event
 from pukumahi.harness.messages import message_from_dict, message_to_dict
 
@@ -109,6 +117,39 @@ def approval_event(type: str, approval: Approval) -> Event:
     return Event(type, approval.thread_id, data)
 
 
+def task_to_dict(task: Task) -> dict[str, Any]:
+    return {
+        "id": task.id,
+        "kind": task.kind,
+        "prompt": task.prompt,
+        "status": task.status,
+        "trigger": task.trigger,
+        "next_due_at": task.next_due_at.isoformat() if task.next_due_at else None,
+        "created_at": task.created_at.isoformat(),
+        "last_run_at": task.last_run_at.isoformat() if task.last_run_at else None,
+        "run_count": task.run_count,
+    }
+
+
+def task_from_dict(raw: dict[str, Any]) -> Task:
+    def moment(key: str) -> datetime | None:
+        return datetime.fromisoformat(raw[key]) if raw[key] else None
+
+    created_at = moment("created_at")
+    assert created_at is not None
+    return Task(
+        id=raw["id"],
+        kind=raw["kind"],
+        prompt=raw["prompt"],
+        status=raw["status"],
+        trigger=raw["trigger"],
+        next_due_at=moment("next_due_at"),
+        created_at=created_at,
+        last_run_at=moment("last_run_at"),
+        run_count=raw["run_count"],
+    )
+
+
 def out_message_event(out: OutMessage) -> Event:
     """How a Message out travels on the event stream."""
     return Event(MESSAGE_OUT, out.thread_id, {"id": out.id, "kind": out.kind, **out.payload})
@@ -129,3 +170,11 @@ def _stored_from_dict(thread_id: str, raw: dict[str, Any]) -> StoredMessage:
         message=message_from_dict(raw["message"]),
         created_at=datetime.fromisoformat(raw["created_at"]),
     )
+
+
+def memory_to_dict(view: MemoryView) -> dict[str, Any]:
+    return {"index": view.index, "topics": view.topics}
+
+
+def memory_from_dict(raw: dict[str, Any]) -> MemoryView:
+    return MemoryView(index=raw["index"], topics=raw["topics"])

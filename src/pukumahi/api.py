@@ -2,6 +2,9 @@
 
     POST /messages        {"thread_id": str | null, "text": str} -> SentMessage
     GET  /threads/{id}    -> ThreadView
+    GET  /memory          -> {"index": str, "topics": {name: str}}
+    POST /memory/remember {"fact": str, "topic": str | null} -> {"text": str}
+    POST /memory/forget   {"fact": str} -> {"text": str}
     GET  /threads         -> {"threads": [ThreadSummary]}   (the Inbox)
     POST /threads/{id}/read                                  mark the Thread read
     GET  /events[?replay=1]  text/event-stream of `Event`s (first one is `hello`); with
@@ -9,6 +12,11 @@
     POST /messages-out/ack {"ids": [int]}                    mark Messages out delivered
     GET  /approvals[?thread_id=ID]  -> {"approvals": [Approval]}   the pending ones
     POST /approvals/{id}/answer {"answer": "once"|"always"|"deny"} -> Approval
+    GET  /tasks           -> {"tasks": [Task]}              the active Tasks
+    POST /tasks           {"kind": "schedule", "prompt": str, "cron": str}
+                          {"kind": "timer", "prompt": str, "in_seconds": number | "at": str}
+                          -> Task
+    POST /tasks/{id}/cancel                                  -> the cancelled Task
 
 Errors are `{"error": str}` with a 4xx status. Handlers only translate HTTP to `Agent`
 operations; behaviour lives in `Agent`.
@@ -23,10 +31,25 @@ from typing import Any
 from aiohttp import web
 
 from pukumahi.agent import Agent, AlwaysAllowUnavailable, ApprovalPending
-from pukumahi.data.storage import ApprovalNotFound, ApprovalNotPending, ThreadNotFound
+from pukumahi.data.memory import MemoryRejected
+from pukumahi.data.storage import (
+    ApprovalNotFound,
+    ApprovalNotPending,
+    TaskNotActive,
+    TaskNotFound,
+    ThreadNotFound,
+)
 from pukumahi.events import HELLO, MESSAGE_OUT, Event
 from pukumahi.permissions import PermissionsError
-from pukumahi.wire import SentMessage, approval_to_dict, out_message_event, summary_to_dict
+from pukumahi.scheduler import TaskError
+from pukumahi.wire import (
+    SentMessage,
+    approval_to_dict,
+    memory_to_dict,
+    out_message_event,
+    summary_to_dict,
+    task_to_dict,
+)
 
 AGENT = web.AppKey("agent", Agent)
 
@@ -41,7 +64,13 @@ def build_app(agent: Agent) -> web.Application:
     app.router.add_post("/messages-out/ack", ack_messages_out)
     app.router.add_get("/approvals", list_approvals)
     app.router.add_post("/approvals/{approval_id}/answer", answer_approval)
+    app.router.add_get("/tasks", list_tasks)
+    app.router.add_post("/tasks", create_task)
+    app.router.add_post("/tasks/{task_id}/cancel", cancel_task)
     app.router.add_get("/events", get_events)
+    app.router.add_get("/memory", get_memory)
+    app.router.add_post("/memory/remember", post_remember)
+    app.router.add_post("/memory/forget", post_forget)
     return app
 
 
@@ -124,6 +153,99 @@ async def answer_approval(request: web.Request) -> web.Response:
     except AlwaysAllowUnavailable as exc:
         return _error(400, str(exc))
     return web.json_response(approval_to_dict(approval))
+
+
+async def list_tasks(request: web.Request) -> web.Response:
+    tasks = await request.app[AGENT].list_tasks()
+    return web.json_response({"tasks": [task_to_dict(t) for t in tasks]})
+
+
+async def create_task(request: web.Request) -> web.Response:
+    agent = request.app[AGENT]
+    try:
+        body = await request.json()
+        kind, prompt = body["kind"], body["prompt"]
+        cron = body.get("cron", "")
+        in_seconds, at = body.get("in_seconds"), body.get("at")
+        if kind not in ("schedule", "timer") or not isinstance(prompt, str):
+            raise ValueError
+        if kind == "schedule" and not isinstance(cron, str):
+            raise ValueError
+        if in_seconds is not None and (
+            isinstance(in_seconds, bool) or not isinstance(in_seconds, int | float)
+        ):
+            raise ValueError
+        if at is not None and not isinstance(at, str):
+            raise ValueError
+    except (ValueError, KeyError, TypeError):
+        return _error(
+            400,
+            'body must be {"kind": "schedule", "prompt": str, "cron": str} or '
+            '{"kind": "timer", "prompt": str, "in_seconds": number} (or "at": str)',
+        )
+    try:
+        if kind == "schedule":
+            task = await agent.create_schedule(cron, prompt)
+        else:
+            task = await agent.create_timer(prompt, in_seconds=in_seconds, at=at)
+    except TaskError as exc:
+        return _error(400, str(exc))
+    return web.json_response(task_to_dict(task))
+
+
+async def cancel_task(request: web.Request) -> web.Response:
+    try:
+        task_id = int(request.match_info["task_id"])
+    except ValueError:
+        return _error(400, "task id must be an integer")
+    try:
+        task = await request.app[AGENT].cancel_task(task_id)
+    except TaskNotFound as exc:
+        return _error(404, str(exc))
+    except TaskNotActive as exc:
+        return _error(409, str(exc))
+    return web.json_response(task_to_dict(task))
+
+
+async def get_memory(request: web.Request) -> web.Response:
+    return web.json_response(memory_to_dict(await request.app[AGENT].read_memory()))
+
+
+async def _memory_body(request: web.Request, *, topic: bool) -> tuple[str, str | None]:
+    """The `fact` (and optional `topic`) of a Memory request; ValueError if malformed."""
+    try:
+        body = await request.json()
+        fact = body["fact"]
+        topic_name = body.get("topic") if topic else None
+    except (ValueError, KeyError, TypeError, AttributeError):
+        raise ValueError from None
+    if not isinstance(fact, str) or not (topic_name is None or isinstance(topic_name, str)):
+        raise ValueError
+    return fact, topic_name
+
+
+async def post_remember(request: web.Request) -> web.Response:
+    try:
+        fact, topic = await _memory_body(request, topic=True)
+    except ValueError:
+        return _error(400, 'body must be {"fact": string, "topic": string | null}')
+    try:
+        text = await request.app[AGENT].remember(fact, topic)
+    except MemoryRejected as exc:
+        return _error(400, str(exc))
+    return web.json_response({"text": text})
+
+
+async def post_forget(request: web.Request) -> web.Response:
+    try:
+        fact, _ = await _memory_body(request, topic=False)
+    except ValueError:
+        return _error(400, 'body must be {"fact": string}')
+    try:
+        text = await request.app[AGENT].forget(fact)
+    except MemoryRejected as exc:
+        return _error(400, str(exc))
+    return web.json_response({"text": text})
 
 
 async def get_events(request: web.Request) -> web.StreamResponse:

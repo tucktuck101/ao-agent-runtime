@@ -9,18 +9,22 @@ import logging
 from collections.abc import Awaitable, Callable, Sequence
 from pathlib import Path
 from typing import Any
+from zoneinfo import ZoneInfo
 
 from aiohttp import web
 
 from pukumahi.config import AgentConfig
+from pukumahi.data.memory import Memory, MemoryView
 from pukumahi.data.storage import (
     Approval,
     ApprovalAnswer,
     ApprovalNotFound,
     ApprovalNotPending,
+    Firing,
     OutMessage,
     Storage,
     StoredMessage,
+    Task,
     ThreadNotFound,
     ThreadSummary,
     WorkItem,
@@ -33,6 +37,7 @@ from pukumahi.events import (
     REPLY_DONE,
     REPLY_FAILED,
     REPLY_STARTED,
+    TASK_FIRED,
     TOOL_FINISHED,
     TOOL_STARTED,
     Event,
@@ -59,7 +64,10 @@ from pukumahi.harness.tools import (
     ToolRegistry,
 )
 from pukumahi.permissions import Allowed, Ask, Permissions, Refused, Rule
+from pukumahi.runner.memory_tools import memory_tools
+from pukumahi.runner.task_tools import task_tools
 from pukumahi.runner.tools import workspace_tools
+from pukumahi.scheduler import Scheduler
 from pukumahi.wire import ThreadView, approval_event, out_message_event
 
 log = logging.getLogger(__name__)
@@ -98,7 +106,9 @@ class Agent:
         provider: Provider,
         clock: Clock,
         workspace: Path,
+        memory_dir: Path,
         config: Callable[[], AgentConfig],
+        timezone: ZoneInfo,
         permissions_path: Path,
         host: str = "127.0.0.1",
         port: int = 0,
@@ -108,8 +118,15 @@ class Agent:
         self.clock = clock
         self.workspace = workspace
         self.config = config  # called before every model call (live reload swaps it)
-        # Tools the model can call. Later tickets register theirs (Memory, Task: gated=False).
-        self.tools = ToolRegistry(workspace_tools(workspace))
+        if memory_dir.resolve().is_relative_to(workspace.resolve()):
+            raise ValueError(f"the Memory folder {memory_dir} must be outside the workspace")
+        self.memory = Memory(memory_dir)
+        # Owns Tasks; `timezone` is the local zone Schedules are read in.
+        self.scheduler = Scheduler(storage, clock, timezone, self._task_fired)
+        # Tools the model can call (Memory and Task tools are not gated by Permissions).
+        self.tools = ToolRegistry(
+            [*workspace_tools(workspace), *memory_tools(self.memory), *task_tools(self.scheduler)]
+        )
         self.permissions = Permissions(permissions_path, workspace)
         # Asked before every call to a gated Tool: allow it by a Permission, or park the Run
         # on an Approval. Tests may replace it.
@@ -138,8 +155,10 @@ class Agent:
         self._port = self._runner.addresses[0][1]
         self._worker = asyncio.create_task(self._work_forever(), name="agent-worker")
         self._wake.set()  # pick up work left pending by an earlier run
+        self.scheduler.start()
 
     async def stop(self) -> None:
+        await self.scheduler.stop()
         self.events.close()  # ends open event streams so the server can shut down
         if self._runner is not None:
             await self._runner.cleanup()
@@ -293,12 +312,50 @@ class Agent:
         )
         return Park(approval.id)
 
+    async def list_tasks(self) -> list[Task]:
+        """The active Tasks."""
+        return await self.scheduler.list_tasks()
+
+    async def create_schedule(self, cron: str, prompt: str) -> Task:
+        """Raises `TaskError`."""
+        return await self.scheduler.create_schedule(cron, prompt)
+
+    async def create_timer(
+        self, prompt: str, *, in_seconds: float | None = None, at: str | None = None
+    ) -> Task:
+        """Raises `TaskError`."""
+        return await self.scheduler.create_timer(prompt, in_seconds=in_seconds, at=at)
+
+    async def cancel_task(self, task_id: int) -> Task:
+        """Raises `TaskNotFound`, `TaskNotActive`."""
+        return await self.scheduler.cancel_task(task_id)
+
+    def _task_fired(self, firing: Firing) -> None:
+        """A Task fired: its Run is queued as Work in and its Thread is in the Inbox."""
+        self._wake.set()
+        self.events.publish(
+            Event(
+                TASK_FIRED, firing.thread_id, {"task_id": firing.task_id, "run_id": firing.run_id}
+            )
+        )
+
     async def get_thread(self, thread_id: str) -> ThreadView:
         """Raises `ThreadNotFound`."""
         thread = await self.storage.get_thread(thread_id)
         if thread is None:
             raise ThreadNotFound(thread_id)
         return ThreadView(thread, await self.storage.list_messages(thread_id))
+
+    async def read_memory(self) -> MemoryView:
+        return await self.memory.view()
+
+    async def remember(self, fact: str, topic: str | None = None) -> str:
+        """Raises `MemoryRejected`."""
+        return await self.memory.remember(fact, topic)
+
+    async def forget(self, fact: str) -> str:
+        """Raises `MemoryRejected`."""
+        return await self.memory.forget(fact)
 
     # Worker: one item of Work in at a time, in arrival order
 
@@ -381,7 +438,12 @@ class Agent:
 
         def settings() -> ModelChoice:
             config = self.config()
-            return ModelChoice(config.model, config.system_prompt)
+            # The Memory index is rebuilt on every model call, so it is in view from the first
+            # turn of every Thread and follows what `remember`/`forget` change mid-Run.
+            return ModelChoice(
+                config.model,
+                f"{config.system_prompt}\n\n{self.memory.prompt_section()}\n\n{self._time_section()}",
+            )
 
         await run_agent_loop(
             self.provider,
@@ -393,6 +455,12 @@ class Agent:
         )
         assert run.last_assistant is not None
         return run.last_assistant
+
+    def _time_section(self) -> str:
+        """Tells the model the time, which it cannot know; Tasks are created against it."""
+        now = self.scheduler.now_local()
+        zone = self.scheduler.zone_name
+        return f"# Time\nThe current local time is {now:%A %Y-%m-%d %H:%M} ({zone})."
 
 
 class _ChatRun:

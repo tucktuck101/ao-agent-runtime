@@ -30,16 +30,23 @@ async def run(settings: Settings) -> None:
         config = AgentConfigFile.load(settings.agent_config_path)
     except ConfigError as e:
         raise SystemExit(str(e)) from e
-    agent = Agent(
-        storage=await SqliteStorage.open(settings.db_path),
-        provider=make_provider(settings),
-        clock=SystemClock(),
-        workspace=settings.workspace,
-        config=config,
-        permissions_path=settings.permissions_path,
-        host=settings.host,
-        port=settings.port,
-    )
+    storage = await SqliteStorage.open(settings.db_path)
+    try:
+        agent = Agent(
+            storage=storage,
+            provider=make_provider(settings),
+            clock=SystemClock(),
+            workspace=settings.workspace,
+            timezone=settings.timezone,
+            memory_dir=settings.memory_dir,
+            config=config,
+            permissions_path=settings.permissions_path,
+            host=settings.host,
+            port=settings.port,
+        )
+    except ValueError as e:
+        await storage.close()
+        raise SystemExit(str(e)) from e
     await agent.start()
     logging.getLogger(__name__).info("Agent listening on %s", agent.url)
     stop = asyncio.Event()
@@ -54,4 +61,8 @@ async def run(settings: Settings) -> None:
 
 def main() -> None:
     logging.basicConfig(level=logging.INFO)
-    asyncio.run(run(Settings.from_env()))
+    try:
+        settings = Settings.from_env()
+    except ConfigError as e:
+        raise SystemExit(str(e)) from e
+    asyncio.run(run(settings))

@@ -105,7 +105,51 @@ class Approval:
     answered_at: datetime | None
 
 
-WorkKind = Literal["chat", "approval"]
+# A Task is a standing instruction the Agent carries out on its own (`schedule`: recurring,
+# `timer`: once; #10 adds `watch`). `trigger` is the kind's JSON settings, always with the
+# `tz` name the times are shown in; `next_due_at` is when the Scheduler must look at it next
+# (None once it has nothing left to do).
+TaskKind = Literal["schedule", "timer"]
+TaskStatus = Literal["active", "done", "cancelled"]
+
+
+class TaskNotFound(Exception):
+    def __init__(self, task_id: int) -> None:
+        super().__init__(f"no such task: {task_id}")
+        self.task_id = task_id
+
+
+class TaskNotActive(Exception):
+    def __init__(self, task_id: int, status: str) -> None:
+        super().__init__(f"task {task_id} is already {status}")
+        self.task_id = task_id
+
+
+@dataclass(frozen=True)
+class Task:
+    id: int
+    kind: TaskKind
+    prompt: str  # what the Agent is told at every Run
+    status: TaskStatus
+    trigger: dict[str, Any]
+    next_due_at: datetime | None
+    created_at: datetime
+    last_run_at: datetime | None
+    run_count: int
+
+
+@dataclass(frozen=True)
+class Firing:
+    """One Run: a firing of a Task, with the new Thread it started."""
+
+    run_id: int
+    task_id: int
+    thread_id: str
+
+
+# `chat`: answer a person's message. `run`: carry out a Task's firing; the Thread holds the
+# Task's prompt as its first message and the item is handled exactly like a chat.
+WorkKind = Literal["chat", "run", "approval"]
 
 
 @dataclass(frozen=True)
@@ -197,6 +241,43 @@ class Storage(Protocol):
     async def drop_approval(self, approval_id: int, now: datetime) -> Approval:
         """Mark a pending Approval dropped; nothing resumes. Raises `ApprovalNotFound`,
         `ApprovalNotPending`."""
+        ...
+
+    # Tasks and Runs
+    async def create_task(
+        self,
+        kind: TaskKind,
+        prompt: str,
+        trigger: dict[str, Any],
+        next_due_at: datetime,
+        now: datetime,
+    ) -> Task: ...
+
+    async def get_task(self, task_id: int) -> Task | None: ...
+
+    async def list_tasks(self) -> list[Task]:
+        """The active Tasks, oldest first."""
+        ...
+
+    async def cancel_task(self, task_id: int) -> Task:
+        """Raises `TaskNotFound`, or `TaskNotActive` if it already finished or was cancelled."""
+        ...
+
+    async def due_tasks(self, now: datetime) -> list[Task]:
+        """Active Tasks whose `next_due_at` has passed, earliest first."""
+        ...
+
+    async def next_due_at(self) -> datetime | None:
+        """When the earliest active Task is next due."""
+        ...
+
+    async def fire_task(
+        self, task: Task, now: datetime, next_due_at: datetime | None
+    ) -> Firing | None:
+        """Atomically start a Run of `task` (as read by `due_tasks`): new Thread holding the
+        Task's prompt, a `run` work item, and the Task moved on to `next_due_at` (None: done).
+        Returns None, changing nothing, if the Task was cancelled or already fired since it
+        was read, so a firing can never happen twice."""
         ...
 
     # Work in

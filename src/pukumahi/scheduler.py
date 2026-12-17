@@ -1,0 +1,241 @@
+"""The Scheduler: owns Tasks. It stores them, decides when each is due, and starts a Run
+(a new Thread plus a `run` item of Work in) every time one fires.
+
+Time comes only from the clock. Due-ness is a pure function of the stored `next_due_at` and
+`clock.now()`, so `tick()` is deterministic and tests drive it by advancing a `ManualClock`.
+Firing a Task and moving its `next_due_at` on are one storage transaction, so a restart can
+neither lose nor repeat a firing. A Task that fell due while the Agent was down fires once
+when it comes back and is then rescheduled from the current time (missed firings coalesce).
+
+Each kind of Task is a `TriggerKind`: how its first and next due times are worked out. A new
+kind (a Watch, #10) is another `TriggerKind` registered in `Scheduler.kinds`.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import logging
+from collections.abc import Callable
+from datetime import UTC, datetime, timedelta, tzinfo
+from typing import Any, Protocol
+from zoneinfo import ZoneInfo
+
+from cronsim import CronSim, CronSimError
+
+from pukumahi.data.storage import Firing, Storage, Task, TaskKind
+from pukumahi.harness.clock import Clock
+
+log = logging.getLogger(__name__)
+
+# How long the scheduler sleeps at most; a ceiling so a wall clock that jumped (the Mac slept)
+# is noticed. Creating or cancelling a Task wakes it at once.
+MAX_SLEEP = 30.0
+
+
+class TaskError(Exception):
+    """The request for a Task is invalid; the message says why and is shown to the person."""
+
+
+class TriggerKind(Protocol):
+    """When a kind of Task is due. `trigger` is the Task's stored settings (with its `tz`)."""
+
+    def first_due(self, trigger: dict[str, Any], now: datetime) -> datetime:
+        """When a new Task is first due. Raises `TaskError` if the settings are no good."""
+        ...
+
+    def next_due(self, trigger: dict[str, Any], now: datetime) -> datetime | None:
+        """When it is due after firing at `now`; None when it has nothing left to do."""
+        ...
+
+
+class ScheduleKind:
+    """Recurring: a five-field cron expression, read in the Task's time zone."""
+
+    def first_due(self, trigger: dict[str, Any], now: datetime) -> datetime:
+        return self._next(trigger, now)
+
+    def next_due(self, trigger: dict[str, Any], now: datetime) -> datetime | None:
+        return self._next(trigger, now)
+
+    def upcoming(self, trigger: dict[str, Any], now: datetime, count: int) -> list[datetime]:
+        """The next `count` firing times after `now`."""
+        times: list[datetime] = []
+        for _ in range(count):
+            now = self._next(trigger, now)
+            times.append(now)
+        return times
+
+    @staticmethod
+    def _next(trigger: dict[str, Any], after: datetime) -> datetime:
+        cron = trigger["cron"]
+        local = after.astimezone(ZoneInfo(trigger["tz"]))
+        try:
+            due = next(CronSim(cron, local), None)
+        except CronSimError as exc:
+            raise TaskError(f"invalid cron expression {cron!r}: {exc}") from exc
+        if due is None:
+            raise TaskError(f"cron expression {cron!r} never fires")
+        return due.astimezone(UTC)
+
+
+class TimerKind:
+    """Once: due at the instant stored in `trigger["at"]` (ISO, UTC)."""
+
+    def first_due(self, trigger: dict[str, Any], now: datetime) -> datetime:
+        due = datetime.fromisoformat(trigger["at"])
+        if due <= now:
+            raise TaskError("that time is not in the future")
+        return due
+
+    def next_due(self, trigger: dict[str, Any], now: datetime) -> datetime | None:
+        return None
+
+
+class Scheduler:
+    """Usage: create/list/cancel Tasks; `start()` runs the loop that fires them, `stop()` ends it.
+
+    `on_fired` is called after each firing is stored (the Agent wakes its worker and tells the
+    clients). `timezone` is the local zone new Tasks are created in.
+    """
+
+    def __init__(
+        self,
+        storage: Storage,
+        clock: Clock,
+        timezone: tzinfo,
+        on_fired: Callable[[Firing], None],
+    ) -> None:
+        self._storage = storage
+        self._clock = clock
+        self._zone = timezone
+        self._on_fired = on_fired
+        self.kinds: dict[TaskKind, TriggerKind] = {"schedule": ScheduleKind(), "timer": TimerKind()}
+        self._changed = asyncio.Event()
+        self._loop: asyncio.Task[None] | None = None
+
+    # Lifecycle
+
+    def start(self) -> None:
+        self._loop = asyncio.create_task(self._run(), name="scheduler")
+
+    async def stop(self) -> None:
+        if self._loop is not None:
+            self._loop.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await self._loop
+            self._loop = None
+
+    # Tasks
+
+    @property
+    def zone_name(self) -> str:
+        return str(self._zone)
+
+    def now_local(self) -> datetime:
+        return self._clock.now().astimezone(self._zone)
+
+    async def create_schedule(self, cron: str, prompt: str) -> Task:
+        """Raises `TaskError`."""
+        fields = cron.split()
+        if len(fields) != 5:
+            raise TaskError(
+                f"a cron expression has 5 fields (minute hour day-of-month month weekday), "
+                f"got {len(fields)}: {cron!r}"
+            )
+        return await self._create("schedule", prompt, {"cron": " ".join(fields)})
+
+    async def create_timer(
+        self, prompt: str, *, in_seconds: float | None = None, at: str | None = None
+    ) -> Task:
+        """A Timer due `in_seconds` from now, or at `at` (an ISO date and time, in the local
+        time zone unless it carries an offset). Exactly one. Raises `TaskError`."""
+        if (in_seconds is None) == (at is None):
+            raise TaskError("give either in_seconds or at, not both or neither")
+        now = self._clock.now()
+        if in_seconds is not None:
+            if in_seconds <= 0:
+                raise TaskError("in_seconds must be positive")
+            due = now + timedelta(seconds=in_seconds)
+        else:
+            assert at is not None
+            try:
+                parsed = datetime.fromisoformat(at)
+            except ValueError:
+                raise TaskError(
+                    f"not a date and time: {at!r} (use e.g. 2026-01-31T09:30)"
+                ) from None
+            due = (parsed if parsed.tzinfo else parsed.replace(tzinfo=self._zone)).astimezone(UTC)
+        return await self._create("timer", prompt, {"at": due.isoformat()})
+
+    async def list_tasks(self) -> list[Task]:
+        return await self._storage.list_tasks()
+
+    async def cancel_task(self, task_id: int) -> Task:
+        """Raises `TaskNotFound`, `TaskNotActive`."""
+        task = await self._storage.cancel_task(task_id)
+        self._changed.set()
+        return task
+
+    def upcoming(self, task: Task, count: int) -> list[datetime]:
+        """The next firing times of an active Task (a Timer has one)."""
+        if task.next_due_at is None:
+            return []
+        kind = self.kinds[task.kind]
+        if isinstance(kind, ScheduleKind):
+            return kind.upcoming(task.trigger, self._clock.now(), count)
+        return [task.next_due_at]
+
+    async def _create(self, kind: TaskKind, prompt: str, trigger: dict[str, Any]) -> Task:
+        if not prompt.strip():
+            raise TaskError("the prompt (what to do each time) is empty")
+        trigger = {**trigger, "tz": self.zone_name}
+        now = self._clock.now()
+        first_due = self.kinds[kind].first_due(trigger, now)
+        task = await self._storage.create_task(kind, prompt.strip(), trigger, first_due, now)
+        self._changed.set()
+        return task
+
+    # Firing
+
+    async def tick(self) -> list[Firing]:
+        """Fire every Task that is due at the clock's current time."""
+        now = self._clock.now()
+        fired: list[Firing] = []
+        for task in await self._storage.due_tasks(now):
+            next_due = self.kinds[task.kind].next_due(task.trigger, now)
+            firing = await self._storage.fire_task(task, now, next_due)
+            if firing is not None:
+                fired.append(firing)
+                self._on_fired(firing)
+        return fired
+
+    async def _run(self) -> None:
+        while True:
+            self._changed.clear()  # changes from here on are seen by the nap below
+            try:
+                await self.tick()
+                due = await self._storage.next_due_at()
+            except Exception:
+                log.exception("scheduler tick failed")
+                due = None
+            wait = MAX_SLEEP
+            if due is not None:
+                wait = min(MAX_SLEEP, max(0.0, (due - self._clock.now()).total_seconds()))
+            await self._nap(wait)
+
+    async def _nap(self, seconds: float) -> None:
+        """Wait until `seconds` pass on the clock or a Task is created or cancelled."""
+        if seconds <= 0:
+            await asyncio.sleep(0)
+            return
+        sleep = asyncio.ensure_future(self._clock.sleep(seconds))
+        changed = asyncio.ensure_future(self._changed.wait())
+        # Let the sleep register its deadline before anything else (a test advancing a manual
+        # clock) can move the clock: the deadline is then measured from the time computed above.
+        await asyncio.sleep(0)
+        try:
+            await asyncio.wait({sleep, changed}, return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            sleep.cancel()
+            changed.cancel()

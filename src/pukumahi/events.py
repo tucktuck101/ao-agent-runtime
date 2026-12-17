@@ -31,6 +31,9 @@ TOOL_FINISHED = "tool.finished"  # data: call_id, name, text, is_error
 # is also a Message out of kind `approval` (for the Inbox and its Notification).
 APPROVAL_REQUESTED = "approval.requested"
 APPROVAL_RESOLVED = "approval.resolved"
+# A Task fired: a Run started a new Thread (`thread_id`) and queued it. The Inbox has a new
+# Thread; the Run's result arrives later as a `message.out`. data: task_id, run_id
+TASK_FIRED = "task.fired"
 HELLO = "hello"  # first event on every stream: the subscription is live
 
 

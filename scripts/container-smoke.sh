@@ -54,6 +54,15 @@ echo from-mac > "$PUKUMAHI_HOME/workspace/mac.txt"
 [ "$(compose exec -T agent cat /workspace/mac.txt)" = "from-mac" ] \
     || fail "file written on the Mac not visible in container"
 
+step "memory is shared with the Mac and survives a restart"
+compose exec -T agent sh -c 'echo "- from-container" > /memory/index.md'
+[ "$(cat "$PUKUMAHI_HOME/memory/index.md")" = "- from-container" ] \
+    || fail "memory written in container not visible on the Mac"
+echo "- from-mac" > "$PUKUMAHI_HOME/memory/index.md"
+uv run pukumahi send "/memory" | grep -q "from-mac" || fail "/memory does not show the Mac's edit"
+uv run pukumahi send "/remember the smoke test passed" >/dev/null || fail "/remember failed"
+grep -q "the smoke test passed" "$PUKUMAHI_HOME/memory/index.md" || fail "/remember not stored on the Mac"
+
 step "time zone is passed explicitly"
 echo "TZ=Pacific/Auckland" >> "$PUKUMAHI_HOME/.env"
 compose up --detach --wait

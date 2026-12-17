@@ -116,6 +116,7 @@ def local_timezone(env: Mapping[str, str], localtime: Path = Path("/etc/localtim
 class Settings:
     db_path: Path
     workspace: Path
+    memory_dir: Path  # Memory: Markdown files, outside the workspace
     host: str
     port: int
     provider: str  # "openrouter" or "fake"
@@ -129,6 +130,7 @@ class Settings:
         return cls(
             db_path=Path(e.get("PUKUMAHI_DB", "data/pukumahi.db")),
             workspace=Path(e.get("PUKUMAHI_WORKSPACE", "~/pukumahi/workspace")).expanduser(),
+            memory_dir=Path(e.get("PUKUMAHI_MEMORY", "~/pukumahi/memory")).expanduser(),
             host=e.get("PUKUMAHI_HOST", "127.0.0.1"),
             port=int(e.get("PUKUMAHI_PORT", "8765")),
             provider=e.get("PUKUMAHI_PROVIDER", "openrouter"),

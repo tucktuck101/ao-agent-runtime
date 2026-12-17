@@ -15,6 +15,7 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 
 from pukumahi.client import AgentClient
+from pukumahi.data.memory import MemoryView
 from pukumahi.tasks import format_task, parse_duration
 
 
@@ -57,6 +58,25 @@ def parse_slash(text: str) -> SlashCommand | None:
 async def run_slash(client: AgentClient, command: SlashCommand) -> str:
     """Do the command; returns the text to show. Raises `AgentError` if the Agent refuses."""
     return await COMMANDS[command.name].run(client, command.argument)
+
+
+async def _remember(client: AgentClient, fact: str) -> str:
+    return await client.remember(fact)
+
+
+async def _forget(client: AgentClient, fact: str) -> str:
+    return await client.forget(fact)
+
+
+async def _memory(client: AgentClient, _: str) -> str:
+    return format_memory(await client.get_memory())
+
+
+def format_memory(view: MemoryView) -> str:
+    """What `/memory` shows: the index, then each topic file under its name."""
+    parts = [view.index.strip() or "Memory is empty."]
+    parts += [f"--- {name}.md ---\n{text.strip()}" for name, text in view.topics.items()]
+    return "\n\n".join(parts)
 
 
 # Tasks
@@ -113,4 +133,7 @@ COMMANDS: dict[str, SlashSpec] = {
     "timer": SlashSpec(_TIMER_USAGE, True, _timer),
     "list": SlashSpec("/list", False, _list),
     "cancel": SlashSpec("/cancel <task id>", True, _cancel),
+    "remember": SlashSpec("/remember <fact>", True, _remember),
+    "forget": SlashSpec("/forget <fact>", True, _forget),
+    "memory": SlashSpec("/memory", False, _memory),
 }

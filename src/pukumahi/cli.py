@@ -32,7 +32,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         "send",
         help="send a message and print the reply",
         description="Send a message and print the reply. A message that is a Slash command "
-        "(/schedule, /timer, /list, /cancel) runs that command instead.",
+        "(/schedule, /timer, /list, /cancel, /remember, /forget, /memory) runs that command "
+        "instead.",
     )
     send.add_argument("text", help="the message or Slash command")
     send.add_argument("--thread", "-t", help="continue this Thread instead of starting one")

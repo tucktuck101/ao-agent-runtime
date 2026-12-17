@@ -39,6 +39,7 @@ class AgentHarness:
     def __init__(self, root: Path) -> None:
         self.db_path = root / "data" / "pukumahi.db"
         self.workspace = root / "workspace"
+        self.memory_dir = root / "memory"
         self.provider = ScriptedProvider()
         self.clock = ManualClock()
         # The Mac's local zone as the Agent sees it; set another before `restart()` to change it.
@@ -73,6 +74,7 @@ class AgentHarness:
             provider=self.provider,
             clock=self.clock,
             workspace=self.workspace,
+            memory_dir=self.memory_dir,
             config=AgentConfigFile.load(self.agent_yaml),
             timezone=self.timezone,
             port=self._port,
@@ -137,7 +139,7 @@ async def take(
 
 def configured_prompt(system_prompt: str) -> str:
     """The `agent.yaml` part of a system prompt the model received (the Agent appends its
-    Time section after it)."""
+    Memory and Time sections after it)."""
     return re.split(r"\n\n# (?:Memory|Time)\n", system_prompt, maxsplit=1)[0]
 
 

@@ -14,6 +14,7 @@ from zoneinfo import ZoneInfo
 from aiohttp import web
 
 from pukumahi.config import AgentConfig
+from pukumahi.data.memory import Memory, MemoryView
 from pukumahi.data.storage import (
     Firing,
     OutMessage,
@@ -41,6 +42,7 @@ from pukumahi.harness.loop import ModelChoice, run_agent_loop
 from pukumahi.harness.messages import Message, ToolCall, ToolResultMessage
 from pukumahi.harness.provider import Provider, TextDelta
 from pukumahi.harness.tools import Allow, Decision, Tool, ToolRegistry
+from pukumahi.runner.memory_tools import memory_tools
 from pukumahi.runner.task_tools import task_tools
 from pukumahi.runner.tools import workspace_tools
 from pukumahi.scheduler import Scheduler
@@ -59,6 +61,7 @@ class Agent:
         provider: Provider,
         clock: Clock,
         workspace: Path,
+        memory_dir: Path,
         config: Callable[[], AgentConfig],
         timezone: ZoneInfo,
         host: str = "127.0.0.1",
@@ -69,10 +72,15 @@ class Agent:
         self.clock = clock
         self.workspace = workspace
         self.config = config  # called before every model call (live reload swaps it)
+        if memory_dir.resolve().is_relative_to(workspace.resolve()):
+            raise ValueError(f"the Memory folder {memory_dir} must be outside the workspace")
+        self.memory = Memory(memory_dir)
         # Owns Tasks; `timezone` is the local zone Schedules are read in.
         self.scheduler = Scheduler(storage, clock, timezone, self._task_fired)
-        # Tools the model can call. Later tickets register theirs (Memory: gated=False).
-        self.tools = ToolRegistry([*workspace_tools(workspace), *task_tools(self.scheduler)])
+        # Tools the model can call (Memory and Task tools are not gated by Permissions).
+        self.tools = ToolRegistry(
+            [*workspace_tools(workspace), *memory_tools(self.memory), *task_tools(self.scheduler)]
+        )
         # Asked before every call to a gated Tool. #7 replaces it with the Permission check.
         self.gate: Callable[[WorkItem, ToolCall, Tool], Awaitable[Decision]] = _allow_all
         self.events = EventBus()
@@ -184,6 +192,17 @@ class Agent:
             raise ThreadNotFound(thread_id)
         return ThreadView(thread, await self.storage.list_messages(thread_id))
 
+    async def read_memory(self) -> MemoryView:
+        return await self.memory.view()
+
+    async def remember(self, fact: str, topic: str | None = None) -> str:
+        """Raises `MemoryRejected`."""
+        return await self.memory.remember(fact, topic)
+
+    async def forget(self, fact: str) -> str:
+        """Raises `MemoryRejected`."""
+        return await self.memory.forget(fact)
+
     # Worker: one item of Work in at a time, in arrival order
 
     async def _work_forever(self) -> None:
@@ -231,7 +250,12 @@ class Agent:
 
         def settings() -> ModelChoice:
             config = self.config()
-            return ModelChoice(config.model, f"{config.system_prompt}\n\n{self._time_section()}")
+            # The Memory index is rebuilt on every model call, so it is in view from the first
+            # turn of every Thread and follows what `remember`/`forget` change mid-Run.
+            return ModelChoice(
+                config.model,
+                f"{config.system_prompt}\n\n{self.memory.prompt_section()}\n\n{self._time_section()}",
+            )
 
         await run_agent_loop(
             self.provider,

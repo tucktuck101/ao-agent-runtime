@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
 
+from pukumahi.data.memory import MemoryView
 from pukumahi.data.storage import OutMessage, StoredMessage, Task, Thread, ThreadSummary
 from pukumahi.events import MESSAGE_OUT, Event
 from pukumahi.harness.messages import message_from_dict, message_to_dict
@@ -126,3 +127,11 @@ def _stored_from_dict(thread_id: str, raw: dict[str, Any]) -> StoredMessage:
         message=message_from_dict(raw["message"]),
         created_at=datetime.fromisoformat(raw["created_at"]),
     )
+
+
+def memory_to_dict(view: MemoryView) -> dict[str, Any]:
+    return {"index": view.index, "topics": view.topics}
+
+
+def memory_from_dict(raw: dict[str, Any]) -> MemoryView:
+    return MemoryView(index=raw["index"], topics=raw["topics"])

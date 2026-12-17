@@ -97,7 +97,6 @@ class AgentConfigFile:
 class Settings:
     db_path: Path
     workspace: Path
-    config_dir: Path  # holds agent.yaml and permissions.yaml
     host: str
     port: int
     provider: str  # "openrouter" or "fake"
@@ -110,7 +109,6 @@ class Settings:
         return cls(
             db_path=Path(e.get("PUKUMAHI_DB", "data/pukumahi.db")),
             workspace=Path(e.get("PUKUMAHI_WORKSPACE", "~/pukumahi/workspace")).expanduser(),
-            config_dir=Path(e.get("PUKUMAHI_CONFIG_DIR", "~/pukumahi/config")).expanduser(),
             host=e.get("PUKUMAHI_HOST", "127.0.0.1"),
             port=int(e.get("PUKUMAHI_PORT", "8765")),
             provider=e.get("PUKUMAHI_PROVIDER", "openrouter"),

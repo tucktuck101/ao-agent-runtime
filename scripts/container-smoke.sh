@@ -11,7 +11,6 @@ cd "$repo"
 export PUKUMAHI_HOME
 PUKUMAHI_HOME="$(mktemp -d "$HOME/.pukumahi-smoke.XXXXXX")"
 export PUKUMAHI_PORT="${PUKUMAHI_SMOKE_PORT:-18765}"
-export PUKUMAHI_PROVIDER=fake
 export COMPOSE_PROJECT_NAME=pukumahi-smoke
 export PUKUMAHI_URL="http://127.0.0.1:$PUKUMAHI_PORT"
 
@@ -29,6 +28,7 @@ docker info >/dev/null 2>&1 || { echo "Docker is not reachable; run 'colima star
 
 step "init home $PUKUMAHI_HOME"
 scripts/init-home.sh
+echo "PUKUMAHI_PROVIDER=fake" >> "$PUKUMAHI_HOME/.env"
 
 step "docker compose up"
 compose up --detach --build --wait
@@ -60,8 +60,8 @@ compose up --detach --wait
 [ "$(compose exec -T agent date +%z)" != "+0000" ] || fail "TZ not applied in container"
 
 step "config dir is mounted and the env file is loaded"
-echo 'name: smoke' > "$PUKUMAHI_HOME/config/agent.yaml"
-[ "$(compose exec -T agent cat /config/agent.yaml)" = "name: smoke" ] || fail "config not mounted"
+cmp -s "$repo/agent.yaml" "$PUKUMAHI_HOME/config/agent.yaml" || fail "agent.yaml was not seeded"
+compose exec -T agent cmp /config/agent.yaml - < "$repo/agent.yaml" || fail "agent.yaml not mounted"
 echo 'SMOKE_CREDENTIAL=from-env-file' >> "$PUKUMAHI_HOME/.env"
 compose up --detach --wait   # recreates the container so it rereads the env file
 [ "$(compose exec -T agent printenv SMOKE_CREDENTIAL)" = "from-env-file" ] || fail "env file not loaded"

@@ -7,6 +7,8 @@ home="${PUKUMAHI_HOME:-$HOME/pukumahi}"
 repo="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
 mkdir -p "$home/workspace" "$home/config"
+# The Agent will not start without an agent.yaml; seed the example (never overwrite yours).
+[ -e "$home/config/agent.yaml" ] || cp "$repo/agent.yaml" "$home/config/agent.yaml"
 if [ ! -e "$home/.env" ]; then
     cp "$repo/.env.example" "$home/.env"
     chmod 600 "$home/.env"

@@ -4,7 +4,8 @@
 #   workspace/   mounted at /workspace, shared with the Agent
 #   config/      mounted at /config: agent.yaml and permissions.yaml (a directory, not single
 #                files, so editors that replace a file on save keep working)
-#   .env         TZ and credentials (OPENROUTER_API_KEY, GITHUB_TOKEN, ...), loaded into the
+#   .env         TZ (the container cannot see the Mac's /etc/localtime; init-home.sh writes it,
+#                else UTC) and credentials (OPENROUTER_API_KEY, GITHUB_TOKEN, ...), loaded into the
 #                container environment; never baked into the image
 # SQLite lives on the named volume `data`.
 name: ${COMPOSE_PROJECT_NAME:-pukumahi}
@@ -17,12 +18,6 @@ services:
     env_file:
       - path: ${PUKUMAHI_HOME:-${HOME}/pukumahi}/.env
         required: false
-    environment:
-      # Pass through from the shell when set (e.g. PUKUMAHI_PROVIDER=fake for the smoke test).
-      - PUKUMAHI_PROVIDER
-      # The container cannot see the Mac's /etc/localtime; scripts/init-home.sh writes TZ=<zone>
-      # into .env. A TZ in the shell wins. Without either, the container runs in UTC.
-      - TZ
     ports:
       # Localhost only: the Agent has no authentication in M1.
       - "127.0.0.1:${PUKUMAHI_PORT:-8765}:8765"

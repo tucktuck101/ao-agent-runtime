@@ -13,6 +13,27 @@ uv run pukumahi send "hello"                     # --no-wait prints the Thread I
 
 The Agent's name, system prompt and model live in `agent.yaml` (path: `$PUKUMAHI_AGENT_CONFIG`, default `./agent.yaml`). Edit it while the Agent runs; the next model call uses the new values. An invalid edit is logged and the last good config stays in use. The OpenRouter key stays in the environment.
 
+## Run the Agent (Colima)
+
+The Agent runs in a container, started with `docker compose`, and keeps running with no CLI open.
+
+```bash
+colima start                  # once; Colima shares only $HOME with its VM
+make container-init           # creates ~/pukumahi/{workspace,config,.env}; edit .env (OPENROUTER_API_KEY)
+make container-up             # docker compose up --detach --build --wait
+uv run pukumahi send "hello"
+make container-down           # stop (state is kept in the `data` volume)
+```
+
+| On the Mac | In the container | |
+|---|---|---|
+| `~/pukumahi/workspace` | `/workspace` | shared with the Agent |
+| `~/pukumahi/config/` | `/config` | `agent.yaml` (and later `permissions.yaml`); a directory, not single files, so editors that replace a file on save keep working |
+| `~/pukumahi/.env` | environment | `TZ`, `OPENROUTER_API_KEY`, `GITHUB_TOKEN`, ...; never in the image |
+| (named volume `data`) | `/data` | SQLite; survives `docker compose restart` |
+
+The API is published on `127.0.0.1:8765` only (`PUKUMAHI_PORT` changes the host port). Set `PUKUMAHI_HOME` to use a folder other than `~/pukumahi`. The container runs as root with no sandbox. `make container-smoke` builds and checks all of this with the fake provider on a throwaway project and port (needs Colima; not part of `make test`).
+
 ## Repository layout
 
 ```text
@@ -30,6 +51,7 @@ Requirements: [uv](https://docs.astral.sh/uv/), `make`.
 make setup   # Python dependencies from uv.lock
 make check   # ruff + mypy
 make test    # pytest (no network, no real model)
+make container-smoke   # container check under Colima (builds the image; not in `make test`)
 ```
 
 The repo includes engineering skills from [mattpocock/skills](https://github.com/mattpocock/skills) for Claude Code, Codex and Pi. Issues are tracked on GitHub; see `docs/agents/`.

@@ -13,10 +13,9 @@ import json
 import re
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
-from functools import partial
 from typing import Any
 
-from e2e.stack import Stack, eventually
+from e2e.stack import Stack, eventually, send_until_failed
 from pukumahi.client import AgentClient, AgentError
 from pukumahi.data.storage import Approval
 from pukumahi.harness.messages import AssistantMessage
@@ -217,7 +216,7 @@ class Lane:
 async def start_lane(stack: Stack) -> Lane:
     stack.write_script([{"user": "this will fail", "fail": "quota"}])
     client = stack.client()
-    ids: Ids = {"failing": (await client.send_message("this will fail")).thread_id}
+    ids: Ids = {"failing": (await send_until_failed(client, "this will fail")).thread_id}
     for key in ("keep", "archive", "delete", "chatter"):
         ids[key] = (await client.send(f"the {key} thread")).thread_id
     return Lane(stack, client, ids)
@@ -270,7 +269,7 @@ async def test_9_every_slash_command_matches_a_plain_language_request(
         for case in CASES:
             if case.name == "retry":
                 for lane in (slash_lane, request_lane):  # the model works again
-                    await eventually(partial(_failed, lane), within=150, what="3 failures")
+                    assert await _failed(lane)
                 slash_lane.script([], failing=False)
                 request_lane.script(CASES, failing=False)
 

@@ -1,8 +1,14 @@
+import os
 from collections.abc import Iterator
 
 import pytest
 
+from e2e.stack import E2E_NAME as NAME
 from e2e.stack import Stack
+
+# `PUKUMAHI_E2E_NAME` and `PUKUMAHI_E2E_PORT` let two checkouts run `make e2e` side by side: each
+# needs its own compose projects, image tag and ports.
+PORT = int(os.environ.get("PUKUMAHI_E2E_PORT", "18766"))
 
 
 @pytest.hookimpl(wrapper=True)
@@ -27,10 +33,10 @@ def _running(request: pytest.FixtureRequest, name: str, port: int) -> Iterator[S
 @pytest.fixture
 def stack(request: pytest.FixtureRequest) -> Iterator[Stack]:
     """A fresh Agent in a container, with empty state; torn down afterwards."""
-    yield from _running(request, "pukumahi-e2e", 18766)
+    yield from _running(request, NAME, PORT)
 
 
 @pytest.fixture
 def second_stack(request: pytest.FixtureRequest) -> Iterator[Stack]:
     """Another one, running beside `stack`."""
-    yield from _running(request, "pukumahi-e2e2", 18767)
+    yield from _running(request, f"{NAME}2", PORT + 1)

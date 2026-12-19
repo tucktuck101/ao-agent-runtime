@@ -45,6 +45,15 @@ class Settings:
     timezone: ZoneInfo  # the local time zone Schedules are read in
     permissions_path: Path  # permissions.yaml: what Tools may do without an Approval
     tool_user: ToolUser  # the account bash commands run as, when the Agent is root
+    fast_forward: bool = False  # tests only: the clock can be moved ahead over the API
+
+    def __post_init__(self) -> None:
+        if self.fast_forward and self.provider != "fake":
+            raise ConfigError(
+                "PUKUMAHI_FAST_FORWARD moves the Agent's clock and is only for tests: it needs "
+                "PUKUMAHI_PROVIDER=fake, and this Agent uses the "
+                f"{self.provider!r} provider, not the fake provider"
+            )
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] | None = None) -> Settings:
@@ -62,4 +71,12 @@ class Settings:
             timezone=local_timezone(e),
             permissions_path=Path(e.get("PUKUMAHI_PERMISSIONS", "permissions.yaml")).expanduser(),
             tool_user=ToolUser.from_env(e),
+            fast_forward=_switch(e, "PUKUMAHI_FAST_FORWARD"),
         )
+
+
+def _switch(env: Mapping[str, str], name: str) -> bool:
+    value = env.get(name, "")
+    if value not in ("", "0", "1"):
+        raise ConfigError(f"{name}={value!r} must be 1 (on) or 0 (off)")
+    return value == "1"

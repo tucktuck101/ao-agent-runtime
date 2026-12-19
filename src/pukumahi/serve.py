@@ -12,7 +12,7 @@ from pukumahi.config import Settings
 from pukumahi.data.sqlite import SqliteStorage
 from pukumahi.harness.agent import Agent
 from pukumahi.harness.agent_config import AgentConfigFile, ConfigError
-from pukumahi.harness.clock import SystemClock
+from pukumahi.harness.clock import Clock, FastForwardClock, SystemClock
 from pukumahi.harness.provider import Provider
 from pukumahi.harness.providers.fake import RuleProvider, ScriptedProvider, echo
 from pukumahi.harness.providers.openrouter import OpenRouterProvider
@@ -31,6 +31,16 @@ def make_provider(settings: Settings) -> Provider:
     raise SystemExit(f"unknown PUKUMAHI_PROVIDER: {settings.provider!r}")
 
 
+def make_clock(settings: Settings) -> Clock:
+    if settings.fast_forward:
+        logging.getLogger(__name__).warning(
+            "PUKUMAHI_FAST_FORWARD is on: anyone who can reach the API can move this Agent's "
+            "clock ahead. For tests only."
+        )
+        return FastForwardClock()
+    return SystemClock()
+
+
 async def run(settings: Settings) -> None:
     try:
         config = AgentConfigFile.load(settings.agent_config_path)
@@ -41,7 +51,7 @@ async def run(settings: Settings) -> None:
         agent = Agent(
             storage=storage,
             provider=make_provider(settings),
-            clock=SystemClock(),
+            clock=make_clock(settings),
             workspace=settings.workspace,
             timezone=settings.timezone,
             memory_dir=settings.memory_dir,

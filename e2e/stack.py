@@ -4,6 +4,16 @@
 `e2e/compose.e2e.yaml` (a stand-in `gh`, no network), with the fake provider reading its rules
 from `config/fake-script.json` (see `RuleProvider`). Tests drive it the way a person does: the
 `pukumahi` command line, the client API and the folders on the Mac.
+
+Time: the Agent runs on a `FastForwardClock` (`PUKUMAHI_FAST_FORWARD=1`, written to `.env` below;
+the Agent refuses it unless the provider is fake). It ticks in real time, and
+`client.advance_clock(seconds)` jumps it ahead at once, so a test never waits for a cron firing
+or a retry backoff: advance by the hour to fire an hourly Schedule, by the announced `retry_in`
+to end a retry wait. Advance only after the thing that waits exists (the Schedule is created;
+the `reply.retrying` event has arrived), or the wait is measured from the already-moved clock.
+Jumps live in the Agent's memory: after `restart()` or `kill()` it is on real time again.
+`send_until_failed` does the retry case; scenarios for ticket #17 (a Run Approval answered in
+the TUI) create the Schedule, `await client.advance_clock(3600)`, and wait for the Approval.
 """
 
 from __future__ import annotations
@@ -19,12 +29,14 @@ import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 from pukumahi.client import AgentClient
+from pukumahi.harness.events import MESSAGE_OUT, REPLY_RETRYING, Event
 
 REPO = Path(__file__).resolve().parent.parent
 FAKE_TOKEN = "fake-token-for-e2e"
+E2E_NAME = os.environ.get("PUKUMAHI_E2E_NAME", "pukumahi-e2e")  # image tag and project name
 
 
 @dataclass
@@ -62,6 +74,7 @@ class Stack:
         with (self.home / ".env").open("a") as dotenv:
             dotenv.write(
                 "PUKUMAHI_PROVIDER=fake\n"
+                "PUKUMAHI_FAST_FORWARD=1\n"
                 "PUKUMAHI_FAKE_SCRIPT=/srv/pukumahi/config/fake-script.json\n"
                 f"GITHUB_TOKEN={FAKE_TOKEN}\n"
             )
@@ -77,6 +90,7 @@ class Stack:
             "PUKUMAHI_PORT": str(self.port),
             "COMPOSE_PROJECT_NAME": self.name,
             "COMPOSE_FILE": "compose.yaml:e2e/compose.e2e.yaml",
+            "PUKUMAHI_E2E_NAME": E2E_NAME,
         }
         return subprocess.run(
             ["docker", "compose", *args],
@@ -202,3 +216,31 @@ async def eventually_now[T](
         return check()
 
     return await eventually(awaited, within=within, what=what)
+
+
+class Failure(NamedTuple):
+    thread_id: str
+    waits: list[float]  # the retry waits the Agent announced, which were fast-forwarded over
+    notice: Event  # the `failed` Message out
+
+
+async def send_until_failed(client: AgentClient, text: str) -> Failure:
+    """Send a message the model fails on, and move the Agent's clock past each retry wait as it
+    is announced until the work lands in the dead letter, as a failed Thread."""
+    waits: list[float] = []
+    async with client.events() as events:
+        thread_id = (await client.send_message(text)).thread_id
+
+        async def until_failed() -> Event:
+            async for event in events:
+                if event.thread_id != thread_id:
+                    continue
+                if event.type == REPLY_RETRYING:
+                    waits.append(event.data["retry_in"])
+                    await client.advance_clock(event.data["retry_in"])
+                elif event.type == MESSAGE_OUT and event.data["kind"] == "failed":
+                    return event
+            raise AssertionError("event stream ended")
+
+        notice = await asyncio.wait_for(until_failed(), 30)
+    return Failure(thread_id, waits, notice)

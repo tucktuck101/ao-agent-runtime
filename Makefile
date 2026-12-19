@@ -37,7 +37,7 @@ container-smoke:
 	scripts/container-smoke.sh
 
 ## Not part of `make test`: the nine "Done when" scenarios of the M1 milestone, end to end against
-## the container on Colima, with a scripted model and a stand-in `gh` (a few minutes; some wait on
-## real retry and cron timers).
+## the container on Colima, with a scripted model and a stand-in `gh` (the Agent's clock is
+## fast-forwarded over cron firings and retry backoff; see ADR 0010).
 e2e:
 	uv run pytest -c e2e/pytest.ini e2e

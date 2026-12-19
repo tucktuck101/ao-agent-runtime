@@ -2,6 +2,6 @@
 # over the real one, so runs use no network. Everything else is compose.yaml as shipped.
 services:
   agent:
-    image: pukumahi-e2e:latest
+    image: ${PUKUMAHI_E2E_NAME:-pukumahi-e2e}:latest
     volumes:
       - ./e2e/fake-gh:/usr/local/bin/gh:ro

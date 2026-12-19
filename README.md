@@ -77,6 +77,8 @@ make container-smoke   # container check under Colima (builds the image; not in 
 make e2e               # the milestone's nine scenarios against the container (Colima; scripted model)
 ```
 
+`make e2e` starts the Agent with `PUKUMAHI_FAST_FORWARD=1`: the scenarios move its clock ahead (`client.advance_clock(seconds)`, `POST /clock/advance`) instead of waiting for cron firings and retry backoff. The Agent refuses that switch unless `PUKUMAHI_PROVIDER=fake` (ADR 0010), and the shipped compose file and `.env.example` never set it. `PUKUMAHI_E2E_NAME` and `PUKUMAHI_E2E_PORT` let two checkouts run `make e2e` side by side.
+
 The repo includes engineering skills from [mattpocock/skills](https://github.com/mattpocock/skills) for Claude Code, Codex and Pi. Issues are tracked on GitHub; see `docs/agents/`.
 
 ## Documentation

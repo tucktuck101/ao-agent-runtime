@@ -14,7 +14,7 @@ from collections.abc import AsyncIterator, Callable
 import yaml
 from textual.widgets import Collapsible, Markdown
 
-from e2e.stack import FAKE_TOKEN, Stack, eventually, eventually_now
+from e2e.stack import FAKE_TOKEN, Stack, eventually, eventually_now, send_until_failed
 from pukumahi.client import AgentClient
 from pukumahi.data.storage import Approval, ThreadSummary
 from pukumahi.harness.events import Event
@@ -142,7 +142,7 @@ ISSUES_PROMPT = "Read the open GitHub issues for pukumahi and report how many ar
 
 async def test_4_an_hourly_schedule_asks_before_each_run(stack: Stack) -> None:
     stack.write_permissions(f"- tool: bash\n  pattern: {ISSUES}\n")  # the Run's own gh is allowed
-    stack.write_script(_issues_script("0 * * * *"))
+    stack.write_script(_issues_script())
 
     async with stack.client() as client:
         # The request in plain language creates the Schedule: hourly, asking first.
@@ -160,11 +160,6 @@ async def test_4_an_hourly_schedule_asks_before_each_run(stack: Stack) -> None:
         assert task.ask_before_run and not task.skip_if_pending
         assert "asks first" in stack.cli("send", "/list").stdout
 
-        # An hourly Schedule cannot be waited for: swap it for the same one firing every minute.
-        assert stack.cli("send", f"/cancel {task.id}").returncode == 0
-        stack.write_script(_issues_script("* * * * *"))
-        await client.send("Same again, every minute, ask for approval before each run")
-
         async with client.events() as events:
             notices: list[Event] = []
 
@@ -179,14 +174,17 @@ async def test_4_an_hourly_schedule_asks_before_each_run(stack: Stack) -> None:
                 pending = [a for a in await client.list_approvals() if a.thread_id not in seen]
                 return pending[0] if pending else None
 
-            # firing 1: an Approval in the Inbox, with a Notification, and nothing has run
-            first = await eventually(lambda: new_approval(set()), within=90)
+            # firing 1 (an hour passes): an Approval in the Inbox, with a Notification, and
+            # nothing has run
+            await client.advance_clock(3600)
+            first = await eventually(lambda: new_approval(set()), within=30)
             assert first.kind == "run"
             assert [n.thread_id for n in notices] == [first.thread_id]
             assert reply_texts(await client.get_thread(first.thread_id)) == []
 
             # firing 2, unanswered: it replaces the first
-            second = await eventually(lambda: new_approval({first.thread_id}), within=100)
+            await client.advance_clock(3600)
+            second = await eventually(lambda: new_approval({first.thread_id}), within=30)
             assert [a.id for a in await client.list_approvals()] == [second.id]
             [dropped] = reply_texts(await client.get_thread(first.thread_id))
             assert "dropped" in dropped
@@ -198,8 +196,9 @@ async def test_4_an_hourly_schedule_asks_before_each_run(stack: Stack) -> None:
             assert denied == ["This run was denied, so it never started."]
 
             # firing 3, approved: the Run runs
+            await client.advance_clock(3600)
             third = await eventually(
-                lambda: new_approval({first.thread_id, second.thread_id}), within=100
+                lambda: new_approval({first.thread_id, second.thread_id}), within=30
             )
             assert notices[-1].thread_id == third.thread_id
             await client.answer_approval(third.id, "once")
@@ -208,22 +207,22 @@ async def test_4_an_hourly_schedule_asks_before_each_run(stack: Stack) -> None:
                 what="the approved Run",
             )
             collecting.cancel()
-        await client.cancel_task(task.id + 1)
+        await client.cancel_task(task.id)
         assert not await client.list_approvals()
     assert (stack.workspace / "gh-calls.log").read_text().splitlines() == [f"gh {ISSUES[3:]}"]
 
 
-def _issues_script(cron: str) -> list[dict[str, object]]:
+def _issues_script() -> list[dict[str, object]]:
     return [
         {
-            "user": "every (hour|minute)",
+            "user": "every hour",
             "after": 0,
             "call": {
                 "name": "create_schedule",
-                "arguments": {"cron": cron, "prompt": ISSUES_PROMPT, "ask_before_run": True},
+                "arguments": {"cron": "0 * * * *", "prompt": ISSUES_PROMPT, "ask_before_run": True},
             },
         },
-        {"user": "every (hour|minute)", "after": 1, "reply": "Created: {result}"},
+        {"user": "every hour", "after": 1, "reply": "Created: {result}"},
         {
             "user": "report how many are open",
             "after": 0,
@@ -415,9 +414,8 @@ async def test_8_work_that_fails_three_times_lands_as_a_failed_thread(stack: Sta
     stack.write_script([{"user": "doomed", "fail": "model unavailable"}])
 
     async with stack.client() as client:
-        async with client.events() as events:
-            thread_id = (await client.send_message("this is doomed")).thread_id
-            failed = await asyncio.wait_for(_failure_notice(events), 120)
+        thread_id, waits, failed = await send_until_failed(client, "this is doomed")
+        assert waits == [10, 60]  # the Agent's real retry waits, fast-forwarded
         assert (failed.thread_id, failed.data["attempts"]) == (thread_id, 3)
         summary = next(s for s in await client.list_threads() if s.thread.id == thread_id)
         assert summary.thread.failed
@@ -429,10 +427,3 @@ async def test_8_work_that_fails_three_times_lands_as_a_failed_thread(stack: Sta
         assert retried.returncode == 0
         await eventually(lambda: _answered(client, thread_id, "Recovered."), what="the retry")
         assert not (await client.get_thread(thread_id)).thread.failed
-
-
-async def _failure_notice(events: AsyncIterator[Event]) -> Event:
-    async for event in events:
-        if event.type == "message.out" and event.data["kind"] == "failed":
-            return event
-    raise AssertionError("event stream ended")

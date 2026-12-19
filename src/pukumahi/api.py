@@ -24,6 +24,10 @@
                           each also takes "ask_before_run": bool, "skip_if_pending": bool
                           -> Task
     POST /tasks/{id}/cancel                                  -> the cancelled Task
+    POST /clock/advance   {"seconds": number > 0} -> {"now": ISO time}   move the Agent's
+                          clock ahead. Only when the clock can be moved (an Agent started with
+                          PUKUMAHI_FAST_FORWARD=1 and the fake provider, or a test's
+                          ManualClock); any other Agent answers 404.
 
 Errors are `{"error": str}` with a 4xx status. Handlers only translate HTTP to `Agent`
 operations; behaviour lives in the Agent and its parts.
@@ -60,6 +64,7 @@ from pukumahi.data.storage import (
 )
 from pukumahi.harness.agent import Agent, ApprovalPending
 from pukumahi.harness.approvals import AlwaysAllowUnavailable
+from pukumahi.harness.clock import CanAdvance
 from pukumahi.harness.events import HELLO, MESSAGE_OUT, Event
 from pukumahi.harness.permissions import PermissionsError
 from pukumahi.harness.triggers import TaskError
@@ -75,6 +80,7 @@ from pukumahi.peers import ToolUserGuard
 
 AGENT = web.AppKey("agent", Agent)
 TOOL_USER_GUARD = web.AppKey("tool_user_guard", ToolUserGuard)
+_MAX_ADVANCE = 10 * 365 * 24 * 3600  # seconds; far below what a timedelta can hold
 LOCAL_HOSTS = frozenset({"localhost", "127.0.0.1", "[::1]"})
 
 
@@ -135,6 +141,7 @@ def build_app(agent: Agent, guard: ToolUserGuard | None = None) -> web.Applicati
     app.router.add_get("/memory", get_memory)
     app.router.add_post("/memory/remember", post_remember)
     app.router.add_post("/memory/forget", post_forget)
+    app.router.add_post("/clock/advance", advance_clock)
     return app
 
 
@@ -380,6 +387,21 @@ async def post_forget(request: web.Request) -> web.Response:
     except MemoryRejected as exc:
         return _error(400, str(exc))
     return web.json_response({"text": text})
+
+
+async def advance_clock(request: web.Request) -> web.Response:
+    agent = request.app[AGENT]
+    clock = agent.clock
+    if not isinstance(clock, CanAdvance):
+        return _error(404, "this Agent's clock cannot be moved")
+    try:
+        seconds = (await request.json())["seconds"]
+        if type(seconds) not in (int, float) or not 0 < seconds < _MAX_ADVANCE:
+            raise ValueError
+    except (ValueError, KeyError, TypeError):
+        return _error(400, 'body must be {"seconds": a number greater than 0}')
+    await clock.advance(seconds)
+    return web.json_response({"now": agent.clock.now().isoformat()})
 
 
 async def get_events(request: web.Request) -> web.StreamResponse:

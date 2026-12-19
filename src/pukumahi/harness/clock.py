@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import heapq
 import itertools
 from datetime import UTC, datetime, timedelta
-from typing import Protocol
+from typing import Protocol, runtime_checkable
 
 
 class Clock(Protocol):
@@ -17,12 +18,47 @@ class Clock(Protocol):
     async def sleep(self, seconds: float) -> None: ...
 
 
+@runtime_checkable
+class CanAdvance(Protocol):
+    """A Clock whose time can be moved forward (`ManualClock`, `FastForwardClock`). The client
+    API offers `POST /clock/advance` only for an Agent whose clock is one."""
+
+    async def advance(self, seconds: float) -> None: ...
+
+
 class SystemClock:
     def now(self) -> datetime:
         return datetime.now(UTC)
 
     async def sleep(self, seconds: float) -> None:
         await asyncio.sleep(seconds)
+
+
+class FastForwardClock:
+    """The system clock that can also jump ahead: time passes as usual, and `advance(s)` moves
+    it `s` seconds further on at once, waking every sleeper that is then due. What the Agent
+    runs on when started with `PUKUMAHI_FAST_FORWARD=1` (fake provider only, see `Settings`), so
+    scenarios on a real container need not wait for cron firings or retry backoff. The jumps
+    are in memory: a restarted Agent is back on the real time."""
+
+    def __init__(self) -> None:
+        self._ahead = timedelta()
+        self._advanced = asyncio.Event()
+
+    def now(self) -> datetime:
+        return datetime.now(UTC) + self._ahead
+
+    async def sleep(self, seconds: float) -> None:
+        deadline = self.now() + timedelta(seconds=seconds)
+        while (remaining := (deadline - self.now()).total_seconds()) > 0:
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(self._advanced.wait(), remaining)
+
+    async def advance(self, seconds: float) -> None:
+        self._ahead += timedelta(seconds=seconds)
+        woken, self._advanced = self._advanced, asyncio.Event()
+        woken.set()
+        await asyncio.sleep(0)
 
 
 class ManualClock:

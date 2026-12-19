@@ -6,6 +6,7 @@ import json
 from collections.abc import AsyncIterator, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
+from datetime import datetime
 from types import TracebackType
 from typing import Any, Self
 from urllib.parse import quote
@@ -195,6 +196,13 @@ class AgentClient:
 
     async def cancel_task(self, task_id: int) -> Task:
         return task_from_dict(await self._request("POST", f"/tasks/{task_id}/cancel"))
+
+    async def advance_clock(self, seconds: float) -> datetime:
+        """Move the Agent's clock `seconds` ahead and return the time it now shows. Only an
+        Agent started for tests (`PUKUMAHI_FAST_FORWARD=1`, fake provider) allows it; any other
+        raises `NotFound`."""
+        body = await self._request("POST", "/clock/advance", {"seconds": seconds})
+        return datetime.fromisoformat(body["now"])
 
     async def get_memory(self) -> MemoryView:
         return memory_from_dict(await self._request("GET", "/memory"))

@@ -4,7 +4,11 @@
 #
 # What the Agent may do without asking you. Any Tool action (read, write or bash) that no rule
 # below covers shows you an Approval first. Answer it with approve once, always allow (the Agent
-# adds a rule below for you) or deny (which ends the Run).
+# adds a rule below for you) or deny (which ends the Run). For a `git` or `gh` read command
+# (`gh issue list --limit 100`, `git log --oneline`) the Approval can also offer "always allow
+# the pattern" (key `p`), and shows the rule it would add first (`gh issue list *`): the program
+# and subcommand with any harmless arguments, checked as below. It is never offered for a
+# command that chains, pipes or redirects, nor for a write to a protected path.
 #
 # Edit this file while the Agent runs: the next action uses your edit. Delete a rule to revoke it.
 # If the file is not valid YAML, or a rule is wrong, the Agent logs it and ignores those rules,

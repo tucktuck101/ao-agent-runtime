@@ -31,10 +31,15 @@ from pukumahi.harness.wire import approval_event
 
 
 class AlwaysAllowUnavailable(Exception):
-    """ "Always allow" was chosen for an Approval that cannot become a Permission."""
+    """ "Always allow" (exact or as a pattern) was chosen for an Approval that cannot become
+    that Permission."""
 
-    def __init__(self, approval_id: int) -> None:
-        super().__init__(f"approval {approval_id} cannot be always allowed; approve it once")
+    def __init__(self, approval_id: int, answer: ApprovalAnswer = "always") -> None:
+        if answer == "always_pattern":
+            message = f"no pattern can be always allowed for approval {approval_id}"
+        else:
+            message = f"approval {approval_id} cannot be always allowed"
+        super().__init__(f"{message}; approve it once")
         self.approval_id = approval_id
 
 
@@ -85,7 +90,8 @@ class Approvals:
         )
 
     async def answer(self, approval_id: int, answer: ApprovalAnswer) -> Approval:
-        """The person's answer. `always` first adds the Permission to `permissions.yaml`. The
+        """The person's answer. `always` first adds the exact Permission to `permissions.yaml`,
+        `always_pattern` the generalised one the Approval offered (`generalised_rule`). The
         Run resumes through Work in (`deny`: it ends). Raises `ApprovalNotFound`,
         `ApprovalNotPending`, `AlwaysAllowUnavailable`, `PermissionsError`."""
         async with self._answering:
@@ -94,10 +100,11 @@ class Approvals:
                 raise ApprovalNotFound(approval_id)
             if approval.state != "pending":
                 raise ApprovalNotPending(approval_id, approval.state)
-            if answer == "always":
-                rule = approval.subject.get("always_rule")
+            if answer in ("always", "always_pattern"):
+                key = "always_rule" if answer == "always" else "generalised_rule"
+                rule = approval.subject.get(key)
                 if rule is None:
-                    raise AlwaysAllowUnavailable(approval_id)
+                    raise AlwaysAllowUnavailable(approval_id, answer)
                 await asyncio.to_thread(self._permissions.append, Rule(**rule))
             approval = await self._storage.answer_approval(approval_id, answer, self._clock.now())
         self._wake()
@@ -152,6 +159,7 @@ class Approvals:
             "arguments": call.arguments,
             "summary": verdict.summary,
             "always_rule": verdict.always.to_dict() if verdict.always else None,
+            "generalised_rule": verdict.generalised.to_dict() if verdict.generalised else None,
         }
         approval = await self.post(item.thread_id, "tool", item.message_id, subject, call.id)
         return Park(approval.id)

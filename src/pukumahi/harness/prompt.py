@@ -11,7 +11,13 @@ def system_prompt(
 ) -> str:
     """`memory` is the Memory section (the index of what the Agent remembers)."""
     return "\n\n".join(
-        [configured, memory, _time_section(now_local, zone_name), _thread_section(thread_id)]
+        [
+            configured,
+            memory,
+            _time_section(now_local, zone_name),
+            _thread_section(thread_id),
+            _commands_section(),
+        ]
     )
 
 
@@ -25,4 +31,18 @@ def _thread_section(thread_id: str) -> str:
         "# Current Thread\n\n"
         f"You are replying in Thread `{thread_id}`. Use this ID for `archive_thread` and "
         "`delete_thread` when the person means this Thread."
+    )
+
+
+def _commands_section() -> str:
+    """The person's Permissions match whole commands, so how the model writes a command decides
+    whether it asks again."""
+    return (
+        "# Running commands\n\n"
+        "The person allows commands ahead of time with Permissions that match the whole command, "
+        "and asks about the rest. Write each `bash` command plain: one program with its own "
+        "options, no pipes (`| head`), no `2>&1` or other redirects, no `;`, `&&` or `||`, no "
+        "`$(...)` or backticks, no newlines. Use the program's own options instead of a pipe "
+        "(`--limit`, `--json`, `-n`), and run a second command for a second step. Prefer the "
+        "same command you used before for the same goal over a new way of getting there."
     )

@@ -60,6 +60,9 @@ works inside the container. It takes about two hours of waiting (the Schedule is
 13. Reset the Permission: delete the rule from `permissions.yaml`. In the full-screen CLI ask
     "list the open issues for tucktuck101/pukumahi with gh". Expect an Approval naming the `gh`
     command; answer **always allow**; ask again in a new Thread and expect no Approval.
+14. Reset the Permission again. Ask the same, and this time answer `p` (**always allow the
+    pattern**): the Approval shows the rule first (`gh issue list *`). Ask again with different
+    flags in a new Thread (`--limit 100`, `--json number,title`) and expect no Approval.
 
 ## Afterwards
 

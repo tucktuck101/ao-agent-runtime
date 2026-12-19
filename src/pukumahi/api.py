@@ -15,7 +15,7 @@
                           `replay`, undelivered Messages out follow `hello` in order
     POST /messages-out/ack {"ids": [int]}                    mark Messages out delivered
     GET  /approvals[?thread_id=ID]  -> {"approvals": [Approval]}   the pending ones
-    POST /approvals/{id}/answer {"answer": "once"|"always"|"deny"} -> Approval
+    POST /approvals/{id}/answer {"answer": "once"|"always"|"always_pattern"|"deny"} -> Approval
     GET  /tasks           -> {"tasks": [Task]}              the active Tasks
     POST /tasks           {"kind": "schedule", "prompt": str, "cron": str}
                           {"kind": "watch", "prompt": str, "interval_seconds": number,
@@ -257,10 +257,10 @@ async def answer_approval(request: web.Request) -> web.Response:
     try:
         approval_id = int(request.match_info["approval_id"])
         answer = (await request.json())["answer"]
-        if answer not in ("once", "always", "deny"):
+        if answer not in ("once", "always", "always_pattern", "deny"):
             raise ValueError
     except (ValueError, KeyError, TypeError):
-        return _error(400, 'body must be {"answer": "once" | "always" | "deny"}')
+        return _error(400, 'body must be {"answer": "once" | "always" | "always_pattern" | "deny"}')
     try:
         approval = await request.app[AGENT].approvals.answer(approval_id, answer)
     except ApprovalNotFound as exc:

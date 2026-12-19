@@ -46,7 +46,7 @@ import yaml
 from pukumahi.harness.messages import ToolCall
 from pukumahi.harness.protected_paths import is_protected
 from pukumahi.harness.reloading import FileProblem, ReloadingFile
-from pukumahi.harness.safe_commands import arguments_are_safe
+from pukumahi.harness.safe_commands import arguments_are_safe, subcommand_words
 from pukumahi.harness.tools import ToolError
 from pukumahi.runner.tools import confine
 
@@ -75,10 +75,13 @@ class Allowed:
 class Ask:
     """No Permission covers the call: the person must approve it. `summary` is one line for
     the person; `always` is the rule "always allow" would add (None: it cannot be allowed
-    for good)."""
+    for good); `generalised` is the wildcard rule "always allow the pattern" would add, set only
+    for a `bash` command that rule would match and the argument check accepts (None: not
+    offered)."""
 
     summary: str
     always: Rule | None
+    generalised: Rule | None = None
 
 
 @dataclass(frozen=True)
@@ -140,7 +143,7 @@ class Permissions:
             return Ask(summary, None)
         if any(r.rule.tool == "bash" and r.matches_command(command) for r in self._load()):
             return Allowed()
-        return Ask(summary, Rule("bash", _escape(command)))
+        return Ask(summary, Rule("bash", _escape(command)), _generalised(command))
 
     def _mentions_the_file(self, command: str) -> bool:
         resolved = self.path.resolve()
@@ -222,6 +225,22 @@ class _Compiled:
         if self.regex.fullmatch(command) is None:
             return False
         return not self.wildcard or (not has_shell_control(command) and arguments_are_safe(command))
+
+
+def _generalised(command: str) -> Rule | None:
+    """The rule `<program> <subcommand> *` for the command, if a rule with that wildcard would
+    allow this very command: no shell control, the argument check accepts it, and the glob
+    matches it (so `gh  issue list` with two spaces is not offered a pattern that misses it)."""
+    if has_shell_control(command):
+        return None
+    words = subcommand_words(command)
+    if words is None:
+        return None
+    rule = Rule("bash", " ".join(words) + " *")
+    # A bare `git status` has no argument for the `*` to match: try it with one space after.
+    if not _compile(rule.to_dict()).matches_command(command.rstrip() + " "):
+        return None
+    return rule
 
 
 def _compile(entry: Any) -> _Compiled:

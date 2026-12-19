@@ -19,7 +19,9 @@ from pukumahi.harness.triggers import TRIGGERS, TaskError
 
 _PROMPT = (
     "What to do each time it runs, as an instruction to yourself, without the timing "
-    "(for 'every weekday at 8, check X' the prompt is 'check X')."
+    "(for 'every weekday at 8, check X' the prompt is 'check X') and without any request "
+    "for approval (for 'every hour, ask me first, check X' the prompt is 'check X' and "
+    "ask_before_run is true)."
 )
 
 
@@ -28,7 +30,8 @@ _ASK_PROPERTIES: dict[str, Any] = {
         "type": "boolean",
         "description": "True only if the person asked to be asked for approval before each run "
         "of this task: every run then waits in its Thread for their approval before it starts. "
-        "Omit otherwise.",
+        "That is all the asking there is: do not also write 'ask for approval' into the "
+        "prompt. Omit otherwise.",
     },
     "skip_if_pending": {
         "type": "boolean",
@@ -112,7 +115,10 @@ def task_tools(scheduler: Scheduler) -> list[Tool]:
             ToolSpec(
                 "create_schedule",
                 "Create a Schedule: a Task that runs at recurring times, starting a new Thread "
-                "each time. The cron expression is read in the person's local time zone. "
+                "each time. Use it for any request that says how often something should "
+                "happen ('every hour', 'daily', 'on weekdays'), and call it first: do not do "
+                "the work yourself before creating it, the runs do the work. The cron expression "
+                "is read in the person's local time zone. "
                 "Create it straight away without asking, then tell the person what you created "
                 "(the cron expression and when it runs next). 'Every weekday at 8' is "
                 "'0 8 * * 1-5'.",
@@ -133,7 +139,9 @@ def task_tools(scheduler: Scheduler) -> list[Tool]:
         Tool(
             ToolSpec(
                 "create_timer",
-                "Create a Timer: a Task that runs once, later, in a new Thread. Give either "
+                "Create a Timer: a Task that runs once, later, in a new Thread. Use it for any "
+                "request to do something later ('in two hours', 'tomorrow at 9'), and call it "
+                "first: do not do the work yourself now, the run does it. Give either "
                 "`in_seconds` (relative: 'in two hours' is 7200) or `at` (an absolute local "
                 "date and time such as 2026-01-31T09:30, using the current time you were "
                 "told). Create it straight away without asking, then tell the person what "
@@ -160,7 +168,9 @@ def task_tools(scheduler: Scheduler) -> list[Tool]:
                 "Create a Watch: a Task that checks a folder in the workspace or a URL at a "
                 "fixed interval and starts a Run, in a new Thread, only when its content has "
                 "changed since the last check (the first check just records the current "
-                "content). Give exactly one of `folder` and `url`. The interval is REQUIRED: "
+                "content). Use it for 'when X changes' requests, and call it first: do not "
+                "read the folder or URL yourself to start with. Give exactly one of `folder` and "
+                "`url`. The interval is REQUIRED: "
                 "if the person did not say how often to check, do NOT guess and do not call "
                 "this tool yet. Ask them how often first, then create the Watch with their "
                 "answer. Once the interval is known, create it straight away without asking "
@@ -172,7 +182,8 @@ def task_tools(scheduler: Scheduler) -> list[Tool]:
                             "What to do each time the content changes, as an instruction to "
                             "yourself, without the timing (for 'watch notes/ every 10 minutes "
                             "and summarise what changed' the prompt is 'summarise what "
-                            "changed'). You are told what changed at the start of the Run."
+                            "changed'). Never include a request for approval: set ask_before_run "
+                            "instead. You are told what changed at the start of the Run."
                         ),
                         "interval_seconds": {
                             "type": "number",

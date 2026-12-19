@@ -221,6 +221,74 @@ async def test_4_an_hourly_schedule_asks_before_each_run(stack: Stack) -> None:
     assert (stack.workspace / "gh-calls.log").read_text().splitlines() == [f"gh {ISSUES[3:]}"]
 
 
+async def test_4_the_tui_inbox_answers_run_approvals(stack: Stack) -> None:
+    from pukumahi.tui.approval import ApprovalPrompt
+
+    stack.write_permissions(f"- tool: bash\n  pattern: {ISSUES}\n")
+    stack.write_script(_issues_script())
+
+    async with stack.client() as client:
+        chat = await client.send("Go read the GitHub open issues, every hour, ask for approval")
+        assert chat.error is None
+        [task] = await client.list_tasks()
+        app = PukumahiApp(stack.url, reconnect_delay=0.2)
+        async with app.run_test(size=(110, 32), notifications=True) as pilot:
+            await eventually_now(lambda: app.inbox.threads is not None, within=15)
+
+            async def next_approval(seen: set[str]) -> Approval | None:
+                pending = [a for a in await client.list_approvals() if a.thread_id not in seen]
+                return pending[0] if pending else None
+
+            async def open_from_inbox(thread_id: str) -> None:
+                await eventually_now(
+                    lambda: any(r.thread_id == thread_id for r in app.inbox.rows),
+                    within=15,
+                    what="the Inbox row",
+                )
+                app.inbox.threads.focus()
+                ids = [r.thread_id for r in app.inbox.rows]
+                shift = ids.index(thread_id) - ids.index(app.inbox.selected_thread_id or ids[0])
+                await pilot.press(*["down" if shift > 0 else "up"] * abs(shift))
+                assert app.inbox.selected_thread_id == thread_id
+                await pilot.press("enter")
+                await eventually_now(
+                    lambda: len(app.screen.query(ApprovalPrompt)) == 1, within=15, what="the prompt"
+                )
+                assert isinstance(app.focused, ApprovalPrompt)
+
+            # approved with y: the Run runs
+            await client.advance_clock(3600)
+            first = await eventually(lambda: next_approval(set()), within=30)
+            await open_from_inbox(first.thread_id)
+            await pilot.press("y")
+            await eventually(
+                lambda: _answered(client, first.thread_id, "There are 2 open issues."),
+                what="the approved Run",
+            )
+            await eventually_now(lambda: not app.screen.query(ApprovalPrompt), within=15)
+            await pilot.press("escape")
+
+            # denied with n: the Run ends without starting
+            await client.advance_clock(3600)
+            second = await eventually(lambda: next_approval({first.thread_id}), within=30)
+            await open_from_inbox(second.thread_id)
+            await pilot.press("n")
+            await eventually(
+                lambda: _answered(
+                    client, second.thread_id, "This run was denied, so it never started."
+                ),
+                what="the denial note",
+            )
+            await eventually_now(lambda: not app.screen.query(ApprovalPrompt), within=15)
+            assert reply_texts(await client.get_thread(second.thread_id)) == [
+                "This run was denied, so it never started."
+            ]
+        await client.cancel_task(task.id)
+        assert not await client.list_approvals()
+    # only the approved Run called the model's tool; the denied one never started
+    assert (stack.workspace / "gh-calls.log").read_text().splitlines() == [f"gh {ISSUES[3:]}"]
+
+
 def _issues_script() -> list[dict[str, object]]:
     return [
         {

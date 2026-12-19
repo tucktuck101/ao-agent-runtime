@@ -275,9 +275,6 @@ class Scheduler:
             return
         sleep = asyncio.ensure_future(self._clock.sleep(seconds))
         changed = asyncio.ensure_future(self._changed.wait())
-        # Let the sleep register its deadline before anything else (a test advancing a manual
-        # clock) can move the clock: the deadline is then measured from the time computed above.
-        await asyncio.sleep(0)
         try:
             await asyncio.wait({sleep, changed}, return_when=asyncio.FIRST_COMPLETED)
         finally:

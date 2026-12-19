@@ -29,6 +29,12 @@ from pukumahi.harness.permissions import Allowed, Ask, Permissions, Refused, Rul
 from pukumahi.harness.tools import Allow, Block, Decision, Park, Tool
 from pukumahi.harness.wire import approval_event
 
+# The Permission each "always" answer adds: the key in a tool Approval's subject holding its rule.
+_RULE_KEY: dict[ApprovalAnswer, str] = {
+    "always": "always_rule",
+    "always_pattern": "always_pattern_rule",
+}
+
 
 class AlwaysAllowUnavailable(Exception):
     """ "Always allow" (exact or as a pattern) was chosen for an Approval that cannot become
@@ -91,7 +97,7 @@ class Approvals:
 
     async def answer(self, approval_id: int, answer: ApprovalAnswer) -> Approval:
         """The person's answer. `always` first adds the exact Permission to `permissions.yaml`,
-        `always_pattern` the generalised one the Approval offered (`generalised_rule`). The
+        `always_pattern` the pattern one the Approval offered (`always_pattern_rule`). The
         Run resumes through Work in (`deny`: it ends). Raises `ApprovalNotFound`,
         `ApprovalNotPending`, `AlwaysAllowUnavailable`, `PermissionsError`."""
         async with self._answering:
@@ -100,9 +106,8 @@ class Approvals:
                 raise ApprovalNotFound(approval_id)
             if approval.state != "pending":
                 raise ApprovalNotPending(approval_id, approval.state)
-            if answer in ("always", "always_pattern"):
-                key = "always_rule" if answer == "always" else "generalised_rule"
-                rule = approval.subject.get(key)
+            if (rule_key := _RULE_KEY.get(answer)) is not None:
+                rule = approval.subject.get(rule_key)
                 if rule is None:
                     raise AlwaysAllowUnavailable(approval_id, answer)
                 await asyncio.to_thread(self._permissions.append, Rule(**rule))
@@ -159,7 +164,9 @@ class Approvals:
             "arguments": call.arguments,
             "summary": verdict.summary,
             "always_rule": verdict.always.to_dict() if verdict.always else None,
-            "generalised_rule": verdict.generalised.to_dict() if verdict.generalised else None,
+            "always_pattern_rule": (
+                verdict.always_pattern.to_dict() if verdict.always_pattern else None
+            ),
         }
         approval = await self.post(item.thread_id, "tool", item.message_id, subject, call.id)
         return Park(approval.id)

@@ -54,6 +54,7 @@ from aiohttp import web
 
 from pukumahi.data.memory import MemoryRejected
 from pukumahi.data.storage import (
+    APPROVAL_ANSWERS,
     ApprovalNotFound,
     ApprovalNotPending,
     RunOptions,
@@ -264,7 +265,7 @@ async def answer_approval(request: web.Request) -> web.Response:
     try:
         approval_id = int(request.match_info["approval_id"])
         answer = (await request.json())["answer"]
-        if answer not in ("once", "always", "always_pattern", "deny"):
+        if answer not in APPROVAL_ANSWERS:
             raise ValueError
     except (ValueError, KeyError, TypeError):
         return _error(400, 'body must be {"answer": "once" | "always" | "always_pattern" | "deny"}')
@@ -390,8 +391,7 @@ async def post_forget(request: web.Request) -> web.Response:
 
 
 async def advance_clock(request: web.Request) -> web.Response:
-    agent = request.app[AGENT]
-    clock = agent.clock
+    clock = request.app[AGENT].clock
     if not isinstance(clock, CanAdvance):
         return _error(404, "this Agent's clock cannot be moved")
     try:
@@ -401,7 +401,7 @@ async def advance_clock(request: web.Request) -> web.Response:
     except (ValueError, KeyError, TypeError):
         return _error(400, 'body must be {"seconds": a number greater than 0}')
     await clock.advance(seconds)
-    return web.json_response({"now": agent.clock.now().isoformat()})
+    return web.json_response({"now": clock.now().isoformat()})
 
 
 async def get_events(request: web.Request) -> web.StreamResponse:

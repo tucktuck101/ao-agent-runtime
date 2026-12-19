@@ -1,14 +1,10 @@
-import os
 from collections.abc import Iterator
 
 import pytest
 
 from e2e.stack import E2E_NAME as NAME
+from e2e.stack import E2E_PORT as PORT
 from e2e.stack import Stack
-
-# `PUKUMAHI_E2E_NAME` and `PUKUMAHI_E2E_PORT` let two checkouts run `make e2e` side by side: each
-# needs its own compose projects, image tag and ports.
-PORT = int(os.environ.get("PUKUMAHI_E2E_PORT", "18766"))
 
 
 @pytest.hookimpl(wrapper=True)

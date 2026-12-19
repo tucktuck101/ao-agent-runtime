@@ -14,13 +14,22 @@ from collections.abc import AsyncIterator, Callable
 import yaml
 from textual.widgets import Collapsible, Markdown
 
-from e2e.stack import FAKE_TOKEN, Stack, eventually, eventually_now, send_until_failed
+from e2e.stack import (
+    FAKE_TOKEN,
+    Stack,
+    clear_of_the_hour,
+    eventually,
+    eventually_now,
+    new_approval,
+    send_until_failed,
+)
 from pukumahi.client import AgentClient
 from pukumahi.data.storage import Approval, ThreadSummary
 from pukumahi.harness.events import Event
 from pukumahi.harness.messages import AssistantMessage, UserMessage
 from pukumahi.harness.wire import ThreadView
 from pukumahi.tui import PukumahiApp
+from pukumahi.tui.approval import ApprovalPrompt
 
 
 def reply_texts(view: ThreadView) -> list[str]:
@@ -141,6 +150,7 @@ ISSUES_PROMPT = "Read the open GitHub issues for pukumahi and report how many ar
 
 
 async def test_4_an_hourly_schedule_asks_before_each_run(stack: Stack) -> None:
+    await clear_of_the_hour()
     stack.write_permissions(f"- tool: bash\n  pattern: {ISSUES}\n")  # the Run's own gh is allowed
     stack.write_script(_issues_script())
 
@@ -178,14 +188,10 @@ async def test_4_an_hourly_schedule_asks_before_each_run(stack: Stack) -> None:
                     what="the Notification",
                 )
 
-            async def new_approval(seen: set[str]) -> Approval | None:
-                pending = [a for a in await client.list_approvals() if a.thread_id not in seen]
-                return pending[0] if pending else None
-
             # firing 1 (an hour passes): an Approval in the Inbox, with a Notification, and
             # nothing has run
             await client.advance_clock(3600)
-            first = await eventually(lambda: new_approval(set()), within=30)
+            first = await eventually(lambda: new_approval(client, set()), within=30)
             assert first.kind == "run"
             await noticed(first)
             assert [n.thread_id for n in notices] == [first.thread_id]
@@ -193,7 +199,7 @@ async def test_4_an_hourly_schedule_asks_before_each_run(stack: Stack) -> None:
 
             # firing 2, unanswered: it replaces the first
             await client.advance_clock(3600)
-            second = await eventually(lambda: new_approval({first.thread_id}), within=30)
+            second = await eventually(lambda: new_approval(client, {first.thread_id}), within=30)
             assert [a.id for a in await client.list_approvals()] == [second.id]
             [dropped] = reply_texts(await client.get_thread(first.thread_id))
             assert "dropped" in dropped
@@ -207,7 +213,7 @@ async def test_4_an_hourly_schedule_asks_before_each_run(stack: Stack) -> None:
             # firing 3, approved: the Run runs
             await client.advance_clock(3600)
             third = await eventually(
-                lambda: new_approval({first.thread_id, second.thread_id}), within=30
+                lambda: new_approval(client, {first.thread_id, second.thread_id}), within=30
             )
             await noticed(third)
             await client.answer_approval(third.id, "once")
@@ -222,8 +228,7 @@ async def test_4_an_hourly_schedule_asks_before_each_run(stack: Stack) -> None:
 
 
 async def test_4_the_tui_inbox_answers_run_approvals(stack: Stack) -> None:
-    from pukumahi.tui.approval import ApprovalPrompt
-
+    await clear_of_the_hour()
     stack.write_permissions(f"- tool: bash\n  pattern: {ISSUES}\n")
     stack.write_script(_issues_script())
 
@@ -234,10 +239,6 @@ async def test_4_the_tui_inbox_answers_run_approvals(stack: Stack) -> None:
         app = PukumahiApp(stack.url, reconnect_delay=0.2)
         async with app.run_test(size=(110, 32), notifications=True) as pilot:
             await eventually_now(lambda: app.inbox.threads is not None, within=15)
-
-            async def next_approval(seen: set[str]) -> Approval | None:
-                pending = [a for a in await client.list_approvals() if a.thread_id not in seen]
-                return pending[0] if pending else None
 
             async def open_from_inbox(thread_id: str) -> None:
                 await eventually_now(
@@ -258,7 +259,7 @@ async def test_4_the_tui_inbox_answers_run_approvals(stack: Stack) -> None:
 
             # approved with y: the Run runs
             await client.advance_clock(3600)
-            first = await eventually(lambda: next_approval(set()), within=30)
+            first = await eventually(lambda: new_approval(client, set()), within=30)
             await open_from_inbox(first.thread_id)
             await pilot.press("y")
             await eventually(
@@ -270,7 +271,7 @@ async def test_4_the_tui_inbox_answers_run_approvals(stack: Stack) -> None:
 
             # denied with n: the Run ends without starting
             await client.advance_clock(3600)
-            second = await eventually(lambda: next_approval({first.thread_id}), within=30)
+            second = await eventually(lambda: new_approval(client, {first.thread_id}), within=30)
             await open_from_inbox(second.thread_id)
             await pilot.press("n")
             await eventually(

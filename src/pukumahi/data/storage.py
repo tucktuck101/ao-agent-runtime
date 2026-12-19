@@ -10,7 +10,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
-from typing import Any, Literal, Protocol
+from typing import Any, Literal, Protocol, get_args
 
 from pukumahi.harness.messages import Message
 
@@ -91,6 +91,7 @@ class OutMessage:
 ApprovalKind = Literal["tool", "run"]
 ApprovalState = Literal["pending", "approved", "denied", "dropped"]
 ApprovalAnswer = Literal["once", "always", "always_pattern", "deny"]
+APPROVAL_ANSWERS: tuple[ApprovalAnswer, ...] = get_args(ApprovalAnswer)
 
 
 @dataclass(frozen=True)
@@ -100,7 +101,7 @@ class Approval:
     `kind` says what is being asked: `tool` (a Tool call; `call_id` names it) or, for
     "ask before each run", `run` (a Run that has not started yet). `subject` is JSON
     describing the step for the person; a `tool` subject is `{tool, arguments, summary,
-    always_rule, generalised_rule}` (the rules `always` and `always_pattern` would add; None
+    always_rule, always_pattern_rule}` (the rules `always` and `always_pattern` would add; None
     when not offered). While `pending` the step is parked. Answering `once`, `always` or
     `always_pattern` makes it `approved`, `deny` makes it `denied`; either queues the Run's
     resumption as Work in.

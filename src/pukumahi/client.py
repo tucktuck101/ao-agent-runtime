@@ -145,8 +145,8 @@ class AgentClient:
 
     async def answer_approval(self, approval_id: int, answer: ApprovalAnswer) -> Approval:
         """Answer a pending Approval: approve `once`, `always` allow (adds the exact
-        Permission), `always_pattern` (adds the generalised pattern the Approval offers, its
-        subject's `generalised_rule`), or `deny` (ends the Run). Raises `AgentError` if it was
+        Permission), `always_pattern` (adds the subcommand pattern the Approval offers, its
+        subject's `always_pattern_rule`), or `deny` (ends the Run). Raises `AgentError` if it was
         already answered."""
         body = await self._request("POST", f"/approvals/{approval_id}/answer", {"answer": answer})
         return approval_from_dict(body)

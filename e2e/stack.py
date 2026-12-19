@@ -28,15 +28,20 @@ import tempfile
 import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
+from datetime import datetime
 from pathlib import Path
 from typing import Any, NamedTuple
 
 from pukumahi.client import AgentClient
+from pukumahi.data.storage import Approval
 from pukumahi.harness.events import MESSAGE_OUT, REPLY_RETRYING, Event
 
 REPO = Path(__file__).resolve().parent.parent
 FAKE_TOKEN = "fake-token-for-e2e"
+# `PUKUMAHI_E2E_NAME` and `PUKUMAHI_E2E_PORT` let two checkouts run `make e2e` side by side: each
+# needs its own compose projects, image tag and ports.
 E2E_NAME = os.environ.get("PUKUMAHI_E2E_NAME", "pukumahi-e2e")  # image tag and project name
+E2E_PORT = int(os.environ.get("PUKUMAHI_E2E_PORT", "18766"))
 
 
 @dataclass
@@ -216,6 +221,22 @@ async def eventually_now[T](
         return check()
 
     return await eventually(awaited, within=within, what=what)
+
+
+async def new_approval(client: AgentClient, seen: set[str]) -> Approval | None:
+    """The oldest pending Approval whose Thread is not in `seen`."""
+    pending = [a for a in await client.list_approvals() if a.thread_id not in seen]
+    return pending[0] if pending else None
+
+
+async def clear_of_the_hour(margin: float = 240) -> None:
+    """Wait out the last `margin` seconds before a top of the hour, in the Mac's zone (the one
+    the Agent reads Schedules in). An hourly Schedule's firing is then not reached by real time
+    while a scenario fast-forwards over the others, which would fire it twice."""
+    local = datetime.now().astimezone()
+    into_hour = local.minute * 60 + local.second
+    if into_hour > 3600 - margin:
+        await asyncio.sleep(3600 - into_hour + 1)
 
 
 class Failure(NamedTuple):

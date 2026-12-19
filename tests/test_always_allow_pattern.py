@@ -1,4 +1,4 @@
-"""Ticket #24: "always allow" can write a generalised pattern, when that is safe.
+"""Ticket #24: "always allow" can write a subcommand pattern, when that is safe.
 
 The exact "always allow" (`always`) is unchanged. For a command whose program has a subcommand
 (`gh issue list --limit 100`, `git log --oneline`) the Approval also offers `always_pattern`:
@@ -14,7 +14,7 @@ import pytest
 
 from pukumahi.client import AgentError
 from pukumahi.harness.messages import ToolCall
-from pukumahi.harness.permissions import Ask, Permissions
+from pukumahi.harness.permissions import Allowed, Ask, Permissions
 from pukumahi.harness.providers.fake import CallTool
 from tests.support import AgentHarness, eventually
 from tests.test_approvals import next_approval, pending_count, rules
@@ -26,7 +26,7 @@ def offered(tmp_path: Path, tool: str, arguments: dict[str, str]) -> str | None:
     permissions = Permissions(tmp_path / "permissions.yaml", tmp_path)
     verdict = permissions.check(ToolCall("1", tool, arguments))
     assert isinstance(verdict, Ask)
-    return verdict.generalised.pattern if verdict.generalised else None
+    return verdict.always_pattern.pattern if verdict.always_pattern else None
 
 
 def offered_for(tmp_path: Path, command: str) -> str | None:
@@ -36,14 +36,12 @@ def offered_for(tmp_path: Path, command: str) -> str | None:
 @pytest.mark.parametrize(
     ("command", "pattern"),
     [
-        ("gh issue list", "gh issue list *"),
         ("gh issue list --limit 100", "gh issue list *"),
         ("gh issue list -R tucktuck101/pukumahi --json number,title", "gh issue list *"),
         ("gh pr view 12 --comments", "gh pr view *"),
         ("gh pr checks 12", "gh pr checks *"),
         ("git log --oneline -5", "git log *"),
         ("git status --short", "git status *"),
-        ("git status", "git status *"),
         ("git diff --stat", "git diff *"),
         ("git diff --no-ext-diff --no-textconv", "git diff *"),
         ("git branch --list", "git branch *"),
@@ -53,6 +51,28 @@ def test_a_pattern_is_offered_from_the_program_and_its_subcommand(
     tmp_path: Path, command: str, pattern: str
 ) -> None:
     assert offered_for(tmp_path, command) == pattern
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "gh issue list --limit 100",
+        "gh pr view 12 --comments",
+        "git log --oneline -5",
+        "git status --short",
+        "git diff --stat",
+        "git branch --list",
+    ],
+)
+def test_the_offered_pattern_allows_the_command_it_was_offered_for(
+    tmp_path: Path, command: str
+) -> None:
+    permissions = Permissions(tmp_path / "permissions.yaml", tmp_path)
+    verdict = permissions.check(ToolCall("1", "bash", {"command": command}))
+    assert isinstance(verdict, Ask) and verdict.always_pattern is not None
+    permissions.append(verdict.always_pattern)
+
+    assert isinstance(permissions.check(ToolCall("1", "bash", {"command": command})), Allowed)
 
 
 @pytest.mark.parametrize(
@@ -82,6 +102,18 @@ def test_a_pattern_is_offered_from_the_program_and_its_subcommand(
         "git log `whoami`",
         "git log\ngit push",
         "git log > out.txt",
+        # a bare subcommand has no argument for the `*` to match: the pattern would miss it
+        "gh issue list",
+        "gh pr checks",
+        "git status",
+        "git branch",
+        # `gh` nouns are a closed list: an extension or alias can be called `foo`, and
+        # `gh auth status --show-token` would print the token
+        "gh foo list --limit 5",
+        "gh auth status --show-token",
+        "gh alias list --x",
+        "gh extension list --x",
+        "gh config list --x",
         # no subcommand to build a pattern from
         "ls -la",
         "cat notes.txt",
@@ -108,14 +140,14 @@ def test_no_pattern_is_offered_for_a_write_to_a_protected_path(tmp_path: Path, p
 
     assert isinstance(verdict, Ask)
     assert verdict.always is None
-    assert verdict.generalised is None
+    assert verdict.always_pattern is None
 
 
 @pytest.mark.parametrize(
     ("tool", "arguments"),
     [("write", {"path": "src/a.py", "content": "x"}), ("read", {"path": "docs/a.md"})],
 )
-def test_paths_are_not_generalised(tmp_path: Path, tool: str, arguments: dict[str, str]) -> None:
+def test_paths_are_not_always_pattern(tmp_path: Path, tool: str, arguments: dict[str, str]) -> None:
     assert offered(tmp_path, tool, arguments) is None
 
 
@@ -139,7 +171,7 @@ async def test_the_approval_carries_both_rules_and_always_pattern_writes_the_pat
     async with harness.client.send_and_stream("go") as reply:
         approval = await next_approval(harness)
         assert approval.subject["always_rule"] == {"tool": "bash", "pattern": "git log --oneline"}
-        assert approval.subject["generalised_rule"] == {"tool": "bash", "pattern": "git log *"}
+        assert approval.subject["always_pattern_rule"] == {"tool": "bash", "pattern": "git log *"}
         answered = await harness.client.answer_approval(approval.id, "always_pattern")
         result = await reply.result()
 
@@ -175,7 +207,7 @@ async def test_the_next_run_with_other_arguments_does_not_ask_but_another_subcom
 async def test_the_pattern_never_lets_through_what_the_checker_refuses(
     harness: AgentHarness,
 ) -> None:
-    harness.provider.add(CallTool("bash", {"command": "git log"}, id="1"), "first")
+    harness.provider.add(CallTool("bash", {"command": "git log --oneline"}, id="1"), "first")
     async with harness.client.send_and_stream("go") as reply:
         approval = await next_approval(harness)
         await harness.client.answer_approval(approval.id, "always_pattern")
@@ -211,7 +243,7 @@ async def test_always_pattern_is_refused_where_none_is_offered(harness: AgentHar
     harness.provider.add(CallTool("bash", {"command": "git log | head -3"}, id="1"), "ok")
     await harness.client.send_message("go")
     approval = await next_approval(harness)
-    assert approval.subject["generalised_rule"] is None
+    assert approval.subject["always_pattern_rule"] is None
 
     with pytest.raises(AgentError):
         await harness.client.answer_approval(approval.id, "always_pattern")
@@ -231,7 +263,7 @@ async def test_a_protected_write_offers_neither_always_nor_a_pattern(
     approval = await next_approval(harness)
 
     assert approval.subject["always_rule"] is None
-    assert approval.subject["generalised_rule"] is None
+    assert approval.subject["always_pattern_rule"] is None
     for answer in ("always", "always_pattern"):
         with pytest.raises(AgentError):
             await harness.client.answer_approval(approval.id, answer)

@@ -6,6 +6,7 @@ import asyncio
 import contextlib
 import heapq
 import itertools
+from collections.abc import Awaitable
 from datetime import UTC, datetime, timedelta
 from typing import Protocol, runtime_checkable
 
@@ -15,13 +16,15 @@ class Clock(Protocol):
         """The current time, timezone-aware."""
         ...
 
-    async def sleep(self, seconds: float) -> None: ...
+    def sleep(self, seconds: float) -> Awaitable[None]:
+        """Wait `seconds` from the moment of this call, not from when the wait is first awaited
+        or scheduled: a clock moved in between still counts."""
+        ...
 
 
 @runtime_checkable
-class CanAdvance(Protocol):
-    """A Clock whose time can be moved forward (`ManualClock`, `FastForwardClock`). The client
-    API offers `POST /clock/advance` only for an Agent whose clock is one."""
+class CanAdvance(Clock, Protocol):
+    """A Clock whose time can be moved forward (`ManualClock`, `FastForwardClock`)."""
 
     async def advance(self, seconds: float) -> None: ...
 
@@ -30,16 +33,15 @@ class SystemClock:
     def now(self) -> datetime:
         return datetime.now(UTC)
 
-    async def sleep(self, seconds: float) -> None:
-        await asyncio.sleep(seconds)
+    def sleep(self, seconds: float) -> Awaitable[None]:
+        return asyncio.sleep(seconds)
 
 
 class FastForwardClock:
     """The system clock that can also jump ahead: time passes as usual, and `advance(s)` moves
-    it `s` seconds further on at once, waking every sleeper that is then due. What the Agent
-    runs on when started with `PUKUMAHI_FAST_FORWARD=1` (fake provider only, see `Settings`), so
-    scenarios on a real container need not wait for cron firings or retry backoff. The jumps
-    are in memory: a restarted Agent is back on the real time."""
+    it `s` seconds further on at once, waking every sleeper that is then due. For scenarios that
+    must not wait for cron firings or retry backoff. The jumps are in memory: a new instance
+    is back on the real time."""
 
     def __init__(self) -> None:
         self._ahead = timedelta()
@@ -48,8 +50,10 @@ class FastForwardClock:
     def now(self) -> datetime:
         return datetime.now(UTC) + self._ahead
 
-    async def sleep(self, seconds: float) -> None:
-        deadline = self.now() + timedelta(seconds=seconds)
+    def sleep(self, seconds: float) -> Awaitable[None]:
+        return self._sleep_until(self.now() + timedelta(seconds=seconds))
+
+    async def _sleep_until(self, deadline: datetime) -> None:
         while (remaining := (deadline - self.now()).total_seconds()) > 0:
             with contextlib.suppress(TimeoutError):
                 await asyncio.wait_for(self._advanced.wait(), remaining)
@@ -72,12 +76,12 @@ class ManualClock:
     def now(self) -> datetime:
         return self._now
 
-    async def sleep(self, seconds: float) -> None:
+    def sleep(self, seconds: float) -> Awaitable[None]:
         future: asyncio.Future[None] = asyncio.get_running_loop().create_future()
         heapq.heappush(
             self._sleepers, (self._now + timedelta(seconds=seconds), next(self._ids), future)
         )
-        await future
+        return future
 
     async def advance(self, seconds: float) -> None:
         """Move time forward, wake every sleeper that is now due, and let them run."""

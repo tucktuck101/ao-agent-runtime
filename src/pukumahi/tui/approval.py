@@ -32,7 +32,7 @@ class ApprovalPrompt(Static, can_focus=True):
 
     def __init__(self, approval: Approval) -> None:
         self.approval = approval
-        keys = answer_keys(approval.subject, "   ")
+        keys = "   ".join(answer_keys(approval.subject))
         super().__init__(
             f"{describe_approval(approval.subject)}\n{keys}", markup=False, classes="approval"
         )

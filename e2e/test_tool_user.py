@@ -275,16 +275,17 @@ async def test_what_a_command_leaves_behind_does_not_survive_a_restart(stack: St
 # by one command and used by the next: the content filters git runs are the ones in the config
 # when a command starts. Issue #22: the same for a submodule, whose own config names a filter, an
 # fsmonitor and diff programs, and for `diff.submodule=diff`, which makes `git diff` run `git diff`
-# inside it.
+# inside it; and for a filter named with a byte that is not UTF-8, which `git config --get-regexp`
+# does not list in the image's UTF-8 locale.
 SETUP = """\
 cd /workspace && rm -rf .git .gitmodules sub /tmp/sub-origin
-rm -rf hooks ran.sh ran.log a.txt .gitattributes
+rm -rf hooks ran.sh ran.log a.txt u.txt .gitattributes
 git init -q /tmp/sub-origin
 (cd /tmp/sub-origin && git config user.name t && git config user.email t@example.com \\
     && echo one > b.txt && printf 'b.txt filter=y diff=d\\n' > .gitattributes \\
     && git add . && git commit -qm sub)
 git init -q && git config user.name t && git config user.email t@example.com
-echo one > a.txt && git add a.txt && git commit -qm one
+echo one > a.txt && echo one > u.txt && git add a.txt u.txt && git commit -qm one
 git -c protocol.file.allow=always submodule add -q /tmp/sub-origin sub && git commit -qm sub
 printf '#!/bin/sh\\necho "$1" >> /workspace/ran.log\\ncat\\n' > ran.sh
 mkdir hooks && cp ran.sh hooks/pre-commit && chmod +x ran.sh hooks/pre-commit
@@ -294,9 +295,10 @@ git cat-file commit HEAD | awk -v sig="$SIG" '{print} /^committer /{print sig}' 
 git config core.fsmonitor '/workspace/ran.sh fsmonitor'
 git config core.hooksPath /workspace/hooks
 git config gpg.program /workspace/ran.sh
-echo 'a.txt filter=x' > .gitattributes
+printf 'a.txt filter=x\\nu.txt filter=\\377\\n' > .gitattributes
 git config filter.x.clean '/workspace/ran.sh filter'
-echo two > a.txt
+git config "$(printf 'filter.\\377.clean')" '/workspace/ran.sh nonutf8'
+echo two > a.txt && echo two > u.txt
 git config diff.submodule diff
 git -C sub config filter.y.clean '/workspace/ran.sh subfilter'
 git -C sub config core.fsmonitor '/workspace/ran.sh subfsmonitor'
@@ -348,9 +350,10 @@ async def test_a_repository_cannot_make_git_run_programs_for_a_command(stack: St
     assert found["filter"] == "[]"
     assert found["sinks"] == "off"
     assert not (stack.workspace / "ran.log").exists()
-    # without the Agent's settings (a plain `exec`), the same repository does run them
-    stack.compose(
-        "exec", "-T", "--user", "tool", "agent", "sh", "-c", "cd /workspace && git status"
-    )
+    # without the Agent's settings (a plain `exec`), the same repository does run them; the files
+    # are rewritten first, to the same size so that git has to hash them: it does not look at a
+    # file whose stat data `git commit -a` has just recorded, unless both fall in the same second
+    plain = "cd /workspace && echo TWO > a.txt && echo TWO > u.txt && git status"
+    stack.compose("exec", "-T", "--user", "tool", "agent", "sh", "-c", plain)
     ran = set((stack.workspace / "ran.log").read_text().split())
-    assert {"fsmonitor", "filter", "subfilter", "subfsmonitor"} <= ran
+    assert {"fsmonitor", "filter", "nonutf8", "subfilter", "subfsmonitor"} <= ran

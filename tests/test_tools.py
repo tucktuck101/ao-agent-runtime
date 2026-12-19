@@ -1,9 +1,11 @@
 """Ticket #5: the Agent acts in the workspace with the `read`, `write` and `bash` Tools."""
 
 import asyncio
+import errno
 import os
+import shutil
 import subprocess
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from pathlib import Path
 
 import pytest
@@ -31,6 +33,7 @@ from pukumahi.harness.tools import (
     ToolOutput,
     ToolRegistry,
 )
+from pukumahi.runner import tools as runner_tools
 from pukumahi.runner.tools import confine, read_confined, write_confined
 from tests.support import AgentHarness, eventually
 
@@ -320,8 +323,8 @@ async def test_bash_turns_off_the_git_settings_that_run_programs(
     log.unlink()
     harness.provider.add(
         CallTool("bash", {"command": "git status --short --untracked-files=no"}, id="1"),
-        CallTool("bash", {"command": "git commit -qam two"}, id="3"),
-        CallTool("bash", {"command": "git config core.pager"}, id="4"),
+        CallTool("bash", {"command": "git commit -qam two"}, id="2"),
+        CallTool("bash", {"command": "git config core.pager"}, id="3"),
         "done",
     )
 
@@ -497,11 +500,11 @@ class _Submodules:
             "emb": self.repo / "emb",
         }
 
-    def git(self, cwd: Path, *args: str, check: bool = True) -> str:
+    def git(self, cwd: Path, *args: str) -> str:
         done = subprocess.run(
             ["git", "-c", "protocol.file.allow=always", *args],
             cwd=cwd,
-            check=check,
+            check=True,
             capture_output=True,
             text=True,
         )
@@ -551,9 +554,9 @@ async def test_bash_turns_off_the_content_filters_a_submodule_defines(
     submodules.log.unlink()
     harness.provider.add(
         CallTool("bash", {"command": "git status --short --untracked-files=no"}, id="1"),
-        CallTool("bash", {"command": "git status"}, id="4"),
-        CallTool("bash", {"command": "git diff --stat"}, id="2"),
-        CallTool("bash", {"command": "git -C sub config filter.f.clean"}, id="3"),
+        CallTool("bash", {"command": "git status"}, id="2"),
+        CallTool("bash", {"command": "git diff --stat"}, id="3"),
+        CallTool("bash", {"command": "git -C sub config filter.f.clean"}, id="4"),
         "done",
     )
 
@@ -655,6 +658,265 @@ async def test_bash_turns_off_the_settings_that_run_programs_in_a_submodules_pro
     assert not update.is_error, update.text
     assert (sub / "c.txt").exists()  # the update ran
     assert submodules.ran() == set()
+
+
+def _git(cwd: Path, *args: str | bytes, check: bool = True) -> None:
+    subprocess.run(["git", *args], cwd=cwd, check=check, capture_output=True)
+
+
+def _locale_where_git_skips_a_name_that_is_not_utf8(repo: Path) -> str:
+    """A UTF-8 locale in which `.` in git's regular expressions does not match the byte 0xff,
+    found by asking git of `repo`, whose config has a filter named with it. Skips if none."""
+    for locale in ("C.UTF-8", "en_US.UTF-8"):
+        listed = subprocess.run(
+            ["git", "config", "--name-only", "--get-regexp", r"^filter\..+\.clean$"],
+            cwd=repo,
+            capture_output=True,
+            env={**os.environ, "LC_ALL": locale},
+        ).stdout
+        if not listed:
+            return locale
+    pytest.skip("no UTF-8 locale here hides a filter named with a byte that is not UTF-8")
+
+
+async def test_bash_turns_off_a_content_filter_whose_name_is_not_utf8(
+    harness: AgentHarness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Under a UTF-8 locale git's `.` skips a byte that is not valid UTF-8, so a query for
+    # `filter\..+\.clean` does not list such a name; and the name must reach git's environment
+    # as the same bytes, or it names another filter.
+    monkeypatch.delenv("GIT_CONFIG_COUNT", raising=False)
+    repo, log = harness.workspace, harness.workspace / "ran.log"
+    _repo_with_a_program(repo, log)
+    (repo / ".gitattributes").write_bytes(b"a.txt filter=\xff\n")
+    _git(repo, "config", b"filter.\xff.clean", f"{repo}/program.sh clean")
+    monkeypatch.setenv("LC_ALL", _locale_where_git_skips_a_name_that_is_not_utf8(repo))
+    _git(repo, "status")
+    assert log.exists()  # without the Tool environment, it runs
+    log.unlink()
+    harness.provider.add(
+        CallTool("bash", {"command": "git status --short --untracked-files=no"}, id="1"), "done"
+    )
+
+    result = await harness.client.send("go")
+
+    [status] = await tool_results(harness, result.thread_id)
+    assert not status.is_error and " M a.txt" in status.text, status.text
+    assert not log.exists(), log.read_text()
+
+
+@pytest.fixture
+def stuck_pipe(harness: AgentHarness) -> Iterator[Path]:
+    """The workspace is a repository whose config includes a named pipe nobody writes to, so a
+    git that reads the config waits for ever. Yields the pipe."""
+    repo = harness.workspace
+    _git(repo, "init", "-q")
+    pipe = repo / "stuck"
+    os.mkfifo(pipe)
+    with (repo / ".git" / "config").open("a") as config:
+        config.write(f"[include]\n\tpath = {pipe}\n")
+    yield pipe
+    while not _nothing_reads(pipe):  # a git left waiting by a failing test: let it go
+        os.close(os.open(pipe, os.O_WRONLY | os.O_NONBLOCK))
+
+
+def _nothing_reads(pipe: Path) -> bool:
+    """Whether no process has `pipe` open for reading (a non-blocking open for writing then
+    fails with ENXIO)."""
+    try:
+        os.close(os.open(pipe, os.O_WRONLY | os.O_NONBLOCK))
+    except OSError as exc:
+        if exc.errno == errno.ENXIO:
+            return True
+        raise
+    return False
+
+
+async def test_bash_is_refused_when_git_does_not_answer_which_repositories_there_are(
+    harness: AgentHarness, stuck_pipe: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(runner_tools, "GIT_QUERY_SECONDS", 0.5)
+    harness.provider.add(CallTool("bash", {"command": "echo hi > ran.txt"}), "done")
+
+    result = await harness.client.send("go")
+
+    [out] = await tool_results(harness, result.thread_id)
+    assert out.is_error and "git did not answer" in out.text, out.text
+    assert str(harness.workspace.resolve()) in out.text  # where it waited
+    assert not (harness.workspace / "ran.txt").exists()
+    assert _nothing_reads(stuck_pipe)  # the git that waited was killed
+
+
+async def test_stopping_the_agent_kills_the_git_processes_asking_about_repositories(
+    harness: AgentHarness, stuck_pipe: Path
+) -> None:
+    def asking_git() -> bool:
+        ps = subprocess.run(["ps", "-axo", "command="], capture_output=True, text=True).stdout
+        return any("--get-regexp" in line and "filter" in line for line in ps.splitlines())
+
+    harness.provider.add(CallTool("bash", {"command": "true"}))
+    await harness.client.send_message("go")
+    await eventually(asking_git)
+
+    await harness.stop()
+
+    await eventually(lambda: _nothing_reads(stuck_pipe))
+
+
+def _embedded_repository(repo: Path, name: str) -> None:
+    folder = repo / name
+    folder.mkdir()
+    commit = ["-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-q"]
+    for args in (["init", "-q"], [*commit, "--allow-empty", "-m", name]):
+        subprocess.run(["git", *args], cwd=folder, check=True, capture_output=True)
+
+
+async def test_bash_is_refused_when_the_workspace_reaches_more_repositories_than_git_is_asked(
+    harness: AgentHarness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(runner_tools, "MAX_REPOSITORIES", 3)
+    repo = harness.workspace
+    _git(repo, "init", "-q")
+    for name in ("one", "two"):
+        _embedded_repository(repo, name)
+    _git(repo, "add", "-A")
+    harness.provider.add(CallTool("bash", {"command": "echo hi > within.txt"}), "done")
+
+    result = await harness.client.send("go")
+
+    [within] = await tool_results(harness, result.thread_id)
+    assert not within.is_error, within.text  # three repositories: the limit
+
+    _embedded_repository(repo, "three")
+    _git(repo, "add", "-A")
+    harness.provider.add(CallTool("bash", {"command": "echo hi > beyond.txt"}), "done")
+
+    result = await harness.client.send("go")
+
+    [beyond] = await tool_results(harness, result.thread_id)
+    assert beyond.is_error and "more than 3 git repositories" in beyond.text, beyond.text
+    assert not (repo / "beyond.txt").exists()
+
+
+async def test_bash_is_refused_when_git_cannot_read_a_repository_it_would_look_inside(
+    harness: AgentHarness, submodules: _Submodules
+) -> None:
+    # `git status` runs in a submodule without the ownership check, so a failing query is not
+    # one that git's own child would also fail: nothing could be blanked, and the command waits.
+    sub = submodules.repositories["sub"]
+    git_dir = Path(submodules.git(sub, "rev-parse", "--absolute-git-dir").strip())
+    with (git_dir / "config").open("a") as config:
+        config.write("[filter\n")
+    harness.provider.add(CallTool("bash", {"command": "echo hi > ran.txt"}), "done")
+
+    result = await harness.client.send("go")
+
+    [out] = await tool_results(harness, result.thread_id)
+    assert out.is_error and str(sub.resolve()) in out.text, out.text
+    assert not (harness.workspace / "ran.txt").exists()
+
+
+async def test_bash_is_refused_when_git_cannot_read_the_repository_of_the_workspace(
+    harness: AgentHarness,
+) -> None:
+    repo = harness.workspace
+    _git(repo, "init", "-q")
+    with (repo / ".git" / "config").open("a") as config:
+        config.write("[filter\n")
+    harness.provider.add(CallTool("bash", {"command": "echo hi > ran.txt"}), "done")
+
+    result = await harness.client.send("go")
+
+    [out] = await tool_results(harness, result.thread_id)
+    assert out.is_error and "bad config line" in out.text, out.text
+    assert not (repo / "ran.txt").exists()
+
+
+async def test_bash_runs_where_git_is_not_installed(
+    harness: AgentHarness, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    (bin_dir / "bash").symlink_to(shutil.which("bash") or "/bin/bash")
+    monkeypatch.setenv("PATH", str(bin_dir))
+    harness.provider.add(CallTool("bash", {"command": "echo hi"}), "done")
+
+    result = await harness.client.send("go")
+
+    [out] = await tool_results(harness, result.thread_id)
+    assert out.text == "hi\n" and not out.is_error
+
+
+async def test_bash_turns_off_the_filters_of_a_repository_that_belongs_to_another_user(
+    harness: AgentHarness, submodules: _Submodules, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # `git status` runs in a gitlink with `GIT_DIR=.git`, so it reads one that another user owns,
+    # where a plain `git config` there finds no repository and lists nothing. Here git is told
+    # that every folder belongs to another user, except those named in `safe.directory`.
+    emb = submodules.repositories["emb"]
+    submodules.git(emb, "config", "filter.f.clean", f"{submodules.program} emb")
+    (emb / "a.txt").write_text("two\n")
+    safe = [
+        path.resolve()
+        for path in (submodules.repo, *submodules.repositories.values())
+        if path != emb
+    ]
+    monkeypatch.setenv("GIT_TEST_ASSUME_DIFFERENT_OWNER", "1")
+    monkeypatch.setenv("GIT_CONFIG_COUNT", str(len(safe)))
+    for number, path in enumerate(safe):
+        monkeypatch.setenv(f"GIT_CONFIG_KEY_{number}", "safe.directory")
+        monkeypatch.setenv(f"GIT_CONFIG_VALUE_{number}", str(path))
+    _git(submodules.repo, "status", check=False)
+    if "emb" not in submodules.ran():
+        pytest.skip("this git does not look inside a gitlink that belongs to another user")
+    submodules.log.unlink()
+    harness.provider.add(CallTool("bash", {"command": "git status --short"}, id="1"), "done")
+
+    result = await harness.client.send("go")
+
+    [status] = await tool_results(harness, result.thread_id)
+    assert not status.is_error, status.text
+    assert submodules.ran() == set()
+
+
+async def test_bash_turns_off_the_filters_of_a_repository_a_gitlink_was_linked_to(
+    harness: AgentHarness, submodules: _Submodules
+) -> None:
+    # A folder that held a gitlink and is now a link to a repository outside this one: git 2.39
+    # still runs `git status` in it, and that reads the other repository's config, the only one
+    # that names this filter.
+    emb = submodules.repositories["emb"]
+    submodules.git(emb, "config", "filter.f.clean", f"{submodules.program} emb")
+    (emb / "a.txt").write_text("two\n")
+    outside = submodules.support / "outside"
+    shutil.move(emb, outside)
+    (submodules.repo / "emb").symlink_to(outside)
+    _git(submodules.repo, "status", check=False)  # git 2.47 stops: "not to be a symbolic link"
+    if "emb" not in submodules.ran():
+        pytest.skip("this git does not look inside a link that replaced a gitlink")
+    submodules.log.unlink()
+    harness.provider.add(CallTool("bash", {"command": "git status --short"}, id="1"), "done")
+
+    result = await harness.client.send("go")
+
+    [status] = await tool_results(harness, result.thread_id)
+    assert not status.is_error, status.text
+    assert submodules.ran() == set()
+
+
+async def test_bash_runs_when_a_gitlink_was_replaced_by_a_link_back_to_the_repository(
+    harness: AgentHarness, submodules: _Submodules
+) -> None:
+    emb = submodules.repo / "emb"
+    shutil.rmtree(emb)
+    emb.symlink_to(submodules.repo)
+    harness.provider.add(CallTool("bash", {"command": "echo hi > ran.txt"}), "done")
+
+    result = await harness.client.send("go")
+
+    [out] = await tool_results(harness, result.thread_id)
+    assert not out.is_error, out.text
+    assert (harness.workspace / "ran.txt").exists()
 
 
 def test_bash_drops_root_to_the_tool_user_with_no_other_groups() -> None:

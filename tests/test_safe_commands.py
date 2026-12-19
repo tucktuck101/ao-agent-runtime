@@ -220,6 +220,38 @@ def test_a_wildcard_rule_asks_about_arguments_that_can_run_or_write_or_reach_a_h
 
 
 @pytest.mark.parametrize(
+    "command",
+    [
+        # git settings are read when a command starts, so a command that writes a filter or a
+        # driver into a config and then runs git is not covered by the environment: it must not
+        # be one an existing rule allows
+        "git config filter.x.clean 'sh run.sh' && git status",
+        "git config --file sub/.git/config filter.x.clean 'sh run.sh'; git status",
+        "git status; git config filter.x.clean 'sh run.sh'",
+        "echo '[filter \"x\"]' >> .git/modules/sub/config && git status",
+        "echo 'sh run.sh' | git config --file .git/config --add filter.x.clean && git status",
+        "git -c filter.x.clean='sh run.sh' status",
+        "git status > .git/config",
+        "git submodule update --init --recursive",
+        "git submodule foreach 'git config filter.x.clean id'",
+        "git clone --recurse-submodules https://example.com/a/b.git",
+        "git remote add -f x ../y",
+        # git runs `git diff` in a changed submodule and the options do not reach it
+        "git diff --stat --submodule=diff",
+        "git diff --no-ext-diff --no-textconv --submodule=diff",
+        "git log --stat --submodule=log",
+        "git show --no-patch --submodule=diff",
+        "git status --recurse-submodules",
+    ],
+)
+def test_a_command_that_changes_git_settings_or_looks_into_submodules_asks(
+    tmp_path: Path, command: str
+) -> None:
+    permissions = gate(tmp_path, *WILDCARDS, "git status", "git diff --stat")
+    assert verdict(permissions, command) == "Ask"
+
+
+@pytest.mark.parametrize(
     "command", ["echo $HOME", "cat notes*.txt", "ls -la ~", "head -n 3 a.txt", "wc -l *.py"]
 )
 def test_a_wildcard_rule_for_other_programs_is_judged_by_the_glob_as_before(

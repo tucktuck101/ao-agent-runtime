@@ -31,15 +31,19 @@ _SECRET_ENV = ("OPENROUTER_API_KEY",)
 # git reads settings from the repository, and a repository (a clone, or one a command edited) can
 # name programs there that run on `git status` (fsmonitor), `git commit` (hooks) or `git log
 # --format=%GS` (gpg). Settings given in the environment outrank every config file, so a command
-# runs none of them (the fix pattern of GHSA-6hqx-gqrx-c5r2). Not here: `diff.external`, which
+# runs none of them (the fix pattern of GHSA-6hqx-gqrx-c5r2). They also reach the processes git
+# starts in submodules, which read the submodule's own config. Not here: `diff.external`, which
 # git reads an empty value of as a program to run (every `git diff` fails), and the per-file
 # drivers (`diff.<name>.command`, `diff.<name>.textconv`), which have no fixed key. The
 # safe-command check keeps what reaches them out of wildcard rules (`safe_commands`), and the
-# template's `git diff` rule switches them off with options.
+# template's `git diff` rule switches them off with options. `diff.submodule=short` keeps the
+# repository's setting `diff` from showing a changed submodule by running `git diff` inside it,
+# which does not take `--no-ext-diff` or `--no-textconv` from the command (ADR 0008).
 _GIT_SETTINGS_OFF = {
     "core.fsmonitor": "false",
     "core.hooksPath": "/dev/null",
     "core.pager": "cat",
+    "diff.submodule": "short",
     "log.showSignature": "false",
     "gpg.program": "/bin/false",
     "gpg.openpgp.program": "/bin/false",
@@ -49,31 +53,71 @@ _GIT_SETTINGS_OFF = {
 # The content filters a repository names (`filter.<name>.clean`, `.smudge`, `.process`) run on
 # `git status` and `git diff` for every changed file its attributes give that filter. The names
 # are the repository's, so they are asked of git for each command and set to nothing, which git
-# reads as "no filter" (`.required` too, or git stops with "filter failed"; ADR 0008).
+# reads as "no filter" (`.required` too, or git stops with "filter failed"; ADR 0008). The
+# settings are the environment's, so they also reach a submodule's `git status`, which hashes
+# its files through the filters of its own config: the names of every repository git can reach
+# from here are collected, not only the first one's.
 _FILTER_SETTINGS = r"^filter\..+\.(clean|smudge|process|required)$"
+_GITLINK = b"160000 "
+_QUERIES_AT_ONCE = 16
 
 
 async def _filters_off(workspace: Path, tool_user: ToolUser, env: dict[str, str]) -> dict[str, str]:
-    """`_FILTER_SETTINGS` settings in the config git reads here, each set to nothing. Empty if
-    git is missing or cannot read a config."""
-    try:
-        proc = await asyncio.create_subprocess_exec(
-            "git",
-            "config",
-            "--null",
-            "--name-only",
-            "--get-regexp",
-            _FILTER_SETTINGS,
-            cwd=_root(workspace),
-            **tool_user.spawn_options(env, os.geteuid()),
-            stdin=asyncio.subprocess.DEVNULL,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.DEVNULL,
+    """`_FILTER_SETTINGS` settings in the config of the repository git finds in the workspace and
+    of every repository below it that `git status` there would look inside (a gitlink with a
+    checked-out repository: a submodule, a nested one, or an embedded repository with no
+    `.gitmodules` entry), each set to nothing. Empty if git is missing or cannot read a config."""
+    env = _with_git_settings(env, _GIT_SETTINGS_OFF)
+    slots = asyncio.Semaphore(_QUERIES_AT_ONCE)
+    names: dict[str, str] = {}
+    visited: set[Path] = set()
+
+    async def git(folder: Path, *args: str) -> bytes:
+        async with slots:
+            try:
+                proc = await asyncio.create_subprocess_exec(
+                    "git",
+                    *args,
+                    cwd=folder,
+                    **tool_user.spawn_options(env, os.geteuid()),
+                    stdin=asyncio.subprocess.DEVNULL,
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.DEVNULL,
+                )
+            except OSError:  # git is missing, or the folder is gone
+                return b""
+            out, _ = await proc.communicate()
+            return out
+
+    async def visit(folder: Path) -> None:
+        if folder in visited:  # a link back to a folder already read
+            return
+        visited.add(folder)
+        config, index, top = await asyncio.gather(
+            git(folder, "config", "--null", "--name-only", "--get-regexp", _FILTER_SETTINGS),
+            git(folder, "ls-files", "--stage", "-z", "--full-name", "--", ":/"),
+            git(folder, "rev-parse", "--show-toplevel"),
         )
-    except FileNotFoundError:
-        return {}
-    names, _ = await proc.communicate()
-    return dict.fromkeys(filter(None, names.decode(errors="replace").split("\0")), "")
+        names.update(dict.fromkeys(filter(None, config.decode(errors="replace").split("\0")), ""))
+        nested = _checked_out_gitlinks(Path(os.fsdecode(top.rstrip(b"\n")) or folder), index)
+        await asyncio.gather(*(visit(sub) for sub in nested))
+
+    await visit(_root(workspace))
+    return names
+
+
+def _checked_out_gitlinks(top: Path, index: bytes) -> list[Path]:
+    """The folders of the gitlinks in `index` (`git ls-files --stage -z --full-name` of the
+    repository at `top`) that hold a checked-out repository. One reached through a link out of
+    the repository is left out: git does not look inside it."""
+    top = top.resolve()
+    found = []
+    for entry in index.split(b"\0"):
+        if entry.startswith(_GITLINK):
+            folder = (top / os.fsdecode(entry.partition(b"\t")[2])).resolve()
+            if folder.is_relative_to(top) and (folder / ".git").exists():
+                found.append(folder)
+    return found
 
 
 def _with_git_settings(env: dict[str, str], settings: dict[str, str]) -> dict[str, str]:

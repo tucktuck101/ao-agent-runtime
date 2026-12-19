@@ -273,11 +273,19 @@ async def test_what_a_command_leaves_behind_does_not_survive_a_restart(stack: St
 # `git status`, `core.hooksPath` on `git commit`, `gpg.program` on `git log --format=%GS`); the
 # commands' environment turns those settings off. The repository is the workspace itself, set up
 # by one command and used by the next: the content filters git runs are the ones in the config
-# when a command starts.
+# when a command starts. Issue #22: the same for a submodule, whose own config names a filter, an
+# fsmonitor and diff programs, and for `diff.submodule=diff`, which makes `git diff` run `git diff`
+# inside it.
 SETUP = """\
-cd /workspace && rm -rf .git hooks ran.sh ran.log a.txt .gitattributes && git init -q
-git config user.name t && git config user.email t@example.com
+cd /workspace && rm -rf .git .gitmodules sub /tmp/sub-origin
+rm -rf hooks ran.sh ran.log a.txt .gitattributes
+git init -q /tmp/sub-origin
+(cd /tmp/sub-origin && git config user.name t && git config user.email t@example.com \\
+    && echo one > b.txt && printf 'b.txt filter=y diff=d\\n' > .gitattributes \\
+    && git add . && git commit -qm sub)
+git init -q && git config user.name t && git config user.email t@example.com
 echo one > a.txt && git add a.txt && git commit -qm one
+git -c protocol.file.allow=always submodule add -q /tmp/sub-origin sub && git commit -qm sub
 printf '#!/bin/sh\\necho "$1" >> /workspace/ran.log\\ncat\\n' > ran.sh
 mkdir hooks && cp ran.sh hooks/pre-commit && chmod +x ran.sh hooks/pre-commit
 SIG='gpgsig -----BEGIN PGP SIGNATURE-----\\n \\n abc\\n -----END PGP SIGNATURE-----'
@@ -289,11 +297,18 @@ git config gpg.program /workspace/ran.sh
 echo 'a.txt filter=x' > .gitattributes
 git config filter.x.clean '/workspace/ran.sh filter'
 echo two > a.txt
+git config diff.submodule diff
+git -C sub config filter.y.clean '/workspace/ran.sh subfilter'
+git -C sub config core.fsmonitor '/workspace/ran.sh subfsmonitor'
+git -C sub config diff.d.textconv '/workspace/ran.sh subtextconv'
+git -C sub config diff.external '/workspace/ran.sh subexternal'
+echo two > sub/b.txt
 echo setup=ok
 """
 USE = """\
 git status --short --untracked-files=no > /dev/null && echo status=ok
 git diff --stat > /dev/null && echo diff=ok
+git diff --no-ext-diff --no-textconv | grep -q 'Subproject commit' && echo submodule-diff=ok
 git log -1 --format=%GS > /dev/null && echo signature=ok
 git commit -qam two && echo commit=ok
 echo fsmonitor=$(git config core.fsmonitor)
@@ -325,6 +340,7 @@ async def test_a_repository_cannot_make_git_run_programs_for_a_command(stack: St
     found = outcomes(stack.cli("send", "use git", stdin="y\ny\n").stdout)
 
     assert found["status"] == found["diff"] == found["signature"] == found["commit"] == "ok"
+    assert found["submodule-diff"] == "ok"
     assert found["fsmonitor"] == "false"
     assert found["hooks"] == "/dev/null"
     assert found["pager"] == "cat"
@@ -336,4 +352,5 @@ async def test_a_repository_cannot_make_git_run_programs_for_a_command(stack: St
     stack.compose(
         "exec", "-T", "--user", "tool", "agent", "sh", "-c", "cd /workspace && git status"
     )
-    assert {"fsmonitor", "filter"} <= set((stack.workspace / "ran.log").read_text().split())
+    ran = set((stack.workspace / "ran.log").read_text().split())
+    assert {"fsmonitor", "filter", "subfilter", "subfsmonitor"} <= ran

@@ -450,6 +450,213 @@ async def test_bash_turns_off_the_program_git_runs_for_a_signature_format(
     assert not log.exists(), log.read_text()
 
 
+class _Submodules:
+    """A repository in `repo` with one submodule `sub`, a submodule `sub/deep` inside it, and an
+    embedded repository `emb` (a gitlink with no `.gitmodules` entry). Each of the three
+    repositories has its own config naming programs, which log their repository's name to `log`."""
+
+    def __init__(self, repo: Path, log: Path, support: Path) -> None:
+        self.repo, self.log, self.support = repo, log, support
+        self.support.mkdir()
+        self.program = self.support / "program.sh"
+        self.program.write_text(f'#!/bin/sh\necho "$1" >> {log}\ncat\n')
+        self.program.chmod(0o755)
+        for name in ("deep", "sub"):
+            origin = self.support / name
+            origin.mkdir()
+            self.git(origin, "init", "-q")
+            self._identify(origin)
+            (origin / "a.txt").write_text("one\n")
+            (origin / "b.txt").write_text("one\n")
+            (origin / ".gitattributes").write_text("a.txt filter=f\nb.txt diff=d\n")
+            self.git(origin, "add", ".")
+            self.git(origin, "commit", "-qm", name)
+        self.git(repo, "init", "-q")
+        self._identify(repo)
+        self.git(self.support / "sub", "submodule", "add", "-q", str(self.support / "deep"), "deep")
+        self.git(self.support / "sub", "commit", "-qm", "deep")
+        self.git(repo, "submodule", "add", "-q", str(self.support / "sub"), "sub")
+        self.git(repo, "submodule", "update", "--init", "--recursive", "-q")
+        emb = repo / "emb"
+        emb.mkdir()
+        self.git(emb, "init", "-q")
+        self._identify(emb)
+        (emb / "a.txt").write_text("one\n")
+        (emb / "b.txt").write_text("one\n")
+        (emb / ".gitattributes").write_text("a.txt filter=f\nb.txt diff=d\n")
+        self.git(emb, "add", ".")
+        self.git(emb, "commit", "-qm", "emb")
+        self.git(repo, "add", "emb", "sub")
+        self.git(repo, "commit", "-qm", "all")
+
+    @property
+    def repositories(self) -> dict[str, Path]:
+        return {
+            "sub": self.repo / "sub",
+            "deep": self.repo / "sub" / "deep",
+            "emb": self.repo / "emb",
+        }
+
+    def git(self, cwd: Path, *args: str, check: bool = True) -> str:
+        done = subprocess.run(
+            ["git", "-c", "protocol.file.allow=always", *args],
+            cwd=cwd,
+            check=check,
+            capture_output=True,
+            text=True,
+        )
+        return done.stdout
+
+    def _identify(self, repo: Path) -> None:
+        self.git(repo, "config", "user.name", "t")
+        self.git(repo, "config", "user.email", "t@example.com")
+
+    def name_programs(self, *settings: str) -> None:
+        """Set each of `settings` (the keys of programs, or of filters and diff drivers) in each
+        of the three repositories, to the program that logs the repository's name."""
+        for name, path in self.repositories.items():
+            for setting in settings:
+                self.git(path, "config", setting, f"{self.program} {name}")
+
+    def change_files(self) -> None:
+        """Change `a.txt` and `b.txt` in every repository without changing their size."""
+        for path in self.repositories.values():
+            (path / "a.txt").write_text("two\n")
+            (path / "b.txt").write_text("two\n")
+
+    def ran(self) -> set[str]:
+        return set(self.log.read_text().split()) if self.log.exists() else set()
+
+
+@pytest.fixture
+def submodules(harness: AgentHarness, monkeypatch: pytest.MonkeyPatch) -> _Submodules:
+    monkeypatch.delenv("GIT_CONFIG_COUNT", raising=False)
+    return _Submodules(
+        harness.workspace, harness.workspace / "ran.log", harness.workspace.parent / "support"
+    )
+
+
+async def test_bash_turns_off_the_content_filters_a_submodule_defines(
+    harness: AgentHarness, submodules: _Submodules
+) -> None:
+    # `git status` and `git diff` ask each submodule whether it changed, in a child process that
+    # reads the submodule's own config and hashes its files through the filters named there; the
+    # superproject's config does not name them. Nor does a nested submodule's, or an embedded
+    # repository's.
+    submodules.name_programs("filter.f.clean", "filter.f.smudge")
+    submodules.git(submodules.repo, "config", "status.submoduleSummary", "true")
+    submodules.change_files()
+    submodules.git(submodules.repo, "status")
+    assert submodules.ran() == {"sub", "deep", "emb"}  # without the Tool environment, they run
+    submodules.log.unlink()
+    harness.provider.add(
+        CallTool("bash", {"command": "git status --short --untracked-files=no"}, id="1"),
+        CallTool("bash", {"command": "git status"}, id="4"),
+        CallTool("bash", {"command": "git diff --stat"}, id="2"),
+        CallTool("bash", {"command": "git -C sub config filter.f.clean"}, id="3"),
+        "done",
+    )
+
+    result = await harness.client.send("go")
+
+    status, long_status, diff, config = await tool_results(harness, result.thread_id)
+    assert status.text == " m emb\n m sub\n"
+    assert not long_status.is_error, long_status.text
+    assert " emb | 0" in diff.text and " sub | 0" in diff.text
+    assert config.text == "\n"
+    assert submodules.ran() == set()
+
+
+async def test_bash_turns_off_the_content_filters_of_submodules_outside_the_workspace_folder(
+    harness: AgentHarness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The workspace can be a folder inside a repository: `git status` there still looks inside
+    # every submodule of the repository, also those outside the folder.
+    monkeypatch.delenv("GIT_CONFIG_COUNT", raising=False)
+    repo = harness.workspace.parent
+    log = repo / "ran.log"
+    submodules = _Submodules(repo, log, repo / "support")
+    submodules.name_programs("filter.f.clean")
+    submodules.change_files()
+    harness.workspace.mkdir(exist_ok=True)
+    submodules.git(harness.workspace, "status")
+    assert submodules.ran() == {"sub", "deep", "emb"}  # without the Tool environment, they run
+    log.unlink()
+    harness.provider.add(CallTool("bash", {"command": "git status --short"}, id="1"), "done")
+
+    result = await harness.client.send("go")
+
+    [status] = await tool_results(harness, result.thread_id)
+    assert not status.is_error, status.text
+    assert submodules.ran() == set()
+
+
+async def test_bash_turns_off_diff_programs_a_submodule_defines_for_a_patch_of_a_submodule(
+    harness: AgentHarness, submodules: _Submodules
+) -> None:
+    # With `diff.submodule=diff` in the repository's config, `git diff` and `git show` show what
+    # changed inside a submodule by running `git diff` there, and that child does not take
+    # `--no-ext-diff --no-textconv` from its parent: the submodule's drivers run.
+    submodules.git(submodules.repo, "config", "diff.submodule", "diff")
+    submodules.name_programs("diff.d.textconv", "diff.d.command", "diff.external")
+    submodules.name_programs("filter.f.clean")
+    submodules.change_files()
+    submodules.git(submodules.repo, "diff", "--no-ext-diff", "--no-textconv")
+    assert submodules.ran() >= {"sub", "emb"}  # without the Tool environment, they run
+    submodules.log.unlink()
+    harness.provider.add(
+        CallTool("bash", {"command": "git diff --no-ext-diff --no-textconv"}, id="1"),
+        CallTool("bash", {"command": "git show --no-ext-diff --no-textconv"}, id="2"),
+        CallTool("bash", {"command": "git config diff.submodule"}, id="3"),
+        "done",
+    )
+
+    result = await harness.client.send("go")
+
+    diff, show, setting = await tool_results(harness, result.thread_id)
+    assert not diff.is_error and not show.is_error
+    assert "Subproject commit" in diff.text
+    assert setting.text == "short\n"
+    assert submodules.ran() == set()
+
+
+async def test_bash_turns_off_the_settings_that_run_programs_in_a_submodules_processes(
+    harness: AgentHarness, submodules: _Submodules
+) -> None:
+    # The environment settings (`core.fsmonitor`, `core.hooksPath`) must reach git's child
+    # processes: `git status` runs `git status` in each submodule, and `git submodule update`
+    # checks out in each, which runs that submodule's `post-checkout` hook.
+    submodules.name_programs("core.fsmonitor")
+    for name in ("sub", "deep"):
+        git_dir = Path(
+            submodules.git(submodules.repositories[name], "rev-parse", "--absolute-git-dir").strip()
+        )
+        hook = git_dir / "hooks" / "post-checkout"
+        hook.write_text(f"#!/bin/sh\necho hook-{name} >> {submodules.log}\n")
+        hook.chmod(0o755)
+    sub = submodules.repositories["sub"]
+    (sub / "c.txt").write_text("c\n")
+    submodules.git(sub, "add", "c.txt")
+    submodules.git(sub, "commit", "-qm", "c")
+    submodules.git(submodules.repo, "commit", "-qam", "sub moves on")
+    submodules.git(sub, "checkout", "-q", "HEAD~1")
+    submodules.git(submodules.repo, "status")
+    assert {"sub", "deep", "emb"} <= submodules.ran()  # without the Tool environment, they run
+    submodules.log.unlink()
+    harness.provider.add(
+        CallTool("bash", {"command": "git status --short --untracked-files=no"}, id="1"),
+        CallTool("bash", {"command": "git submodule update --recursive"}, id="2"),
+        "done",
+    )
+
+    result = await harness.client.send("go")
+
+    _, update = await tool_results(harness, result.thread_id)
+    assert not update.is_error, update.text
+    assert (sub / "c.txt").exists()  # the update ran
+    assert submodules.ran() == set()
+
+
 def test_bash_drops_root_to_the_tool_user_with_no_other_groups() -> None:
     user = ToolUser(uid=10001, gid=10002, home=Path("/home/tool"))
 

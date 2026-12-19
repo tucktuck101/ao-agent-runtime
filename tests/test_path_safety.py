@@ -407,3 +407,33 @@ def test_a_case_variant_link_name_is_protected_too(tmp_path: Path) -> None:
 
     verdict = _write(permissions, ".github/workflows/ci.yml")  # the Mac sees the same folder
     assert isinstance(verdict, Ask) and verdict.always is None
+
+
+def test_an_absolute_path_through_another_name_for_the_workspace_is_judged_the_same(
+    tmp_path: Path,
+) -> None:
+    workspace, permissions = _gate(tmp_path)
+    (workspace / "agent" / "real").mkdir(parents=True)
+    (workspace / ".vscode").symlink_to("agent/real")
+    (tmp_path / "alias").symlink_to(workspace)  # a second name for the workspace folder
+
+    for root in (workspace, tmp_path / "alias"):
+        verdict = _write(permissions, str(root / ".vscode" / "settings.json"))
+        assert isinstance(verdict, Ask) and verdict.always is None, root
+    assert isinstance(_write(permissions, str(tmp_path / "alias" / "agent" / "new.txt")), Allowed)
+
+
+def test_a_workspace_given_by_a_link_still_finds_the_names_in_an_absolute_path(
+    tmp_path: Path,
+) -> None:
+    # `/tmp` is a link to `/private/tmp` on a Mac: the workspace as configured is not its real path.
+    real, rules = tmp_path / "real", tmp_path / "rules.yaml"
+    (real / "agent" / "real").mkdir(parents=True)
+    (real / ".vscode").symlink_to("agent/real")
+    (tmp_path / "ws").symlink_to(real)
+    rules.write_text('- tool: write\n  pattern: "agent/**"\n')
+    permissions = Permissions(rules, tmp_path / "ws")
+
+    verdict = _write(permissions, str(tmp_path / "ws" / ".vscode" / "settings.json"))
+    assert isinstance(verdict, Ask) and verdict.always is None
+    assert isinstance(_write(permissions, str(tmp_path / "ws" / "agent" / "new.txt")), Allowed)

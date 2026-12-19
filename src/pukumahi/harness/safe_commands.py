@@ -3,20 +3,23 @@
 `has_shell_control` stops a command from chaining, but a single program can still run or write
 things through its own arguments: `find . -exec sh -c ... \\;`, `git log --output=f`,
 `rg --pre cmd`, `sed ... e`, `xargs`, `gh issue list -R example.com/a/b` (which sends the request
-to that host).
-So a rule with a `*` or `?` allows a command only if `arguments_are_safe` also holds, which is
-what lets the person write `git log *` or `find *` without allowing the dangerous forms.
+to that host). So a rule with a `*` or `?` allows a command only if `arguments_are_safe` also
+holds, which is what lets the person write `git log *` or `find *` without allowing the dangerous
+forms. The per-program shape (refuse what is known to run or write, reduce `sed` to one form)
+follows OpenAI Codex's `is_safe_command`. This module is the one place that says which programs
+and options are covered; the docs and the template point here.
 
 The command is split into words the way the shell would. Programs fall into three groups:
 
-- With a checker (`git`, `find`, `sed`, `rg`, `gh`, `sort`): the arguments must pass it. Checkers
-  take what they know to be harmless (git) or refuse what they know to be dangerous (the rest).
-  Long options must be spelled in full: git and GNU tools accept `--out` for `--output`, so an
-  abbreviation of a refused option is refused, and for git an option that is not listed is. Any
-  `$`, and any word the shell would expand (an unquoted `*`, `?`, `[`, `{`, a leading `~`), is
-  refused, because it can turn into an option the checker never saw.
-- That run whatever their arguments name (`xargs`, `env`, `sh`, `python3`, `tar`, ...): never
-  allowed by a wildcard; write the exact command.
+- With a checker (`_CHECKERS`: `git`, `find`, `sed`, `rg`, `gh`, `sort`): the arguments must pass
+  it. `git` and `sed` accept only what is known to be harmless; `find`, `rg`, `sort` and `gh`
+  refuse what is known to run, write or reach another host. Long options must be spelled in
+  full: git and GNU tools accept `--out` for `--output`, so an abbreviation of a refused option
+  is refused, and for git an option that is not listed is. Any `$`, and any word the shell would
+  rewrite (an unquoted `*`, `?`, `[`, `{`, a leading `~`), is refused, because it can turn into
+  an option the checker never saw.
+- That run whatever their arguments name (`_RUN_THEIR_ARGUMENTS`: `xargs`, `env`, `sh`,
+  `python3`, `tar`, ...): never allowed by a wildcard; write the exact command.
 - Everything else: unchanged, the whole-command glob decides.
 
 Exact rules (no wildcard) are not looked at here: they allow what the person wrote.
@@ -26,8 +29,8 @@ from __future__ import annotations
 
 import os
 import re
-from collections.abc import Callable, Iterable
-from dataclasses import dataclass
+from collections.abc import Callable, Iterable, Mapping
+from dataclasses import dataclass, field
 
 _ASSIGNMENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\+?=")
 _SHELL_EXPANDS = "*?[{"
@@ -36,7 +39,7 @@ _SHELL_EXPANDS = "*?[{"
 @dataclass(frozen=True)
 class _Word:
     text: str
-    expands: bool  # an unquoted character the shell would expand or treat as a comment
+    rewritten: bool  # an unquoted character the shell would still rewrite, or a comment `#`
 
 
 def arguments_are_safe(command: str) -> bool:
@@ -46,15 +49,15 @@ def arguments_are_safe(command: str) -> bool:
     if not words:
         return False
     program = words[0]
-    if program.expands or _ASSIGNMENT.match(program.text):
+    if program.rewritten or _ASSIGNMENT.match(program.text):
         return False  # `GIT_CONFIG_COUNT=0 git log`, `g[i]t log`: not what the rule names
     name = os.path.basename(program.text)
-    if name in _NEVER:
+    if name in _RUN_THEIR_ARGUMENTS:
         return False
     checker = _CHECKERS.get(name)
     if checker is None:
         return True
-    if any(w.expands or "$" in w.text for w in words):
+    if any(w.rewritten or "$" in w.text for w in words):
         return False
     return checker([w.text for w in words[1:]])
 
@@ -64,7 +67,7 @@ def _split(command: str) -> list[_Word]:
     command with no control syntax; an unterminated quote ends the last word."""
     words: list[_Word] = []
     text: list[str] = []
-    expands = False
+    rewritten = False
     started = False  # a word is open (`''` is an empty word)
     quote = ""
     i = 0
@@ -80,7 +83,7 @@ def _split(command: str) -> list[_Word]:
                 quote = ""
             elif c == "\\" and i + 1 < len(command) and command[i + 1] in '"\\$`\n':
                 if command[i + 1] == "\n":
-                    expands = True  # a line continuation joins what the checker saw apart
+                    rewritten = True  # a line continuation joins what the checker saw apart
                 else:
                     text.append(command[i + 1])
                 i += 1
@@ -88,13 +91,13 @@ def _split(command: str) -> list[_Word]:
                 text.append(c)
         elif c in " \t":
             if started:
-                words.append(_Word("".join(text), expands))
-                text, expands, started = [], False, False
+                words.append(_Word("".join(text), rewritten))
+                text, rewritten, started = [], False, False
         else:
             started = True
             if c == "\\" and i + 1 < len(command):
                 if command[i + 1] in "\n\r":
-                    expands = True
+                    rewritten = True
                 else:
                     text.append(command[i + 1])
                 i += 1
@@ -107,27 +110,33 @@ def _split(command: str) -> list[_Word]:
                     or (c in "~#" and not text)
                     or (c == "~" and text[-1] in "=:")
                 ):
-                    expands = True
+                    rewritten = True
                 text.append(c)
         i += 1
     if quote:
-        expands = True
+        rewritten = True
     if started:
-        words.append(_Word("".join(text), expands))
+        words.append(_Word("".join(text), rewritten))
     return words
+
+
+def _long_name(arg: str) -> str:
+    """`output` for `--output=file`."""
+    return arg[2:].partition("=")[0]
 
 
 def _refused(
     args: Iterable[str], long_options: frozenset[str] = frozenset(), short_letters: str = ""
 ) -> bool:
     """Is any argument one of the refused options, or an abbreviation of a refused long option
-    (`--out` for `--output`), or a short option bundle holding a refused letter? After a bare
-    `--` the rest are not options."""
+    (`--out` for `--output`), or a short option bundle holding a refused letter? A bare `--` ends
+    nothing: it may be the value of the option before it (`rg -e -- --pre=cmd`), so what comes
+    after is still read as options."""
     for arg in args:
         if arg == "--":
-            return False
+            continue
         if arg.startswith("--"):
-            name = arg[2:].split("=", 1)[0]
+            name = _long_name(arg)
             if any(refused.startswith(name) for refused in long_options):
                 return True
         elif arg.startswith("-") and any(letter in arg[1:] for letter in short_letters):
@@ -139,11 +148,12 @@ def _refused(
 #
 # What the git checker is about: git reads settings from the repository (`.git/config`) and its
 # attributes, and a repository can name programs there that run on a plain `git diff` (an
-# external diff driver) or `git show`, `git log -S` (a textconv filter). `GIT_CONFIG_COUNT` in
-# the Tool's environment turns off the settings git has one name for (`core.fsmonitor`,
-# `core.hooksPath`, ...), but not the per-file drivers, so any option that shows a patch or
-# searches one is left out, and a command that would show a patch by default (`diff`, `show`)
-# is allowed only when an option picks a patch-free output or both drivers are switched off.
+# external diff driver) or `git show`, `git log -S` (a textconv filter). The Tool's environment
+# turns off the settings git has a fixed name for (`core.fsmonitor`, `core.hooksPath`,
+# `gpg.program`, ...) and the content filters the repository defines (see `runner/tools.py`),
+# but not the per-file diff drivers, so any option that shows a patch or searches one is left
+# out, and a command that would show a patch by default (`diff`, `show`) is allowed only when an
+# option picks a patch-free output or both drivers are switched off.
 
 _NO_PATCH_OUTPUT = frozenset(
     {
@@ -162,18 +172,20 @@ _NO_PATCH_OUTPUT = frozenset(
 )
 _DRIVERS_OFF = frozenset({"no-ext-diff", "no-textconv"})
 _COLOR = frozenset({"no-color", "color"})
-_LOG_FORMAT = frozenset(
-    {
-        "oneline",
-        "decorate",
-        "no-decorate",
-        "abbrev-commit",
-        "no-abbrev-commit",
-        "abbrev",
-        "date",
-        "format",
-        "pretty",
-    }
+_FORMATS = frozenset({"format", "pretty"})
+_LOG_FORMAT = (
+    frozenset(
+        {
+            "oneline",
+            "decorate",
+            "no-decorate",
+            "abbrev-commit",
+            "no-abbrev-commit",
+            "abbrev",
+            "date",
+        }
+    )
+    | _FORMATS
 )
 
 
@@ -183,6 +195,7 @@ class _Git:
     short: re.Pattern[str]
     patch_by_default: bool = False
     positional_needs: str = ""  # a long option that must be present for any non-option word
+    short_means: Mapping[str, str] = field(default_factory=dict)  # letter -> long option it is
 
     def accepts(self, args: list[str]) -> bool:
         seen: set[str] = set()
@@ -192,15 +205,16 @@ class _Git:
                 positional = positional or index + 1 < len(args)
                 break
             if arg.startswith("--"):
-                name = arg[2:].split("=", 1)[0]
+                name = _long_name(arg)
                 if name not in self.long:
                     return False
+                if name in _FORMATS and "%G" in arg:
+                    return False  # a signature placeholder runs the program for `gpg.program`
                 seen.add(name)
             elif arg.startswith("-") and arg != "-":
                 if not self.short.fullmatch(arg):
                     return False
-                if arg == "-s":
-                    seen.add("no-patch")
+                seen.update(self.short_means[c] for c in arg[1:] if c in self.short_means)
             else:
                 positional = True
         if self.positional_needs and positional and self.positional_needs not in seen:
@@ -287,6 +301,7 @@ _GIT = {
         },
         re.compile(r"-[swbz]"),
         patch_by_default=True,
+        short_means={"s": "no-patch"},
     ),
     "show": _Git(
         _NO_PATCH_OUTPUT
@@ -296,6 +311,7 @@ _GIT = {
         | {"no-renames", "diff-filter", "relative", "ignore-space-change", "ignore-all-space"},
         re.compile(r"-[swbz]"),
         patch_by_default=True,
+        short_means={"s": "no-patch"},
     ),
     # Plain `git branch name` creates a branch: words are patterns only after `--list`.
     "branch": _Git(
@@ -371,10 +387,12 @@ def _gh(args: list[str]) -> bool:
             repo, repo_next = arg, False
         elif arg in ("-R", "--repo"):
             repo_next = True
-        elif arg.startswith("-R") and not arg.startswith("--"):
+        elif arg.startswith("-R"):
             repo = arg[2:]
         elif arg.startswith("--repo="):
             repo = arg.partition("=")[2]
+        elif arg.startswith("-") and not arg.startswith("--") and "R" in arg:
+            return False  # `-cRhost/a/b`: bundled letters hide `-R`, or are its value (`-LR`)
         else:
             if not arg.startswith("-"):
                 subcommand = subcommand or arg
@@ -400,7 +418,7 @@ _CHECKERS: dict[str, Callable[[list[str]], bool]] = {
 }
 
 # Run what their arguments name, or interpret them as a program.
-_NEVER = frozenset(
+_RUN_THEIR_ARGUMENTS = frozenset(
     {
         "xargs",
         "env",

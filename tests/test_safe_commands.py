@@ -58,6 +58,9 @@ def verdict(permissions: Permissions, command: str) -> str:
         "gh issue list --repo owner/repo --state open",
         "gh pr view 12 -Rowner/repo",
         "git log HEAD~2 a~b",
+        "rg -n todo -- src",
+        "sort -u -- names.txt",
+        "gh issue view 1 -c",
     ],
 )
 def test_a_wildcard_rule_allows_arguments_that_pass_the_checker(
@@ -110,6 +113,11 @@ def test_a_wildcard_rule_allows_arguments_that_pass_the_checker(
         "git show",
         "git show HEAD",
         "git show HEAD:a.bin",
+        # git: a signature format runs the program the repository's config names (gpg.program)
+        "git log --format=%GS",
+        "git log --format='%G?'",
+        "git log --pretty=format:%h%GG",
+        "git show --no-patch --format=%GK HEAD",
         # git: subcommands that write, or are not on the list
         "git push",
         "git config core.fsmonitor 'id'",
@@ -140,17 +148,24 @@ def test_a_wildcard_rule_allows_arguments_that_pass_the_checker(
         "rg -iz pattern",
         "rg --search-zip pattern",
         "rg --search pattern",
+        "rg -e -- --pre=id x .",
+        "rg -e -- --pre id x .",
+        "rg --regexp -- -z x .",
         # sort writes or runs
         "sort -o out.txt in.txt",
         "sort -uo out.txt in.txt",
         "sort --output=out.txt in.txt",
         "sort --out out.txt in.txt",
         "sort --compress-program=id in.txt",
+        "sort --random-source -- -o /tmp/pwn in.txt",
         # gh reaches another host
         "gh issue list -R example.com/a/b",
         "gh issue list --repo example.com/a/b",
         "gh issue list --repo=example.com/a/b",
         "gh issue list -Rexample.com/a/b",
+        "gh issue view 1 -cRexample.com/a/b",
+        "gh issue list -wRexample.com/a/b",
+        "gh issue list -cR example.com/a/b",
         "gh issue list -R localhost/a/b",
         "gh issue list -R https://example.com/a/b",
         "gh issue list -R a",

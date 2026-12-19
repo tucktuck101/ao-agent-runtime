@@ -1,10 +1,10 @@
 """Protected paths: files whose change makes code run on the person's machine later.
 
-A write to `.git/config` or `.git/hooks/*` (git runs the programs they name), `.vscode/` and
-`.idea/` (editor tasks and settings), `.envrc`, shell rc files, `package.json`, `Makefile` and the
-configuration folders of other coding agents (CVE-2025-53773, -54135, -59536) is not something a
-rule may pre-approve: the person is asked every time and "always allow" is not offered. The list
-follows Claude Code's "protected paths" plus the `package.json` and `Makefile` of #20.
+A write to one of the names in `_FOLDERS` and `_FILES` below (`.git/config` names programs git
+runs; editor, shell and package settings; the configuration folders of other coding agents;
+CVE-2025-53773, -54135, -59536) is not something a rule may pre-approve: the person is asked
+every time and "always allow" is not offered. The list follows Claude Code's "protected paths"
+plus the `package.json` and `Makefile` of #20.
 
 The workspace is a macOS bind mount, which is case-insensitive and folds Unicode case and
 composition, so names are compared after `normalise`. A link can hide a protected name in either
@@ -22,6 +22,8 @@ import os
 import unicodedata
 from collections import deque
 from pathlib import Path
+
+from pukumahi.runner.tools import confine
 
 _MAX_LINKS = 40  # as in the Linux kernel; a path with more is a loop or hostile
 
@@ -106,14 +108,15 @@ _FOLDER_NAMES = frozenset(s[0] for s in _FOLDER_SEQUENCES if len(s) == 1)
 _FILE_NAMES = frozenset(normalise(f) for f in _FILES)
 
 
-def is_protected(root: Path, raw: str, resolved: Path) -> bool:
-    """Is writing the file `raw` names in the workspace `root` (a resolved path) a write to a
-    protected path? `resolved` is what `confine` made of `raw`. A path that cannot be followed
-    to its end (a loop) counts as protected."""
+def is_protected(workspace: Path, raw: str) -> bool:
+    """Is writing the file `raw` names in `workspace` a write to a protected path? `raw` must be
+    inside it (`confine` accepts it). A path that cannot be followed to its end (a loop) counts
+    as protected."""
+    root = workspace.resolve()
     names = _names_on_the_way(root, raw)
     if names is None:
         return True
-    names += [normalise(part) for part in resolved.relative_to(root).parts]
+    names += [normalise(part) for part in confine(workspace, raw).relative_to(root).parts]
     return _protected(names)
 
 
@@ -131,19 +134,16 @@ def _contains(names: list[str], sequence: tuple[str, ...]) -> bool:
 
 
 def _names_on_the_way(root: Path, raw: str) -> list[str] | None:
-    """Every name the path passes through, following each link as the file system would (a
-    link's own name, then the names of its target). None if it passes more links than
+    """Every name below `root` (the real path of the workspace) that `raw` passes through,
+    following each link as the file system would (a link's own name, then the names of its
+    target). An absolute path is walked from `/`, so a spelling that goes through a link to the
+    workspace (`/tmp` for `/private/tmp`) is followed too. None if it passes more links than
     `_MAX_LINKS`."""
     start = Path(raw)
-    if start.is_absolute():
-        try:
-            parts = list(start.relative_to(root).parts)
-        except ValueError:
-            return []  # reaches the workspace by another spelling; the real path still counts
-    else:
-        parts = list(start.parts)
-    pending = deque(parts)
+    pending = deque(start.parts)
     current = root
+    if start.is_absolute():
+        current = Path(pending.popleft())
     names: list[str] = []
     links = 0
     while pending:
@@ -151,10 +151,10 @@ def _names_on_the_way(root: Path, raw: str) -> list[str] | None:
         if part in ("", "."):
             continue
         if part == "..":
-            if current != root:
-                current = current.parent
+            current = current.parent
             continue
-        names.append(normalise(part))
+        if current.is_relative_to(root):
+            names.append(normalise(part))
         candidate = current / part
         if not candidate.is_symlink():
             current = candidate
@@ -163,13 +163,8 @@ def _names_on_the_way(root: Path, raw: str) -> list[str] | None:
         if links > _MAX_LINKS:
             return None
         target = Path(os.readlink(candidate))
+        target_parts = list(target.parts)
         if target.is_absolute():
-            try:
-                target_parts = list(target.relative_to(root).parts)
-            except ValueError:
-                return names  # leaves the workspace: `confine` has already refused that
-            current = root
-        else:
-            target_parts = list(target.parts)
+            current = Path(target_parts.pop(0))
         pending.extendleft(reversed(target_parts))
     return names

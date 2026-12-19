@@ -29,31 +29,64 @@ MAX_OUTPUT_CHARS = 50_000
 # Never handed to commands the model runs.
 _SECRET_ENV = ("OPENROUTER_API_KEY",)
 # git reads settings from the repository, and a repository (a clone, or one a command edited) can
-# name programs there that run on `git status` (fsmonitor) or `git commit` (hooks). Settings
-# given in the environment outrank every config file, so a command runs none of them (the fix
-# pattern of GHSA-6hqx-gqrx-c5r2). Not here: `diff.external`, which git reads an empty value of
-# as a program to run (every `git diff` fails), and the per-file drivers (`diff.<name>.command`,
-# `diff.<name>.textconv`), which have no fixed key. The safe-command check keeps what reaches
-# them out of wildcard rules (`safe_commands`), and the template's `git diff` rule switches them
-# off with options.
+# name programs there that run on `git status` (fsmonitor), `git commit` (hooks) or `git log
+# --format=%GS` (gpg). Settings given in the environment outrank every config file, so a command
+# runs none of them (the fix pattern of GHSA-6hqx-gqrx-c5r2). Not here: `diff.external`, which
+# git reads an empty value of as a program to run (every `git diff` fails), and the per-file
+# drivers (`diff.<name>.command`, `diff.<name>.textconv`), which have no fixed key. The
+# safe-command check keeps what reaches them out of wildcard rules (`safe_commands`), and the
+# template's `git diff` rule switches them off with options.
 _GIT_SETTINGS_OFF = {
     "core.fsmonitor": "false",
     "core.hooksPath": "/dev/null",
     "core.pager": "cat",
+    "log.showSignature": "false",
+    "gpg.program": "/bin/false",
+    "gpg.openpgp.program": "/bin/false",
+    "gpg.x509.program": "/bin/false",
+    "gpg.ssh.program": "/bin/false",
 }
+# The content filters a repository names (`filter.<name>.clean`, `.smudge`, `.process`) run on
+# `git status` and `git diff` for every changed file its attributes give that filter. The names
+# are the repository's, so they are asked of git for each command and set to nothing, which git
+# reads as "no filter" (`.required` too, or git stops with "filter failed"; ADR 0008).
+_FILTER_SETTINGS = r"^filter\..+\.(clean|smudge|process|required)$"
 
 
-def _git_settings_off(env: dict[str, str]) -> dict[str, str]:
-    """`env` with `_GIT_SETTINGS_OFF` added after any `GIT_CONFIG_COUNT` settings it has."""
+async def _filters_off(workspace: Path, tool_user: ToolUser, env: dict[str, str]) -> dict[str, str]:
+    """`_FILTER_SETTINGS` settings in the config git reads here, each set to nothing. Empty if
+    git is missing or cannot read a config."""
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            "git",
+            "config",
+            "--null",
+            "--name-only",
+            "--get-regexp",
+            _FILTER_SETTINGS,
+            cwd=_root(workspace),
+            **tool_user.spawn_options(env, os.geteuid()),
+            stdin=asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.DEVNULL,
+        )
+    except FileNotFoundError:
+        return {}
+    names, _ = await proc.communicate()
+    return dict.fromkeys(filter(None, names.decode(errors="replace").split("\0")), "")
+
+
+def _with_git_settings(env: dict[str, str], settings: dict[str, str]) -> dict[str, str]:
+    """`env` with `settings` added after any `GIT_CONFIG_COUNT` settings it has."""
     try:
         first = max(int(env.get("GIT_CONFIG_COUNT", "0")), 0)
     except ValueError:
         first = 0
-    settings = {"GIT_CONFIG_COUNT": str(first + len(_GIT_SETTINGS_OFF))}
-    for offset, (key, value) in enumerate(_GIT_SETTINGS_OFF.items()):
-        settings[f"GIT_CONFIG_KEY_{first + offset}"] = key
-        settings[f"GIT_CONFIG_VALUE_{first + offset}"] = value
-    return {**env, **settings}
+    added = {"GIT_CONFIG_COUNT": str(first + len(settings))}
+    for offset, (key, value) in enumerate(settings.items()):
+        added[f"GIT_CONFIG_KEY_{first + offset}"] = key
+        added[f"GIT_CONFIG_VALUE_{first + offset}"] = value
+    return {**env, **added}
 
 
 def workspace_tools(workspace: Path, tool_user: ToolUser) -> list[Tool]:
@@ -124,10 +157,14 @@ def read_confined(workspace: Path, path: Path, limit: int) -> bytes:
 
 def write_confined(workspace: Path, path: Path, data: bytes) -> int:
     """Replace the file at `path`, which `confine` returned for this workspace, with `data`
-    (missing folders are created); the number of bytes written."""
-    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
-    fd = open_beneath(_root(workspace), path, flags, make_parents=True)
+    (missing folders are created); the number of bytes written. A file with more than one name
+    is refused: a command can make `agent/x` another name for `.git/config`, and writing in
+    place would change that too."""
+    fd = open_beneath(_root(workspace), path, os.O_WRONLY | os.O_CREAT, make_parents=True)
     with os.fdopen(fd, "wb") as f:
+        if os.fstat(fd).st_nlink > 1:
+            raise ToolError(f"refusing to write a file with more than one hard link: {path.name}")
+        f.truncate(0)
         return f.write(data)
 
 
@@ -168,7 +205,8 @@ async def _write(workspace: Path, arguments: dict[str, Any]) -> ToolOutput:
 
 async def _bash(workspace: Path, tool_user: ToolUser, arguments: dict[str, Any]) -> ToolOutput:
     command = _string(arguments, "command")
-    env = _git_settings_off({k: v for k, v in os.environ.items() if k not in _SECRET_ENV})
+    env = {k: v for k, v in os.environ.items() if k not in _SECRET_ENV}
+    env = _with_git_settings(env, _GIT_SETTINGS_OFF | await _filters_off(workspace, tool_user, env))
     # Output goes to a file, not a pipe: the command is done when the shell exits, even if it
     # left a background process holding the output open.
     with tempfile.TemporaryFile() as out:

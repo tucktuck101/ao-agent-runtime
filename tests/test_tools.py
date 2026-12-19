@@ -3,6 +3,7 @@
 import asyncio
 import os
 import subprocess
+from collections.abc import Callable
 from pathlib import Path
 
 import pytest
@@ -349,6 +350,106 @@ async def test_bash_keeps_the_git_settings_the_operator_gave_the_agent(
     assert out.text == "hello\n/dev/null\n"
 
 
+def _repo_with_a_program(repo: Path, log: Path) -> Callable[..., None]:
+    """A repository in `repo` with one commit of `a.txt` and `b.txt` (both changed afterwards),
+    and `program`, an executable that logs that it ran. Returns a runner for git commands in it."""
+    program = repo / "program.sh"
+    program.write_text(f'#!/bin/sh\necho "$0 $*" >> {log}\ncat\n')
+    program.chmod(0o755)
+
+    def git(*args: str, check: bool = True) -> None:
+        subprocess.run(["git", *args], cwd=repo, check=check, capture_output=True)
+
+    git("init", "-q")
+    git("config", "user.name", "t")
+    git("config", "user.email", "t@example.com")
+    for name in ("a.txt", "b.txt"):
+        (repo / name).write_text("one\n")
+    (repo / ".gitattributes").write_text("a.txt filter=x\nb.txt filter=Case.Dots\n")
+    git("add", "a.txt", "b.txt", ".gitattributes")
+    git("commit", "-qm", "one")
+    for name in ("a.txt", "b.txt"):
+        (repo / name).write_text("two\n")
+    return git
+
+
+async def test_bash_turns_off_the_content_filters_a_repository_defines(
+    harness: AgentHarness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # `.git/config` names a program (`filter.<name>.clean`, `.process`) that `git status` and
+    # `git diff` run for every changed file the `.gitattributes` gives that filter.
+    monkeypatch.delenv("GIT_CONFIG_COUNT", raising=False)
+    repo, log = harness.workspace, harness.workspace / "ran.log"
+    git = _repo_with_a_program(repo, log)
+    git("config", "filter.x.clean", f"{repo}/program.sh clean")
+    git("config", "filter.Case.Dots.process", f"{repo}/program.sh process")
+    git("config", "filter.Case.Dots.required", "true")
+    git("status", check=False)  # fails: a required filter
+    assert log.exists()  # without the Tool environment, they run
+    log.unlink()
+    harness.provider.add(
+        CallTool("bash", {"command": "git status --short --untracked-files=no"}, id="1"),
+        CallTool("bash", {"command": "git diff --stat"}, id="2"),
+        CallTool("bash", {"command": "git config filter.x.clean"}, id="3"),
+        "done",
+    )
+
+    result = await harness.client.send("go")
+
+    status, diff, config = await tool_results(harness, result.thread_id)
+    assert status.text == " M a.txt\n M b.txt\n"
+    assert " a.txt | 2 +-" in diff.text
+    assert config.text == "\n"  # the Tool environment blanks the clean command
+    assert not log.exists(), log.read_text()
+
+
+async def test_bash_turns_off_the_program_git_runs_for_a_signature_format(
+    harness: AgentHarness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # `git log --format=%GS` runs `gpg.program` from the repository's config, whatever
+    # `log.showSignature` says, for a commit that carries a signature.
+    monkeypatch.delenv("GIT_CONFIG_COUNT", raising=False)
+    repo, log = harness.workspace, harness.workspace / "ran.log"
+    git = _repo_with_a_program(repo, log)
+
+    def commit_signed() -> None:
+        raw = subprocess.run(
+            ["git", "cat-file", "commit", "HEAD"],
+            cwd=repo,
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout
+        head, _, message = raw.partition("\n\n")
+        signature = "gpgsig -----BEGIN PGP SIGNATURE-----\n \n abc\n -----END PGP SIGNATURE-----"
+        signed = subprocess.run(
+            ["git", "hash-object", "-t", "commit", "-w", "--stdin"],
+            cwd=repo,
+            check=True,
+            capture_output=True,
+            text=True,
+            input=f"{head}\n{signature}\n\n{message}",
+        ).stdout.strip()
+        git("update-ref", "HEAD", signed)
+
+    commit_signed()
+    for key in ("gpg.program", "gpg.ssh.program", "gpg.x509.program"):
+        git("config", key, f"{repo}/program.sh")
+    git("log", "-1", "--format=%GS")
+    assert log.exists()  # without the Tool environment, it runs
+    log.unlink()
+    harness.provider.add(
+        CallTool("bash", {"command": "git log -1 --format=%GS"}, id="1"),
+        CallTool("bash", {"command": "git log -1 --show-signature"}, id="2"),
+        "done",
+    )
+
+    result = await harness.client.send("go")
+
+    await tool_results(harness, result.thread_id)
+    assert not log.exists(), log.read_text()
+
+
 def test_bash_drops_root_to_the_tool_user_with_no_other_groups() -> None:
     user = ToolUser(uid=10001, gid=10002, home=Path("/home/tool"))
 
@@ -637,3 +738,28 @@ def test_links_that_stay_inside_the_workspace_are_resolved_before_the_io(tmp_pat
 
     assert (workspace / "real" / "a.txt").read_text() == "hello"
     assert read_confined(workspace, confine(workspace, "alias/a.txt"), 100) == b"hello"
+
+
+def test_a_hard_link_to_another_file_is_not_written_through(tmp_path: Path) -> None:
+    # A command can `ln .git/config agent/x`: a write to `agent/x` would then change `.git/config`.
+    workspace = tmp_path / "workspace"
+    (workspace / ".git").mkdir(parents=True)
+    (workspace / "agent").mkdir()
+    (workspace / ".git" / "config").write_text("[core]\n")
+    os.link(workspace / ".git" / "config", workspace / "agent" / "x")
+
+    with pytest.raises(ToolError, match="hard link"):
+        write_confined(workspace, confine(workspace, "agent/x"), b"[core]\nfsmonitor = id\n")
+
+    assert (workspace / ".git" / "config").read_text() == "[core]\n"
+    assert (workspace / "agent" / "x").read_text() == "[core]\n"
+
+
+def test_a_write_replaces_the_whole_of_a_file_that_has_one_name(tmp_path: Path) -> None:
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    (workspace / "a.txt").write_text("a much longer old content\n")
+
+    write_confined(workspace, confine(workspace, "a.txt"), b"new\n")
+
+    assert (workspace / "a.txt").read_text() == "new\n"

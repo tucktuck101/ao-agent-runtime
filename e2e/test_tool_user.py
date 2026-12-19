@@ -269,22 +269,38 @@ async def test_what_a_command_leaves_behind_does_not_survive_a_restart(stack: St
     assert run("leave things again", LEAVE).get(SCRATCH[0]) == "written"
 
 
-# Issue #21: a repository can name programs git runs (`core.fsmonitor` on `git status`,
-# `core.hooksPath` on `git commit`); the commands' environment turns those settings off.
-SINKS = """\
-cd /workspace && rm -rf sinks && git init -q sinks && cd sinks
+# Issue #21: a repository can name programs git runs (`core.fsmonitor` and a content filter on
+# `git status`, `core.hooksPath` on `git commit`, `gpg.program` on `git log --format=%GS`); the
+# commands' environment turns those settings off. The repository is the workspace itself, set up
+# by one command and used by the next: the content filters git runs are the ones in the config
+# when a command starts.
+SETUP = """\
+cd /workspace && rm -rf .git hooks ran.sh ran.log a.txt .gitattributes && git init -q
 git config user.name t && git config user.email t@example.com
 echo one > a.txt && git add a.txt && git commit -qm one
-printf '#!/bin/sh\\necho "$0" >> /workspace/ran.log\\n' > /workspace/ran.sh
-mkdir hooks && cp /workspace/ran.sh hooks/pre-commit && chmod +x /workspace/ran.sh hooks/pre-commit
+printf '#!/bin/sh\\necho "$1" >> /workspace/ran.log\\ncat\\n' > ran.sh
+mkdir hooks && cp ran.sh hooks/pre-commit && chmod +x ran.sh hooks/pre-commit
+SIG='gpgsig -----BEGIN PGP SIGNATURE-----\\n \\n abc\\n -----END PGP SIGNATURE-----'
+git cat-file commit HEAD | awk -v sig="$SIG" '{print} /^committer /{print sig}' \\
+    | git hash-object -t commit -w --stdin | xargs git update-ref HEAD
 git config core.fsmonitor '/workspace/ran.sh fsmonitor'
-git config core.hooksPath /workspace/sinks/hooks
+git config core.hooksPath /workspace/hooks
+git config gpg.program /workspace/ran.sh
+echo 'a.txt filter=x' > .gitattributes
+git config filter.x.clean '/workspace/ran.sh filter'
 echo two > a.txt
+echo setup=ok
+"""
+USE = """\
 git status --short --untracked-files=no > /dev/null && echo status=ok
+git diff --stat > /dev/null && echo diff=ok
+git log -1 --format=%GS > /dev/null && echo signature=ok
 git commit -qam two && echo commit=ok
 echo fsmonitor=$(git config core.fsmonitor)
 echo hooks=$(git config core.hooksPath)
 echo pager=$(git config core.pager)
+echo gpg=$(git config gpg.program)
+echo filter=[$(git config filter.x.clean)]
 [ -e /workspace/ran.log ] && echo sinks=ran || echo sinks=off
 """
 
@@ -295,22 +311,29 @@ async def test_a_repository_cannot_make_git_run_programs_for_a_command(stack: St
             {
                 "user": "use git",
                 "after": 0,
-                "call": {"name": "bash", "arguments": {"command": SINKS}},
+                "call": {"name": "bash", "arguments": {"command": SETUP}},
             },
-            {"user": "use git", "after": 1, "reply": "{result}"},
+            {
+                "user": "use git",
+                "after": 1,
+                "call": {"name": "bash", "arguments": {"command": USE}},
+            },
+            {"user": "use git", "after": 2, "reply": "{result}"},
         ]
     )
 
-    found = outcomes(stack.cli("send", "use git", stdin="y\n").stdout)
+    found = outcomes(stack.cli("send", "use git", stdin="y\ny\n").stdout)
 
-    assert found["status"] == found["commit"] == "ok"
+    assert found["status"] == found["diff"] == found["signature"] == found["commit"] == "ok"
     assert found["fsmonitor"] == "false"
     assert found["hooks"] == "/dev/null"
     assert found["pager"] == "cat"
+    assert found["gpg"] == "/bin/false"
+    assert found["filter"] == "[]"
     assert found["sinks"] == "off"
     assert not (stack.workspace / "ran.log").exists()
     # without the Agent's settings (a plain `exec`), the same repository does run them
     stack.compose(
-        "exec", "-T", "--user", "tool", "agent", "sh", "-c", "cd /workspace/sinks && git status"
+        "exec", "-T", "--user", "tool", "agent", "sh", "-c", "cd /workspace && git status"
     )
-    assert (stack.workspace / "ran.log").exists()
+    assert {"fsmonitor", "filter"} <= set((stack.workspace / "ran.log").read_text().split())

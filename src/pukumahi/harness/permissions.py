@@ -21,18 +21,15 @@ Patterns (a missing or unreadable file, bad YAML, or a bad entry means "no rule"
   the next character literal. A pattern with no wildcard matches only that exact command. A
   command with shell control syntax (`;`, `&`, `|`, redirects, `$(...)`, backticks, newlines)
   is never matched by a pattern with a wildcard, so `git log *` does not allow `git log; rm x`.
-  Nor is a command whose arguments can run, write or reach another host: a wildcard pattern
-  for `git`, `find`, `sed`, `rg`, `gh` or `sort` matches only arguments that pass the checker in
-  `safe_commands` (so `git log *` does not allow `git log --output=f`, nor `find *` `-exec`), and
-  never matches `xargs`, `sh`, `env`, `python3` and the like (see there).
+  Nor is a command whose arguments can run, write or reach another host: which programs, and
+  which options of theirs, is `safe_commands`' business.
 - `read`, `write`: a glob over the path relative to the workspace, in `/` form. `*` and `?`
   stay within one folder, `**` crosses folders, `\\` makes the next character literal. None of
   them matches a name that starts with `.` (`.env`, `.git/`, `src/.cache/`): the pattern has
   to write the dot itself (`.github/**`, `.*`), as in shell globbing and gitignore.
 
-A `write` to a protected path (`protected_paths.py`: `.git/`, `.vscode/`, `.envrc`,
-`package.json`, `Makefile`, other agents' config folders, ...) is never covered by a rule: it
-always asks, and "always allow" is not offered. Reads follow the rules like any other path.
+A `write` to a protected path (`protected_paths.py`) is never covered by a rule: it always
+asks, and "always allow" is not offered. Reads follow the rules like any other path.
 """
 
 from __future__ import annotations
@@ -129,9 +126,8 @@ class Permissions:
             return Refused(f"path has a symbolic link loop: {raw!r}")
         if path == self.path.resolve():
             return Refused("permissions.yaml is the operator's: Tools cannot read or change it")
-        root = self._workspace.resolve()
-        relative = path.relative_to(root).as_posix()
-        if tool == "write" and is_protected(root, raw, path):
+        relative = path.relative_to(self._workspace.resolve()).as_posix()
+        if tool == "write" and is_protected(self._workspace, raw):
             # Before any rule: a protected path is never allowed ahead of time or for good.
             return Ask(f"write {relative} (protected path)", None)
         if any(r.rule.tool == tool and r.matches_path(relative) for r in self._load()):
@@ -239,11 +235,36 @@ def _compile(entry: Any) -> _Compiled:
     is_path = tool != "bash"
     if is_path and (pattern.startswith("/") or ".." in pattern.split("/")):
         raise ValueError(f"path pattern must stay inside the workspace: {pattern!r}")
-    regex, wildcard = _glob(pattern, is_path=is_path)
+    regex, wildcard = _path_glob(pattern) if is_path else _command_glob(pattern)
     return _Compiled(Rule(tool, pattern), regex, wildcard)
 
 
-def _glob(pattern: str, *, is_path: bool) -> tuple[re.Pattern[str], bool]:
+def _command_glob(pattern: str) -> tuple[re.Pattern[str], bool]:
+    """`*` matches any text, `?` one character."""
+    out: list[str] = []
+    wildcard = False
+    i = 0
+    while i < len(pattern):
+        c = pattern[i]
+        if c == "\\" and i + 1 < len(pattern):
+            out.append(re.escape(pattern[i + 1]))
+            i += 2
+        elif c in "*?":
+            out.append(".*" if c == "*" else ".")
+            wildcard = True
+            i += 1
+        else:
+            out.append(re.escape(c))
+            i += 1
+    return re.compile("".join(out), re.DOTALL), wildcard
+
+
+_NOT_DOT = r"(?!\.)"  # the next character does not begin a dot-name
+# Longest first. `**` also stops at a `/` that is followed by a dot-name.
+_PATH_WILDCARDS = (("**", r"(?:[^/]|/(?!\.))*"), ("*", "[^/]*"), ("?", "[^/]"))
+
+
+def _path_glob(pattern: str) -> tuple[re.Pattern[str], bool]:
     """In a path, `*`, `?` and `**` never match a name that starts with `.`: not at the start of
     a name, and `**` does not cross into one either. Only a `.` the pattern writes matches one."""
     out: list[str] = []
@@ -256,28 +277,18 @@ def _glob(pattern: str, *, is_path: bool) -> tuple[re.Pattern[str], bool]:
             out.append(re.escape(pattern[i + 1]))
             at_start = pattern[i + 1] == "/"
             i += 2
-        elif is_path and at_start and pattern.startswith("**/", i):
-            out.append(r"(?:(?!\.)[^/]*/)*")
+        elif at_start and pattern.startswith("**/", i):
+            out.append(rf"(?:{_NOT_DOT}[^/]*/)*")
             wildcard = True
             i += 3
-        elif is_path and pattern.startswith("**", i):
-            out.append((r"(?!\.)" if at_start else "") + r"(?:[^/]|/(?!\.))*")
-            wildcard = True
-            at_start = False
-            i += 2
-        elif c == "*":
-            out.append(((r"(?!\.)" if at_start else "") + "[^/]*") if is_path else ".*")
-            wildcard = True
-            at_start = False
-            i += 1
-        elif c == "?":
-            out.append(("[^/.]" if at_start else "[^/]") if is_path else ".")
-            wildcard = True
-            at_start = False
-            i += 1
+        elif wild := next((w for w in _PATH_WILDCARDS if pattern.startswith(w[0], i)), None):
+            token, regex = wild
+            out.append((_NOT_DOT if at_start else "") + regex)
+            wildcard, at_start = True, False
+            i += len(token)
         else:
             out.append(re.escape(c))
-            at_start = is_path and c == "/"
+            at_start = c == "/"
             i += 1
     return re.compile("".join(out), re.DOTALL), wildcard
 

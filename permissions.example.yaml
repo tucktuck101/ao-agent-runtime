@@ -20,33 +20,27 @@
 # newlines) is never allowed by a pattern with `*` or `?`: `git log *` allows `git log --oneline`
 # but not `git log; rm -rf x`.
 #
-# A pattern with `*` or `?` also has to pass an argument check for these programs, because a
-# single command can still run or write things through its arguments: `git` (only `status`, `log`,
-# `diff`, `show` and `branch`, and only options known to be harmless, spelled in full: no `-c`,
-# `-C`, `--output`, `-p`, `--ext-diff`, `--textconv`, `-S`), `find` (no `-exec`, `-delete`,
-# `-fprint`, ...), `sed` (only `sed -n 5p` and `sed -n 5,9p`), `rg` (no `--pre`, `-z`), `sort` (no
-# `-o`), and `gh` (no `--hostname`, and `-R` only as `OWNER/REPO`, never `HOST/OWNER/REPO`; no
-# `gh api`, `gh auth`, ...). Any `$`, and any `*`, `?`, `[`, `{` or leading `~` outside quotes
-# (which the shell would expand into options) fails the check for these programs. `git diff` and
-# `git show` show a patch unless an option asks for something else (`--stat`, `--name-only`, ...),
-# and a patch runs whatever diff programs the repository's own config names: they match a
-# wildcard only with such an option or with `--no-ext-diff --no-textconv`. `xargs`, `env`, `sh`,
-# `python3`, `tar`, `awk`, `time`... never match a pattern with a wildcard: write the exact
-# command. Other programs: the pattern alone decides. A pattern without `*` or `?` is exempt from
-# all of this: it allows exactly what it says.
+# A pattern with `*` or `?` also has to pass an argument check for `git`, `find`, `sed`, `rg`,
+# `sort` and `gh`, because a single command can still run or write things through its
+# arguments: `git log *` allows `git log --oneline`, not `git log --output=f`. Programs that
+# run whatever their arguments name (`xargs`, `env`, `sh`, ...) never match a pattern with a
+# wildcard: write the exact command. Which options each check refuses or accepts is in
+# `safe_commands.py` in the repository, and why in docs/adr/0008. Any `$`, and any `*`, `?`,
+# `[`, `{` or leading `~` outside quotes, fails the check. Other programs: the pattern alone
+# decides. A pattern without `*` or `?` is exempt from all of this: it allows exactly what it
+# says.
 #
 # read and write: the pattern is matched against the path relative to the workspace folder.
 # `*` and `?` stay inside one folder, `**` crosses folders. None of them matches a name that
 # starts with `.` (`.env`, `.git/`, `src/.cache/`): write the dot in the pattern to reach it
 # (`.github/**`, `.*`), as in shell globbing. So `read: "**"` leaves `.env` files alone.
 #
-# Protected paths: a write to `.git/`, `.vscode/`, `.idea/`, `.husky/`, `.devcontainer/`,
-# `.github/`, other agents' config folders (`.claude/`, `.cursor/`, ...), shell rc files,
-# `.envrc`, `.npmrc`, `.gitconfig`, `.mcp.json`, `.pre-commit-config.yaml`, `package.json` or
-# `Makefile` (anywhere in the workspace, any letter case, also through a link) always asks,
-# whatever the rules here say, and never offers "always allow": these files make code run on
-# your Mac later. No rule can change that. Reads of them follow the rules. This is about the
-# write Tool: a bash command you approve can still change them.
+# Protected paths: a write to `.git/`, `.vscode/`, `.envrc`, `package.json`, `Makefile` or any
+# other file that makes code run on your Mac later (the list is `protected_paths.py` in the
+# repository) always asks, anywhere in the workspace, in any letter case, also through a link,
+# whatever the rules here say, and never offers "always allow". No rule can change that. Reads
+# of them follow the rules. This is about the write Tool: a bash command you approve can still
+# change them.
 #
 # The baseline below lets the Agent read the workspace, write in `agent/`, and run a few
 # informational commands without asking. Everything else still asks. Before adding a rule, keep

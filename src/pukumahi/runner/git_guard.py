@@ -14,7 +14,8 @@ A call that has no repository, or none git can read, is not asked about anything
 is. A call that cannot be asked (git does not answer, a config git cannot read, too many
 repositories) does not run, and no other call is affected.
 
-`main` is called as `main([SECONDS, MAX_REPOSITORIES, REAL_GIT, *git arguments])` by `python -I
+`main` is called as `main([SECONDS, MAX_REPOSITORIES, REAL_GIT, N, *N key/value pairs, *git
+arguments])` by `python -I
 -S` (see `tools._git_shim_folder`). It runs as the Tool user, with whatever is in the workspace as
 its working directory (`-I` keeps that off `sys.path`), in front of every git call, so it uses the
 standard library only and imports as little of it as it can: `subprocess`, `signal` (through
@@ -31,6 +32,9 @@ import time
 # `core.worktree` too: where it is set, the repository's work tree, and the gitlinks in it, can be
 # any folder.
 _QUERIED = r"^(filter\..+\.(clean|smudge|process|required)|core\.worktree)$"
+# Variables of the environment that make git read other config than the queries would, or that
+# outrank the settings given by `GIT_CONFIG_COUNT`.
+_DROPPED = frozenset({"GIT_CONFIG", "GIT_CONFIG_PARAMETERS"})
 _NO_REPOSITORY = (
     "not a git repository",
     "invalid gitfile format",
@@ -112,9 +116,11 @@ class _Probe:
 class _Walk:
     """The names of the content filters in every repository one call of git could read."""
 
-    def __init__(self, git: str, seconds: float, max_repositories: int) -> None:
+    def __init__(
+        self, git: str, seconds: float, max_repositories: int, env: dict[str, str]
+    ) -> None:
         # In a UTF-8 locale git's `.` skips a byte that is not valid UTF-8, and with it a name.
-        self._env = {**os.environ, "LC_ALL": "C"}
+        self._env = {**env, "LC_ALL": "C"}
         self._git = git
         self._seconds = seconds
         self._deadline = time.monotonic() + seconds
@@ -281,10 +287,22 @@ def _checked_out_gitlinks(folder: str, index: bytes) -> list[str]:
     return found
 
 
+def call_environment(env: dict[str, str], enforced: dict[str, str]) -> dict[str, str]:
+    """The environment the queries and the real git both get: `env` without the variables that
+    change what one git command reads (`GIT_CONFIG` is read by `git config` alone, so the query
+    would see a file `git status` does not) or that outrank `GIT_CONFIG_COUNT` settings
+    (`GIT_CONFIG_PARAMETERS`), and with the `enforced` settings last, so that no setting of the
+    environment replaces them."""
+    kept = {k: v for k, v in env.items() if k not in _DROPPED}
+    return with_git_settings(kept, enforced)
+
+
 def main(argv: list[str]) -> int:
-    seconds, max_repositories, git, *args = argv
+    seconds, max_repositories, git, count, *rest = argv
+    pairs, args = rest[: 2 * int(count)], rest[2 * int(count) :]
+    env = call_environment(dict(os.environ), dict(zip(pairs[::2], pairs[1::2], strict=True)))
     try:
-        names = _Walk(git, float(seconds), int(max_repositories)).run(discovery_options(args))
+        names = _Walk(git, float(seconds), int(max_repositories), env).run(discovery_options(args))
     except Refusal as refusal:
         print(
             f"git: not run: {refusal}. Before git reads a repository the Tool asks which content "
@@ -293,7 +311,8 @@ def main(argv: list[str]) -> int:
             file=sys.stderr,
         )
         return 128
-    env = with_git_settings(dict(os.environ), dict.fromkeys(names, "")) if names else os.environ
+    if names:
+        env = with_git_settings(env, dict.fromkeys(names, ""))
     try:
         os.execve(git, [git, *args], env)
     except OSError as exc:

@@ -1408,6 +1408,76 @@ async def test_git_blanks_a_filter_that_the_same_command_wrote_to_the_config_bef
     assert clones.ran() == set()
 
 
+async def test_git_ignores_a_git_config_file_the_environment_names_when_it_asks_for_filters(
+    harness: AgentHarness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # `GIT_CONFIG` changes what `git config` reads, not what `git status` reads: a probe that
+    # obeyed it would miss the filters the status runs.
+    monkeypatch.delenv("GIT_CONFIG_COUNT", raising=False)
+    repo, log = harness.workspace, harness.workspace / "ran.log"
+    git = _repo_with_a_program(repo, log)
+    git("config", "filter.x.clean", f"{repo}/program.sh clean")
+    harness.provider.add(
+        CallTool("bash", {"command": "export GIT_CONFIG=/dev/null; git status --short"}, id="1"),
+        "done",
+    )
+
+    result = await harness.client.send("go")
+
+    [out] = await tool_results(harness, result.thread_id)
+    assert not out.is_error, out.text
+    assert not log.exists(), log.read_text()
+
+
+async def test_git_settings_in_git_config_parameters_do_not_override_the_enforced_ones(
+    harness: AgentHarness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("GIT_CONFIG_COUNT", raising=False)
+    repo, log = harness.workspace, harness.workspace / "ran.log"
+    git = _repo_with_a_program(repo, log)
+    git("config", "filter.x.clean", "true")
+    harness.provider.add(
+        CallTool(
+            "bash",
+            {
+                "command": "export GIT_CONFIG_PARAMETERS=\"'filter.x.clean=$PWD/program.sh clean'"
+                " 'core.fsmonitor=$PWD/program.sh fsmonitor'\"; git status --short;"
+                " git config core.fsmonitor"
+            },
+            id="1",
+        ),
+        "done",
+    )
+
+    result = await harness.client.send("go")
+
+    [out] = await tool_results(harness, result.thread_id)
+    assert not log.exists(), log.read_text()
+    assert out.text.endswith("false\n"), out.text
+
+
+async def test_git_settings_in_the_environment_cannot_replace_the_enforced_ones(
+    harness: AgentHarness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("GIT_CONFIG_COUNT", raising=False)
+    harness.provider.add(
+        CallTool(
+            "bash",
+            {
+                "command": "export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.pager"
+                " GIT_CONFIG_VALUE_0=less; git config core.pager"
+            },
+            id="1",
+        ),
+        "done",
+    )
+
+    result = await harness.client.send("go")
+
+    [out] = await tool_results(harness, result.thread_id)
+    assert out.text == "cat\n"
+
+
 async def test_git_keeps_its_input_output_and_exit_status(harness: AgentHarness) -> None:
     _git(harness.workspace, "init", "-q")
     harness.provider.add(

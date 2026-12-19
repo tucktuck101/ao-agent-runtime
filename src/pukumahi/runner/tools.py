@@ -64,7 +64,9 @@ MAX_REPOSITORIES = 64  # one call of git reads at most this many: each costs git
 
 
 @functools.cache
-def _git_shim_folder(real_git: str, seconds: float, max_repositories: int) -> str:
+def _git_shim_folder(
+    real_git: str, seconds: float, max_repositories: int, enforced: tuple[tuple[str, str], ...]
+) -> str:
     """A folder, only the Agent may write, with a `git` that runs `git_guard` and then
     `real_git`. Made once per process and removed when it exits."""
     folder = tempfile.mkdtemp(prefix="pukumahi-git-")
@@ -78,7 +80,18 @@ def _git_shim_folder(real_git: str, seconds: float, max_repositories: int) -> st
     )
     program = f"{load}; sys.exit(git_guard.main(sys.argv[1:]))"
     command = shlex.join(
-        [sys.executable, "-I", "-S", "-c", program, str(seconds), str(max_repositories), real_git]
+        [
+            sys.executable,
+            "-I",
+            "-S",
+            "-c",
+            program,
+            str(seconds),
+            str(max_repositories),
+            real_git,
+            str(len(enforced)),
+            *(word for pair in enforced for word in pair),
+        ]
     )
     shim.write_text(f'#!/bin/sh\nexec {command} "$@"\n')
     shim.chmod(0o755)
@@ -91,7 +104,12 @@ def _command_env() -> dict[str, str]:
     env = {k: v for k, v in os.environ.items() if k not in _SECRET_ENV}
     env = git_guard.with_git_settings(env, _GIT_SETTINGS_OFF)
     if real_git := shutil.which("git", path=env.get("PATH")):
-        shim = _git_shim_folder(os.path.abspath(real_git), GIT_QUERY_SECONDS, MAX_REPOSITORIES)
+        shim = _git_shim_folder(
+            os.path.abspath(real_git),
+            GIT_QUERY_SECONDS,
+            MAX_REPOSITORIES,
+            tuple(_GIT_SETTINGS_OFF.items()),
+        )
         env["PATH"] = shim + os.pathsep + env.get("PATH", os.defpath)
     return env
 

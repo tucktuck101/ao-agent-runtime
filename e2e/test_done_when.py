@@ -170,6 +170,14 @@ async def test_4_an_hourly_schedule_asks_before_each_run(stack: Stack) -> None:
 
             collecting = asyncio.create_task(collect())
 
+            async def noticed(approval: Approval) -> None:
+                # the Notification arrives on the stream just after the Approval is listed
+                await eventually_now(
+                    lambda: bool(notices) and notices[-1].thread_id == approval.thread_id,
+                    within=10,
+                    what="the Notification",
+                )
+
             async def new_approval(seen: set[str]) -> Approval | None:
                 pending = [a for a in await client.list_approvals() if a.thread_id not in seen]
                 return pending[0] if pending else None
@@ -179,6 +187,7 @@ async def test_4_an_hourly_schedule_asks_before_each_run(stack: Stack) -> None:
             await client.advance_clock(3600)
             first = await eventually(lambda: new_approval(set()), within=30)
             assert first.kind == "run"
+            await noticed(first)
             assert [n.thread_id for n in notices] == [first.thread_id]
             assert reply_texts(await client.get_thread(first.thread_id)) == []
 
@@ -188,7 +197,7 @@ async def test_4_an_hourly_schedule_asks_before_each_run(stack: Stack) -> None:
             assert [a.id for a in await client.list_approvals()] == [second.id]
             [dropped] = reply_texts(await client.get_thread(first.thread_id))
             assert "dropped" in dropped
-            assert notices[-1].thread_id == second.thread_id
+            await noticed(second)
 
             # denied: the Run ends without starting
             await client.answer_approval(second.id, "deny")
@@ -200,7 +209,7 @@ async def test_4_an_hourly_schedule_asks_before_each_run(stack: Stack) -> None:
             third = await eventually(
                 lambda: new_approval({first.thread_id, second.thread_id}), within=30
             )
-            assert notices[-1].thread_id == third.thread_id
+            await noticed(third)
             await client.answer_approval(third.id, "once")
             await eventually(
                 lambda: _answered(client, third.thread_id, "There are 2 open issues."),

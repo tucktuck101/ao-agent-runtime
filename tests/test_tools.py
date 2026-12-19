@@ -919,6 +919,318 @@ async def test_bash_runs_when_a_gitlink_was_replaced_by_a_link_back_to_the_repos
     assert (harness.workspace / "ran.txt").exists()
 
 
+class _Clones:
+    """Repositories in folders of the workspace (which is not itself a repository), each with its
+    own config naming a content filter whose program logs the repository's name to `log`."""
+
+    def __init__(self, workspace: Path) -> None:
+        self.workspace = workspace
+        self.log = workspace.parent / "ran.log"
+        self.program = workspace.parent / "program.sh"
+        self.program.write_text(f'#!/bin/sh\necho "$1" >> {self.log}\ncat\n')
+        self.program.chmod(0o755)
+
+    def clone(self, folder: str) -> Path:
+        """A repository in `folder` (relative to the workspace) with `a.txt` changed since its
+        commit, which a filter named like the folder handles: the program of its config."""
+        repo = self.workspace / folder
+        repo.mkdir(parents=True)
+        self.git(repo, "init", "-q")
+        self.git(repo, "config", "user.name", "t")
+        self.git(repo, "config", "user.email", "t@example.com")
+        (repo / "a.txt").write_text("one\n")
+        (repo / ".gitattributes").write_text(f"a.txt filter={repo.name}\n")
+        self.git(repo, "add", ".")
+        self.git(repo, "commit", "-qm", "one")
+        self.git(repo, "config", f"filter.{repo.name}.clean", f"{self.program} {repo.name}")
+        (repo / "a.txt").write_text("two\n")
+        return repo
+
+    def git(self, cwd: Path, *args: str) -> str:
+        done = subprocess.run(
+            ["git", "-c", "protocol.file.allow=always", *args],
+            cwd=cwd,
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        return done.stdout
+
+    def ran(self) -> set[str]:
+        return set(self.log.read_text().split()) if self.log.exists() else set()
+
+    def forget_runs(self) -> None:
+        self.log.unlink()
+
+
+@pytest.fixture
+def clones(harness: AgentHarness, monkeypatch: pytest.MonkeyPatch) -> _Clones:
+    monkeypatch.delenv("GIT_CONFIG_COUNT", raising=False)
+    return _Clones(harness.workspace)
+
+
+async def test_bash_turns_off_the_content_filters_of_a_repository_in_a_subfolder(
+    harness: AgentHarness, clones: _Clones
+) -> None:
+    # `cd x && git status` reads `x`'s own config, and nothing in the workspace (not a repository
+    # here) names the filter that config does.
+    clones.clone("x")
+    clones.git(harness.workspace / "x", "status")
+    assert clones.ran() == {"x"}  # without the Tool environment, it runs
+    clones.forget_runs()
+    harness.provider.add(
+        CallTool("bash", {"command": "cd x && git status --short"}, id="1"),
+        CallTool("bash", {"command": "cd x && git diff --stat"}, id="2"),
+        "done",
+    )
+
+    result = await harness.client.send("go")
+
+    status, diff = await tool_results(harness, result.thread_id)
+    assert status.text == " M a.txt\n"
+    assert " a.txt | 2 +-" in diff.text
+    assert clones.ran() == set()
+
+
+async def test_bash_turns_off_the_filters_of_repositories_wherever_they_are_below_the_workspace(
+    harness: AgentHarness, clones: _Clones
+) -> None:
+    # Deep down, in a folder that starts with a dot, inside another repository's folder, and,
+    # where the workspace is a repository too, in a clone that was never added to it (so `git
+    # status` there does not look inside).
+    _git(harness.workspace, "init", "-q")
+    folders = ("work/projects/deep", ".cache/hidden", "untracked", "outer", "outer/src/nested")
+    for folder in folders:
+        clones.git(clones.clone(folder), "status")
+    assert clones.ran() == {
+        "deep",
+        "hidden",
+        "untracked",
+        "outer",
+        "nested",
+    }  # without the Tool environment
+    clones.forget_runs()
+    harness.provider.add(
+        CallTool(
+            "bash",
+            {
+                "command": "".join(
+                    f"(cd {folder} && git status --short) || exit 1\n" for folder in folders
+                )
+            },
+            id="1",
+        ),
+        "done",
+    )
+
+    result = await harness.client.send("go")
+
+    [out] = await tool_results(harness, result.thread_id)
+    assert not out.is_error, out.text
+    assert clones.ran() == set()
+
+
+async def test_bash_turns_off_the_filters_of_a_repository_a_link_leads_to(
+    harness: AgentHarness, clones: _Clones
+) -> None:
+    # A link in the workspace to a repository elsewhere, or to a folder inside one: `cd link &&
+    # git status` reads the config of the repository git finds from where the link leads.
+    outside = clones.clone(str(harness.workspace.parent / "elsewhere" / "linked"))
+    clones.clone(str(outside / "inner"))  # a submodule there, as far from the workspace
+    clones.git(outside, "add", "inner")
+    (outside / "sub").mkdir()
+    (harness.workspace / "link").symlink_to(outside)
+    (harness.workspace / "inner").symlink_to(outside / "sub")
+    clones.git(outside, "status")
+    assert clones.ran() == {"linked", "inner"}  # without the Tool environment
+    clones.forget_runs()
+    harness.provider.add(
+        CallTool("bash", {"command": "(cd link && git status --short) && cd inner && git status"}),
+        "done",
+    )
+
+    result = await harness.client.send("go")
+
+    [out] = await tool_results(harness, result.thread_id)
+    assert not out.is_error, out.text
+    assert clones.ran() == set()
+
+
+async def test_bash_runs_when_links_in_the_workspace_lead_back_to_it_or_above_it(
+    harness: AgentHarness, clones: _Clones
+) -> None:
+    clones.clone("x")
+    (harness.workspace / "here").symlink_to(".")
+    (harness.workspace / "x" / "up").symlink_to("..")
+    (harness.workspace / "above").symlink_to(harness.workspace.parent)
+    harness.provider.add(
+        CallTool("bash", {"command": "cd x && git status --short --untracked-files=no"}), "done"
+    )
+
+    result = await harness.client.send("go")
+
+    [out] = await tool_results(harness, result.thread_id)
+    assert out.text == " M a.txt\n"
+    assert clones.ran() == set()
+
+
+async def test_bash_turns_off_the_filters_of_a_bare_repository_in_a_folder(
+    harness: AgentHarness, clones: _Clones
+) -> None:
+    # No `.git` entry, but git works in it with a work tree given: `add` runs the clean filter.
+    bare = harness.workspace / "mirror.git"
+    clones.git(harness.workspace, "init", "-q", "--bare", "mirror.git")
+    clones.git(bare, "config", "filter.mirror.clean", f"{clones.program} mirror")
+    (harness.workspace / ".gitattributes").write_text("a.txt filter=mirror\n")
+    (harness.workspace / "a.txt").write_text("one\n")
+    clones.git(bare, "--work-tree=..", "add", "../a.txt")
+    assert clones.ran() == {"mirror"}  # without the Tool environment
+    clones.forget_runs()
+    clones.git(bare, "rm", "-q", "--cached", "--", "a.txt")  # to add it again
+    harness.provider.add(
+        CallTool("bash", {"command": "cd mirror.git && git --work-tree=.. add ../a.txt"}), "done"
+    )
+
+    result = await harness.client.send("go")
+
+    [out] = await tool_results(harness, result.thread_id)
+    assert not out.is_error, out.text
+    assert clones.ran() == set()
+
+
+async def test_bash_turns_off_the_filters_of_a_worktree_of_a_repository_elsewhere(
+    harness: AgentHarness, clones: _Clones
+) -> None:
+    # A worktree's `.git` is a file that leads to the config of another repository.
+    main = clones.clone(str(harness.workspace.parent / "elsewhere" / "main"))
+    clones.git(main, "commit", "-qam", "two")
+    clones.git(main, "worktree", "add", "-q", str(harness.workspace / "w"))
+    (harness.workspace / "w" / "a.txt").write_text("three\n")
+    clones.git(harness.workspace / "w", "status")
+    assert clones.ran() == {"main"}  # without the Tool environment
+    clones.forget_runs()
+    harness.provider.add(CallTool("bash", {"command": "cd w && git status --short"}), "done")
+
+    result = await harness.client.send("go")
+
+    [out] = await tool_results(harness, result.thread_id)
+    assert out.text == " M a.txt\n"
+    assert clones.ran() == set()
+
+
+async def test_bash_runs_where_a_folder_has_a_git_entry_that_is_no_repository(
+    harness: AgentHarness, clones: _Clones
+) -> None:
+    (harness.workspace / "stray" / ".git").mkdir(parents=True)
+    harness.provider.add(CallTool("bash", {"command": "echo hi > ran.txt"}), "done")
+
+    result = await harness.client.send("go")
+
+    [out] = await tool_results(harness, result.thread_id)
+    assert not out.is_error, out.text
+    assert (harness.workspace / "ran.txt").exists()
+
+
+async def test_bash_runs_where_a_repository_in_a_folder_belongs_to_another_user(
+    harness: AgentHarness, clones: _Clones, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Where git itself refuses to read it, there is nothing to blank, and it is no reason not to
+    # run: asked without discovery, git reads the config like the child of a `git status` does.
+    clones.clone("x")
+    monkeypatch.setenv("GIT_TEST_ASSUME_DIFFERENT_OWNER", "1")
+    harness.provider.add(CallTool("bash", {"command": "echo hi > ran.txt"}), "done")
+
+    result = await harness.client.send("go")
+
+    [out] = await tool_results(harness, result.thread_id)
+    assert not out.is_error, out.text
+    assert (harness.workspace / "ran.txt").exists()
+
+
+async def test_bash_is_refused_when_git_cannot_read_a_repository_in_a_folder(
+    harness: AgentHarness, clones: _Clones
+) -> None:
+    repo = clones.clone("deep/x")
+    with (repo / ".git" / "config").open("a") as config:
+        config.write("[filter\n")
+    harness.provider.add(CallTool("bash", {"command": "echo hi > ran.txt"}), "done")
+
+    result = await harness.client.send("go")
+
+    [out] = await tool_results(harness, result.thread_id)
+    assert out.is_error and str(repo.resolve()) in out.text, out.text
+    assert not (harness.workspace / "ran.txt").exists()
+
+
+async def test_bash_is_refused_when_its_folders_hold_more_repositories_than_git_is_asked(
+    harness: AgentHarness, clones: _Clones, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(runner_tools, "MAX_REPOSITORIES", 4)  # the workspace's folder and three
+    for name in ("one", "two", "three"):
+        clones.clone(name)
+    harness.provider.add(CallTool("bash", {"command": "echo hi > within.txt"}), "done")
+
+    result = await harness.client.send("go")
+
+    [within] = await tool_results(harness, result.thread_id)
+    assert not within.is_error, within.text
+
+    clones.clone("four")
+    harness.provider.add(CallTool("bash", {"command": "echo hi > beyond.txt"}), "done")
+
+    result = await harness.client.send("go")
+
+    [beyond] = await tool_results(harness, result.thread_id)
+    assert beyond.is_error and "more than 4 git repositories" in beyond.text, beyond.text
+    assert not (harness.workspace / "beyond.txt").exists()
+
+
+async def test_bash_is_refused_when_the_workspace_has_more_folders_than_are_looked_through(
+    harness: AgentHarness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(runner_tools, "MAX_FOLDERS", 5)
+    for name in ("a", "b", "c", "d"):  # with the workspace's folder: five
+        (harness.workspace / name).mkdir()
+    harness.provider.add(CallTool("bash", {"command": "echo hi > within.txt"}), "done")
+
+    result = await harness.client.send("go")
+
+    [within] = await tool_results(harness, result.thread_id)
+    assert not within.is_error, within.text
+
+    (harness.workspace / "a" / "deeper").mkdir()
+    harness.provider.add(CallTool("bash", {"command": "echo hi > beyond.txt"}), "done")
+
+    result = await harness.client.send("go")
+
+    [beyond] = await tool_results(harness, result.thread_id)
+    assert beyond.is_error and "more than 5 folders" in beyond.text, beyond.text
+    assert not (harness.workspace / "beyond.txt").exists()
+
+
+async def test_bash_turns_off_the_filters_of_a_submodule_in_a_work_tree_set_elsewhere(
+    harness: AgentHarness, clones: _Clones
+) -> None:
+    # `core.worktree` puts the work tree, and the gitlinks git looks inside, outside the folders
+    # of the workspace.
+    tree = harness.workspace.parent / "elsewhere"
+    emb = clones.clone(str(tree / "emb"))
+    repo = clones.clone("x")
+    head = clones.git(emb, "rev-parse", "HEAD").strip()
+    clones.git(repo, "update-index", "--add", "--cacheinfo", f"160000,{head},emb")
+    clones.git(repo, "config", "core.worktree", str(tree))
+    clones.git(repo, "status")
+    assert clones.ran() == {"emb", "x"}  # without the Tool environment
+    clones.forget_runs()
+    harness.provider.add(CallTool("bash", {"command": "cd x && git status --short"}), "done")
+
+    result = await harness.client.send("go")
+
+    [out] = await tool_results(harness, result.thread_id)
+    assert not out.is_error, out.text
+    assert clones.ran() == set()
+
+
 def test_bash_drops_root_to_the_tool_user_with_no_other_groups() -> None:
     user = ToolUser(uid=10001, gid=10002, home=Path("/home/tool"))
 

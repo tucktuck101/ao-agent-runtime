@@ -14,9 +14,11 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import enum
 import os
 import signal
 import tempfile
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import IO, Any
@@ -55,30 +57,49 @@ _GIT_SETTINGS_OFF = {
 # `git status` and `git diff` for every changed file its attributes give that filter. The names
 # are the repository's, so git is asked for them before each command and they are set to
 # nothing, which git reads as "no filter" (`.required` too, or git stops with "filter failed";
-# ADR 0008). The settings are the environment's, so they also reach a submodule's `git status`,
-# which hashes its files through the filters of its own config: the names of every repository
-# git can reach from the workspace are collected, not only the first one's. A command is not
-# run when git cannot be asked: it does not answer in `GIT_QUERY_SECONDS`, it fails in a
-# repository it would look inside, or the workspace reaches more than `MAX_REPOSITORIES`.
-_FILTER_SETTINGS = r"^filter\..+\.(clean|smudge|process|required)$"
-GIT_QUERY_SECONDS = 10.0  # for all the queries of one command together
+# ADR 0008). The settings are the environment's, so they reach every repository a command's git
+# reads, and the names of every one the command could reach from the workspace are collected, not
+# only the first one's: the repository git finds from the workspace, a repository in a folder
+# below it (`cd x && git status`), and the submodules of each, whose `git status` hashes their
+# files through the filters of their own config. A command is not run when git cannot be asked:
+# it does not answer in `GIT_QUERY_SECONDS`, it fails in a repository it would look inside, or
+# the workspace has more than `MAX_FOLDERS` folders to look through or reaches more than
+# `MAX_REPOSITORIES` repositories.
+_FILTER_KEY = r"filter\..+\.(clean|smudge|process|required)"
+# `core.worktree` too: where it is set, the repository's work tree, and the gitlinks in it, can
+# be anywhere (`_RepositoryWalk`).
+_QUERIED = rf"^({_FILTER_KEY}|core\.worktree)$"
+_NOT_A_REPOSITORY = ("not a git repository", "invalid gitfile format", "no path in gitfile")
+GIT_QUERY_SECONDS = 10.0  # for the queries of one command and the look through the folders
 MAX_REPOSITORIES = 64
+MAX_FOLDERS = 20_000
 _GITLINK = b"160000 "
 _QUERIES_AT_ONCE = 16
+
+
+class _Place(enum.Enum):
+    """How a folder came to be read."""
+
+    DISCOVERED = enum.auto()  # git finds the repository from it (the workspace, or a link)
+    FOUND = enum.auto()  # it has a `.git` entry, or is a bare repository, among the folders
+    GITLINK = enum.auto()  # an index has a gitlink for it, and git looks inside it
 
 
 async def _reachable_filters_off(
     root: str, tool_user: ToolUser, env: dict[str, str]
 ) -> dict[str, str]:
-    """The `_FILTER_SETTINGS` settings in the repositories git would read from `root` (the
+    """The `_FILTER_KEY` settings in the repositories git would read from `root` (the
     workspace; see `_RepositoryWalk`), each set to nothing. `ToolError` if git cannot be asked."""
     walk = _RepositoryWalk(tool_user, env)
     try:
         async with asyncio.timeout(GIT_QUERY_SECONDS):
-            reason = await walk.run(root)
+            reason = await walk.run(root, time.monotonic() + GIT_QUERY_SECONDS)
     except TimeoutError:
-        where = ", ".join(sorted(walk.waiting))
-        reason = f"git did not answer within {GIT_QUERY_SECONDS:g}s in {where}"
+        if walk.waiting:
+            where = ", ".join(sorted(walk.waiting))
+            reason = f"git did not answer within {GIT_QUERY_SECONDS:g}s in {where}"
+        else:
+            reason = f"listing the folders of {root} took more than {GIT_QUERY_SECONDS:g}s"
     if reason:
         raise ToolError(
             f"not run: {reason}. Before each command the Tool asks git which content filters "
@@ -100,12 +121,20 @@ class _Refusal(Exception):
 
 
 class _RepositoryWalk:
-    """Asks git, in the repository it finds from a folder and in every repository below it that
-    `git status` there would look inside, for the names of the content filters. Those are the
-    checked-out gitlinks of each index: a submodule, a nested one, or an embedded repository
-    with no `.gitmodules` entry. Git starts the check in a gitlink's folder with `GIT_DIR=.git`,
-    which skips the ownership check and follows a link out of the repository, so the queries
-    for a gitlink do the same, and ask in the folder as it is named, not as it resolves."""
+    """Asks git, in every repository a command's git could read from a folder, for the names of
+    the content filters. These are:
+
+    - the repository git finds from the folder, which may be above it;
+    - a repository in a folder below it (`cd x && git status`): a folder with a `.git` entry (a
+      clone, a worktree, an embedded repository whether or not it is in an index) or a bare
+      repository, found by looking through the folders, and a link to a folder outside the
+      workspace, where git finds whatever repository is there;
+    - the checked-out gitlinks of each index: a submodule, a nested one, or an embedded
+      repository with no `.gitmodules` entry.
+
+    Git starts the check in a gitlink's folder with `GIT_DIR=.git`, which skips the ownership
+    check and follows a link out of the repository, so the queries in a folder with a `.git`
+    entry do the same, and ask in the folder as it is named, not as it resolves."""
 
     def __init__(self, tool_user: ToolUser, env: dict[str, str]) -> None:
         self._tool_user = tool_user
@@ -116,51 +145,82 @@ class _RepositoryWalk:
         self.names: list[str] = []
         self.waiting: set[str] = set()  # folders a git is still running in, after a timeout
 
-    async def run(self, root: str) -> str | None:
-        """Collect the names; the reason it had to stop, or None."""
+    async def run(self, root: str, deadline: float) -> str | None:
+        """Collect the names; the reason it had to stop, or None. `deadline` (a monotonic time)
+        ends the look through the folders, which no cancellation reaches."""
         reason = None
         try:
             async with asyncio.TaskGroup() as group:
-                group.create_task(self._visit(group, root, nested=False))
+                group.create_task(self._visit(group, root, _Place.DISCOVERED, git_dir=None))
+                group.create_task(self._visit_below(group, root, deadline))
         except* _Refusal as refusals:
             reason = str(refusals.exceptions[0])
         return reason
 
-    async def _visit(self, group: asyncio.TaskGroup, folder: str, *, nested: bool) -> None:
+    async def _visit_below(self, group: asyncio.TaskGroup, root: str, deadline: float) -> None:
+        for folder, git_dir in await asyncio.to_thread(_repositories_below, root, deadline):
+            place = _Place.FOUND if git_dir else _Place.DISCOVERED
+            group.create_task(self._visit(group, folder, place, git_dir=git_dir))
+
+    async def _visit(
+        self, group: asyncio.TaskGroup, folder: str, place: _Place, *, git_dir: str | None
+    ) -> None:
+        """Read the repository in `folder`: `git_dir` is None where git finds it, else the
+        `GIT_DIR` its child would be given. Its gitlinks are read too, unless it was found among
+        the folders looked through and its work tree is `folder`: they were found there as well."""
         real = await asyncio.to_thread(os.path.realpath, folder)
         if real in self._seen:
             return
         if len(self._seen) == MAX_REPOSITORIES:
             raise _Refusal(
                 f"more than {MAX_REPOSITORIES} git repositories are reachable from the workspace "
-                "(submodules, nested and embedded repositories)"
+                "(in its folders, submodules, nested and embedded repositories)"
             )
         self._seen.add(real)
-        config = group.create_task(
-            self._ask(
-                folder, nested, "config", "--null", "--name-only", "--get-regexp", _FILTER_SETTINGS
-            )
+        config = await self._ask(
+            folder, git_dir, "config", "--null", "--name-only", "--get-regexp", _QUERIED
         )
-        index = group.create_task(
-            self._ask(folder, nested, "ls-files", "--stage", "-z", "--", ":/")
-        )
-        config_answer, index_answer = await config, await index
-        if config_answer is None or index_answer is None:  # git is not installed
+        if config is None or self._nothing_to_read(config, (0, 1), place, folder):  # 1: no key
             return
-        if index_answer.code != 0:
-            if not nested and "not a git repository" in index_answer.error:
-                return  # nothing for git to read here
-            raise _Refusal(f"git failed in {folder}: {index_answer.error}")
-        if config_answer.code not in (0, 1):  # 1: no such setting
-            raise _Refusal(f"git failed in {folder}: {config_answer.error}")
-        self.names.extend(os.fsdecode(name) for name in config_answer.out.split(b"\0") if name)
-        for gitlink in await asyncio.to_thread(_checked_out_gitlinks, folder, index_answer.out):
-            group.create_task(self._visit(group, gitlink, nested=True))
+        keys = [key for key in config.out.split(b"\0") if key]
+        self.names.extend(os.fsdecode(key) for key in keys if key.startswith(b"filter."))
+        tree = folder
+        index_options: tuple[str, ...] = ()
+        worktree = b"core.worktree" in keys
+        if worktree:
+            # The index names its files from the work tree, which this setting can put anywhere.
+            top = await self._ask(folder, git_dir, "rev-parse", "--show-toplevel")
+            if top is None or self._nothing_to_read(top, (0,), place, folder):
+                return
+            tree, index_options = os.fsdecode(top.out).removesuffix("\n"), ("--full-name",)
+        if place is _Place.FOUND and (
+            not worktree or await asyncio.to_thread(os.path.realpath, tree) == real
+        ):
+            return
+        index = await self._ask(
+            folder, git_dir, "ls-files", "--stage", "-z", *index_options, "--", ":/"
+        )
+        if index is None or self._nothing_to_read(index, (0,), place, folder):
+            return
+        for gitlink in await asyncio.to_thread(_checked_out_gitlinks, tree, index.out):
+            group.create_task(self._visit(group, gitlink, _Place.GITLINK, git_dir=".git"))
 
-    async def _ask(self, folder: str, nested: bool, *args: str) -> _Answer | None:
+    @staticmethod
+    def _nothing_to_read(
+        answer: _Answer, fine: tuple[int, ...], place: _Place, folder: str
+    ) -> bool:
+        """Whether `answer` says there is no repository to read in `folder`; `_Refusal` if git
+        failed in another way, or in a gitlink, which git looks inside whatever it holds."""
+        if answer.code in fine:
+            return False
+        if place is not _Place.GITLINK and any(text in answer.error for text in _NOT_A_REPOSITORY):
+            return True
+        raise _Refusal(f"git failed in {folder}: {answer.error}")
+
+    async def _ask(self, folder: str, git_dir: str | None, *args: str) -> _Answer | None:
         """Run `git args` in `folder`, killed if this is cancelled; None if git cannot be
         started because it is not installed."""
-        env = {**self._env, "GIT_DIR": ".git"} if nested else self._env
+        env = {**self._env, "GIT_DIR": git_dir} if git_dir else self._env
         async with self._slots:
             try:
                 proc = await asyncio.create_subprocess_exec(
@@ -188,6 +248,54 @@ class _RepositoryWalk:
             self.waiting.discard(folder)
             error = (err.decode(errors="replace").splitlines() or [""])[0]
             return _Answer(await proc.wait(), out, error)
+
+
+def _repositories_below(root: str, deadline: float) -> list[tuple[str, str | None]]:
+    """The folders below `root` where git reads a repository when started there: each with a
+    `.git` entry (file or folder; `GIT_DIR` is `.git`), each that is a bare repository (`HEAD`,
+    `objects` and `refs`; `GIT_DIR` is `.`), and each link to a folder outside `root` (None: git
+    finds the repository, if any). `.git` and a bare repository are not looked into, and no link
+    is followed, so the look cannot leave `root` or loop; at most `MAX_FOLDERS` are looked
+    through, and not after `deadline`."""
+    found: list[tuple[str, str | None]] = []
+    inside = root.rstrip(os.sep) + os.sep
+    pending = [root]
+    looked = 0
+    while pending:
+        folder = pending.pop()
+        looked += 1
+        if looked > MAX_FOLDERS:
+            raise _Refusal(f"{root} has more than {MAX_FOLDERS} folders to look through")
+        if time.monotonic() > deadline:
+            raise _Refusal(f"listing the folders of {root} took too long")
+        has_git, bare_parts, subfolders = False, 0, []
+        try:
+            with os.scandir(folder) as entries:
+                for entry in entries:
+                    if entry.name == ".git":
+                        has_git = True
+                    elif entry.is_dir(follow_symlinks=False):
+                        subfolders.append(entry.path)
+                        bare_parts += entry.name in ("objects", "refs")
+                    elif entry.is_symlink():
+                        if entry.is_dir() and not (
+                            os.path.realpath(entry.path) + os.sep
+                        ).startswith(inside):
+                            found.append((entry.path, None))
+                    elif entry.name == "HEAD":
+                        bare_parts += 1
+        except OSError:
+            continue  # one the Tool user cannot list either (the Agent can list at least as much)
+        if folder == root:
+            pending.extend(subfolders)
+        elif has_git:
+            found.append((folder, ".git"))
+            pending.extend(subfolders)
+        elif bare_parts == 3:
+            found.append((folder, "."))
+        else:
+            pending.extend(subfolders)
+    return found
 
 
 def _checked_out_gitlinks(folder: str, index: bytes) -> list[str]:

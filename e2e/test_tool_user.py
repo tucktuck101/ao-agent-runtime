@@ -276,9 +276,10 @@ async def test_what_a_command_leaves_behind_does_not_survive_a_restart(stack: St
 # when a command starts. Issue #22: the same for a submodule, whose own config names a filter, an
 # fsmonitor and diff programs, and for `diff.submodule=diff`, which makes `git diff` run `git diff`
 # inside it; and for a filter named with a byte that is not UTF-8, which `git config --get-regexp`
-# does not list in the image's UTF-8 locale.
+# does not list in the image's UTF-8 locale. Issue #23: the same for a repository in a folder of
+# the workspace, which the workspace's own repository was never told of (`cd x && git status`).
 SETUP = """\
-cd /workspace && rm -rf .git .gitmodules sub /tmp/sub-origin
+cd /workspace && rm -rf .git .gitmodules sub x /tmp/sub-origin
 rm -rf hooks ran.sh ran.log a.txt u.txt .gitattributes
 git init -q /tmp/sub-origin
 (cd /tmp/sub-origin && git config user.name t && git config user.email t@example.com \\
@@ -305,11 +306,17 @@ git -C sub config core.fsmonitor '/workspace/ran.sh subfsmonitor'
 git -C sub config diff.d.textconv '/workspace/ran.sh subtextconv'
 git -C sub config diff.external '/workspace/ran.sh subexternal'
 echo two > sub/b.txt
+git init -q x
+(cd x && git config user.name t && git config user.email t@example.com \\
+    && echo one > a.txt && printf 'a.txt filter=z\\n' > .gitattributes \\
+    && git add . && git commit -qm x && git config filter.z.clean '/workspace/ran.sh subfolder' \\
+    && echo two > a.txt)
 echo setup=ok
 """
 USE = """\
 git status --short --untracked-files=no > /dev/null && echo status=ok
 git diff --stat > /dev/null && echo diff=ok
+(cd x && git status --short > /dev/null) && echo subfolder=ok
 git diff --no-ext-diff --no-textconv | grep -q 'Subproject commit' && echo submodule-diff=ok
 git log -1 --format=%GS > /dev/null && echo signature=ok
 git commit -qam two && echo commit=ok
@@ -342,7 +349,7 @@ async def test_a_repository_cannot_make_git_run_programs_for_a_command(stack: St
     found = outcomes(stack.cli("send", "use git", stdin="y\ny\n").stdout)
 
     assert found["status"] == found["diff"] == found["signature"] == found["commit"] == "ok"
-    assert found["submodule-diff"] == "ok"
+    assert found["submodule-diff"] == found["subfolder"] == "ok"
     assert found["fsmonitor"] == "false"
     assert found["hooks"] == "/dev/null"
     assert found["pager"] == "cat"
@@ -353,7 +360,10 @@ async def test_a_repository_cannot_make_git_run_programs_for_a_command(stack: St
     # without the Agent's settings (a plain `exec`), the same repository does run them; the files
     # are rewritten first, to the same size so that git has to hash them: it does not look at a
     # file whose stat data `git commit -a` has just recorded, unless both fall in the same second
-    plain = "cd /workspace && echo TWO > a.txt && echo TWO > u.txt && git status"
+    plain = (
+        "cd /workspace && echo TWO > a.txt && echo TWO > u.txt && git status"
+        " && cd x && echo TWO > a.txt && git status"
+    )
     stack.compose("exec", "-T", "--user", "tool", "agent", "sh", "-c", plain)
     ran = set((stack.workspace / "ran.log").read_text().split())
-    assert {"fsmonitor", "filter", "nonutf8", "subfilter", "subfsmonitor"} <= ran
+    assert {"fsmonitor", "filter", "nonutf8", "subfilter", "subfsmonitor", "subfolder"} <= ran

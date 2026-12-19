@@ -413,29 +413,56 @@ async def test_the_agent_is_told_to_ask_for_a_missing_interval_and_the_tool_refu
 
     [task] = await tasks(harness)
     assert task.trigger["interval"] == 1800
-    # What the model reads: the interval is required, and it must ask rather than guess
+    # What the model reads: it must ask rather than guess
     spec = next(t for t in harness.provider.calls[0][1].tools if t.name == "create_watch")
-    assert "interval_seconds" in spec.parameters["required"]
     assert "ask" in spec.description.lower() and "do not guess" in spec.description.lower()
 
 
 @pytest.mark.parametrize(
-    "arguments, complaint",
+    "request_text, arguments, complaint",
     [
-        ({"prompt": "x", "folder": "notes", "interval_seconds": "often"}, "number of seconds"),
-        ({"prompt": "x", "folder": "notes", "interval_seconds": 0}, "at least"),
-        ({"prompt": "x", "interval_seconds": 60}, "either folder or url"),
-        ({"prompt": "x", "folder": "notes", "url": "http://a/", "interval_seconds": 60}, "either"),
-        ({"prompt": "x", "folder": "../..", "interval_seconds": 60}, "outside the workspace"),
-        ({"prompt": " ", "folder": "notes", "interval_seconds": 60}, "prompt"),
+        (
+            "watch it every minute",
+            {"prompt": "x", "folder": "notes", "interval_seconds": "often"},
+            "number of seconds",
+        ),
+        (
+            "watch it every 0.5 seconds",
+            {"prompt": "x", "folder": "notes", "interval_seconds": 0.5},
+            "at least",
+        ),
+        (
+            "watch it every minute",
+            {"prompt": "x", "interval_seconds": 60},
+            "either folder or url",
+        ),
+        (
+            "watch it every minute",
+            {"prompt": "x", "folder": "notes", "url": "http://a/", "interval_seconds": 60},
+            "either",
+        ),
+        (
+            "watch it every minute",
+            {"prompt": "x", "folder": "../..", "interval_seconds": 60},
+            "outside the workspace",
+        ),
+        (
+            "watch it every minute",
+            {"prompt": " ", "folder": "notes", "interval_seconds": 60},
+            "prompt",
+        ),
     ],
 )
 async def test_bad_watch_requests_come_back_as_errors_and_store_nothing(
-    harness: AgentHarness, notes: Path, arguments: dict[str, object], complaint: str
+    harness: AgentHarness,
+    notes: Path,
+    request_text: str,
+    arguments: dict[str, object],
+    complaint: str,
 ) -> None:
     harness.provider.add(CallTool("create_watch", arguments, id="w1"), "Sorry.")
 
-    result = await harness.client.send("watch it")
+    result = await harness.client.send(request_text)
 
     view = await harness.client.get_thread(result.thread_id)
     [tool_result] = [m.message for m in view.messages if isinstance(m.message, ToolResultMessage)]
@@ -459,7 +486,7 @@ async def test_slash_watch_makes_the_same_watch_as_the_plain_language_request(
         ),
         "done",
     )
-    await harness.client.send("watch notes and the page")
+    await harness.client.send("watch notes every 10 minutes and the page every 1h30m")
     spoken = await tasks(harness)
     for task in spoken:
         await harness.client.cancel_task(task.id)

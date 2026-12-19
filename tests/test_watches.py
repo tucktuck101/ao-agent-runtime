@@ -19,8 +19,7 @@ from pukumahi.data.storage import Task
 from pukumahi.harness.events import MESSAGE_OUT, TASK_FIRED
 from pukumahi.harness.messages import ToolResultMessage, UserMessage
 from pukumahi.harness.providers.fake import CallTool
-from pukumahi.harness.tools import Block, Decision
-from tests.support import AgentHarness, eventually, take
+from tests.support import AgentHarness, eventually, send_approving, take
 
 EVERY_5_MIN = 300
 
@@ -356,13 +355,6 @@ async def test_only_http_urls_can_be_watched(harness: AgentHarness, url: str) ->
 async def test_the_agent_creates_a_watch_from_a_plain_language_request(
     harness: AgentHarness, notes: Path
 ) -> None:
-    gate_asked: list[str] = []
-
-    async def gate(*args: object) -> Decision:
-        gate_asked.append("asked")
-        return Block("no")
-
-    harness.agent.gate = gate
     harness.provider.add(
         CallTool(
             "create_watch",
@@ -372,10 +364,11 @@ async def test_the_agent_creates_a_watch_from_a_plain_language_request(
         "Watching notes/ every 10 minutes.",
     )
 
-    result = await harness.client.send("watch notes every 10 minutes and summarise what changed")
+    result = await send_approving(
+        harness, "watch notes every 10 minutes and summarise what changed"
+    )
 
     assert result.error is None
-    assert gate_asked == []  # Task Tools are not gated: the Agent creates it and says so
     [task] = await tasks(harness)
     assert (task.kind, task.prompt) == ("watch", "summarise what changed")
     assert task.trigger == {"folder": "notes", "interval": 600, "tz": "Pacific/Auckland"}
@@ -409,7 +402,7 @@ async def test_the_agent_is_told_to_ask_for_a_missing_interval_and_the_tool_refu
     [refused] = [m.message for m in view.messages if isinstance(m.message, ToolResultMessage)]
     assert refused.is_error and "Ask them" in refused.text
 
-    await harness.client.send("every 30 minutes", asked.thread_id)
+    await send_approving(harness, "every 30 minutes", asked.thread_id)
 
     [task] = await tasks(harness)
     assert task.trigger["interval"] == 1800
@@ -419,50 +412,22 @@ async def test_the_agent_is_told_to_ask_for_a_missing_interval_and_the_tool_refu
 
 
 @pytest.mark.parametrize(
-    "request_text, arguments, complaint",
+    "arguments, complaint",
     [
-        (
-            "watch it every minute",
-            {"prompt": "x", "folder": "notes", "interval_seconds": "often"},
-            "number of seconds",
-        ),
-        (
-            "watch it every 0.5 seconds",
-            {"prompt": "x", "folder": "notes", "interval_seconds": 0.5},
-            "at least",
-        ),
-        (
-            "watch it every minute",
-            {"prompt": "x", "interval_seconds": 60},
-            "either folder or url",
-        ),
-        (
-            "watch it every minute",
-            {"prompt": "x", "folder": "notes", "url": "http://a/", "interval_seconds": 60},
-            "either",
-        ),
-        (
-            "watch it every minute",
-            {"prompt": "x", "folder": "../..", "interval_seconds": 60},
-            "outside the workspace",
-        ),
-        (
-            "watch it every minute",
-            {"prompt": " ", "folder": "notes", "interval_seconds": 60},
-            "prompt",
-        ),
+        ({"prompt": "x", "folder": "notes", "interval_seconds": "often"}, "number of seconds"),
+        ({"prompt": "x", "folder": "notes", "interval_seconds": 0}, "at least"),
+        ({"prompt": "x", "interval_seconds": 60}, "either folder or url"),
+        ({"prompt": "x", "folder": "notes", "url": "http://a/", "interval_seconds": 60}, "either"),
+        ({"prompt": "x", "folder": "../..", "interval_seconds": 60}, "outside the workspace"),
+        ({"prompt": " ", "folder": "notes", "interval_seconds": 60}, "prompt"),
     ],
 )
 async def test_bad_watch_requests_come_back_as_errors_and_store_nothing(
-    harness: AgentHarness,
-    notes: Path,
-    request_text: str,
-    arguments: dict[str, object],
-    complaint: str,
+    harness: AgentHarness, notes: Path, arguments: dict[str, object], complaint: str
 ) -> None:
     harness.provider.add(CallTool("create_watch", arguments, id="w1"), "Sorry.")
 
-    result = await harness.client.send(request_text)
+    result = await harness.client.send("watch it")
 
     view = await harness.client.get_thread(result.thread_id)
     [tool_result] = [m.message for m in view.messages if isinstance(m.message, ToolResultMessage)]
@@ -486,7 +451,7 @@ async def test_slash_watch_makes_the_same_watch_as_the_plain_language_request(
         ),
         "done",
     )
-    await harness.client.send("watch notes every 10 minutes and the page every 1h30m")
+    await send_approving(harness, "watch notes and the page")
     spoken = await tasks(harness)
     for task in spoken:
         await harness.client.cancel_task(task.id)

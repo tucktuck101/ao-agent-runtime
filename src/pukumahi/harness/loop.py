@@ -84,7 +84,9 @@ async def run_agent_loop(
     while True:
         for call in calls:
             tool = tools.get(call.name)
-            decision = await gate(call, tool) if tool is not None and tool.gated else None
+            decision = None
+            if tool is not None and (tool.gated or tool.confirm is not None):
+                decision = await gate(call, tool)
             if isinstance(decision, Park):
                 raise RunParked(decision.approval_id)
             await observer.tool_started(call)

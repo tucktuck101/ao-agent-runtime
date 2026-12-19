@@ -48,8 +48,10 @@ async def test_the_model_is_told_never_to_choose_a_watch_interval(harness: Agent
     context = await sent_context(harness)
 
     assert "do not pick one" in context.system_prompt
+    assert "asked to confirm the interval" in context.system_prompt
     description = tool(context, "create_watch").description
     assert "do NOT guess" in description and "Ask them how often" in description
+    assert "confirm the interval" in description
     assert "interval_seconds" not in tool(context, "create_watch").parameters["required"]
 
 

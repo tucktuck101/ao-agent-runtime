@@ -22,7 +22,7 @@ import yaml
 
 from pukumahi import cli
 from pukumahi.api import ApiServer
-from pukumahi.client import AgentClient
+from pukumahi.client import AgentClient, ReplyResult
 from pukumahi.data.sqlite import SqliteStorage
 from pukumahi.data.storage import WorkItem
 from pukumahi.harness.agent import Agent
@@ -175,6 +175,26 @@ class AgentHarness:
 
         code = await asyncio.to_thread(run)
         return CliResult(code, out.getvalue(), err.getvalue())
+
+
+async def send_approving(
+    harness: AgentHarness, text: str, thread_id: str | None = None
+) -> ReplyResult:
+    """Send `text` as a person who approves, once, every Approval the Run asks for."""
+
+    async def say_yes() -> None:
+        while True:
+            for approval in await harness.client.list_approvals():
+                await harness.client.answer_approval(approval.id, "once")
+            await asyncio.sleep(0.01)
+
+    approver = asyncio.ensure_future(say_yes())
+    try:
+        return await harness.client.send(text, thread_id)
+    finally:
+        approver.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await approver
 
 
 async def take(

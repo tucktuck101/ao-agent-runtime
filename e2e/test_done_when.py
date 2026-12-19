@@ -394,8 +394,13 @@ async def test_6_a_timer_and_a_folder_watch_each_produce_a_run_thread(stack: Sta
         timer_view = await client.get_thread(timer_thread.thread.id)
         assert timer_view.messages[0].message == UserMessage("Drink some water")
 
-        watch = await client.send("watch the dropbox folder every 2 seconds")
-        assert watch.error is None
+        async with client.send_and_stream("watch the dropbox folder every 2 seconds") as reply:
+            # the model's interval is the person's to confirm: nothing is polled until then
+            approval = await eventually(lambda: new_approval(client, set()), what="the Approval")
+            assert approval.subject["summary"] == "Watch folder dropbox every 2s"
+            assert await client.list_tasks() == []
+            await client.answer_approval(approval.id, "once")
+            assert (await reply.result()).error is None
         await asyncio.sleep(5)  # past the first check, which only records the folder
         assert await inbox_thread(client, "A file arrived") is None  # nothing changed, no Run
         (stack.workspace / "dropbox" / "report.txt").write_text("quarterly numbers")

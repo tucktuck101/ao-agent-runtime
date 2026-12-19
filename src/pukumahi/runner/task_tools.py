@@ -1,18 +1,17 @@
 """The Task Tools: create a Schedule, a Timer or a Watch, list Tasks, cancel a Task.
 
-Not gated by Permissions (the Agent creates Tasks without asking). Each result says exactly
-what was stored so the Agent can report it: the cron expression, the time zone and the next
-firing times in local time.
+Not gated by Permissions (the Agent creates Tasks without asking), except that `create_watch`
+asks the person to confirm the interval first (`Tool.confirm`): a model can make one up. Each
+result says exactly what was stored so the Agent can report it: the cron expression, the time
+zone and the next firing times in local time.
 """
 
 from __future__ import annotations
 
-import math
-from collections.abc import Awaitable, Callable, Collection
-from typing import Any
+from collections.abc import Awaitable
+from typing import Any, NamedTuple
 
 from pukumahi.data.storage import RunOptions, Task, TaskNotActive, TaskNotFound
-from pukumahi.harness.durations import format_duration
 from pukumahi.harness.provider import ToolSpec
 from pukumahi.harness.scheduler import Scheduler
 from pukumahi.harness.tasks import format_task, format_task_list, format_time, task_zone
@@ -54,41 +53,15 @@ def _run_options(args: dict[str, Any]) -> RunOptions:
     return RunOptions(**flags)
 
 
-def _interval_the_person_gave(interval: object, stated: Collection[float]) -> float:
-    """`interval` (seconds, as the model gave it) if it is one of the `stated` intervals, the
-    person's own; otherwise raise a `ToolError` that tells the model to ask, or what they said."""
-    if not stated:
-        raise ToolError(
-            "The person has not said how often to check, so no Watch was created. Do not choose "
-            "an interval yourself, not even a default or one that seems sensible. Ask them how "
-            "often to check (for example 'every 10 minutes' or 'hourly') and wait for their "
-            "reply; create the Watch once they have given an interval."
-        )
-    if interval is not None and (
-        isinstance(interval, bool) or not isinstance(interval, int | float)
-    ):
-        raise ToolError("interval_seconds must be a number of seconds (5 minutes is 300)")
-    if interval is not None:
-        for seconds in stated:
-            if math.isclose(interval, seconds, abs_tol=1e-6):
-                return seconds
-    said = ", ".join(f"{format_duration(s)} ({s:g} seconds)" for s in sorted(stated))
-    if len(stated) == 1:
-        advice = f"Call create_watch again with interval_seconds {next(iter(stated)):g}."
-    else:
-        advice = (
-            "Call create_watch again with the one they meant, or ask them which if it is not clear."
-        )
-    raise ToolError(
-        f"interval_seconds is not what the person said. They said to check every {said}. {advice}"
-    )
+class _WatchRequest(NamedTuple):
+    prompt: str
+    interval: float
+    folder: str | None
+    url: str | None
+    options: RunOptions
 
 
-def task_tools(
-    scheduler: Scheduler, stated_intervals: Callable[[], Collection[float]]
-) -> list[Tool]:
-    """`stated_intervals` gives the intervals the person said in the request being answered."""
-
+def task_tools(scheduler: Scheduler) -> list[Tool]:
     async def create_schedule(args: dict[str, Any]) -> ToolOutput:
         task = await _guard(
             scheduler.create_schedule(
@@ -112,16 +85,41 @@ def task_tools(
         )
         return ToolOutput(_created(scheduler, task))
 
-    async def create_watch(args: dict[str, Any]) -> ToolOutput:
-        interval = _interval_the_person_gave(args.get("interval_seconds"), stated_intervals())
-        folder, url = args.get("folder"), args.get("url")
+    def watch_request(args: dict[str, Any]) -> _WatchRequest:
+        interval, folder, url = args.get("interval_seconds"), args.get("folder"), args.get("url")
+        if interval is None:
+            raise ToolError(
+                "The person has not said how often to check, so no Watch was created. Do not "
+                "choose an interval yourself, not even a default or one that seems sensible. "
+                "Ask them how often to check and wait for their reply; then create the Watch."
+            )
+        if isinstance(interval, bool) or not isinstance(interval, int | float):
+            raise ToolError("interval_seconds must be a number of seconds (5 minutes is 300)")
         if (folder is not None and not isinstance(folder, str)) or (
             url is not None and not isinstance(url, str)
         ):
             raise ToolError("folder and url must be strings")
+        return _WatchRequest(_text(args, "prompt"), interval, folder, url, _run_options(args))
+
+    def confirm_watch(args: dict[str, Any]) -> str:
+        request = watch_request(args)
+        try:
+            trigger = scheduler.watch_trigger(
+                request.interval, folder=request.folder, url=request.url
+            )
+        except TaskError as exc:
+            raise ToolError(str(exc)) from exc
+        return f"Watch {TRIGGERS['watch'].describe(trigger)}"
+
+    async def create_watch(args: dict[str, Any]) -> ToolOutput:
+        request = watch_request(args)
         task = await _guard(
             scheduler.create_watch(
-                _text(args, "prompt"), interval, folder=folder, url=url, options=_run_options(args)
+                request.prompt,
+                request.interval,
+                folder=request.folder,
+                url=request.url,
+                options=request.options,
             )
         )
         return ToolOutput(_created(scheduler, task))
@@ -201,8 +199,10 @@ def task_tools(
                 "read the folder or URL yourself to start with. Give exactly one of `folder` and "
                 "`url`. How often to check is the person's to say, never yours: if their "
                 'request does not say ("every 10 minutes", "hourly"), do NOT guess, do not '
-                "pick a default and do not call this tool yet. Ask them how often first; the "
-                "tool refuses an interval they did not give. Once they have said, create it "
+                "pick a default and do not call this tool yet. Ask them how often first. The "
+                "person is always asked to confirm the interval before the Watch exists (the "
+                "call waits for their answer); if they deny it, nothing was created, so ask "
+                "what they want instead. Once they have said how often, call this tool "
                 "straight away without asking anything else, then tell the person what you "
                 "created. For a URL the whole "
                 "response is compared, so pages that embed the time change on every check.",
@@ -217,8 +217,8 @@ def task_tools(
                         ),
                         "interval_seconds": {
                             "type": "number",
-                            "description": "Seconds between checks, exactly as the person said "
-                            "it: 'every 5 minutes' is 300. Leave it out, and ask the person, if "
+                            "description": "Seconds between checks, as the person said it: "
+                            "'every 5 minutes' is 300. Leave it out, and ask the person, if "
                             "they did not say; never make one up.",
                         },
                         "folder": _string(
@@ -233,6 +233,7 @@ def task_tools(
             ),
             create_watch,
             gated=False,
+            confirm=confirm_watch,
         ),
         Tool(
             ToolSpec(

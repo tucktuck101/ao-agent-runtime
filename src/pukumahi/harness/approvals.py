@@ -1,9 +1,10 @@
 """Approvals: the person's say over a step of a Run before the Agent takes it.
 
 A Run asks by posting an Approval in its Thread and parking (a Tool call that no Permission
-allows; or, for a Task that asks first, the start of the Run). The Approval is shown inline to
-any CLI on the Thread and sent to the Inbox as a Message out. The person's answer queues the
-Run's resumption as Work in; the Run itself is the Agent's business (`Agent._handle`).
+allows, or one whose Tool asks the person every time (`Tool.confirm`); or, for a Task that asks
+first, the start of the Run). The Approval is shown inline to any CLI on the Thread and sent to
+the Inbox as a Message out. The person's answer queues the Run's resumption as Work in; the Run
+itself is the Agent's business (`Agent._handle`).
 """
 
 from __future__ import annotations
@@ -26,7 +27,7 @@ from pukumahi.harness.events import APPROVAL_REQUESTED, APPROVAL_RESOLVED, Event
 from pukumahi.harness.messages import AssistantMessage, TextBlock, ToolCall
 from pukumahi.harness.outbox import Outbox
 from pukumahi.harness.permissions import Allowed, Ask, Permissions, Refused, Rule
-from pukumahi.harness.tools import Allow, Block, Decision, Park, Tool
+from pukumahi.harness.tools import Allow, Block, Decision, Park, Tool, ToolError
 from pukumahi.harness.wire import approval_event
 
 # The Permission each "always" answer adds: the key in a tool Approval's subject holding its rule.
@@ -141,32 +142,59 @@ class Approvals:
     async def gate(self, item: WorkItem, call: ToolCall, tool: Tool) -> Decision:
         """Allow a call a Permission covers; otherwise park it on an Approval (asking once
         per call: after a restart or a resume the same Approval is found again)."""
-        asked = await self._storage.find_tool_approval(item.thread_id, item.message_id, call.id)
-        if asked is not None and not _is_about(asked, call):
-            asked = None  # the id is the model's to choose; an Approval covers its own call only
-        if asked is not None:
-            if asked.state == "pending":
-                return Park(asked.id)
-            if asked.state == "approved":
-                return Allow()
-            return Block(
-                f"Denied by the operator: {asked.subject['summary']}. The Run ended.",
-                end_run=True,
-            )
+        if (earlier := await self._earlier_answer(item, call)) is not None:
+            return earlier
         verdict = self._permissions.check(call)
         if isinstance(verdict, Allowed):
             return Allow()
         if isinstance(verdict, Refused):
             return Block(verdict.reason)
         assert isinstance(verdict, Ask)
+        always = verdict.always.to_dict() if verdict.always else None
+        pattern = verdict.always_pattern.to_dict() if verdict.always_pattern else None
+        return await self._ask(item, call, verdict.summary, always, pattern)
+
+    async def confirm(self, item: WorkItem, call: ToolCall, tool: Tool) -> Decision:
+        """For a Tool with `confirm`: park the call on an Approval whatever the Permissions say
+        (none can be given ahead of time, so "always allow" is not offered). Arguments that
+        could not run are not asked about: the model gets the error."""
+        assert tool.confirm is not None
+        if (earlier := await self._earlier_answer(item, call)) is not None:
+            return earlier
+        try:
+            summary = tool.confirm(call.arguments)
+        except ToolError as exc:
+            return Block(str(exc))
+        return await self._ask(item, call, summary, None, None)
+
+    async def _earlier_answer(self, item: WorkItem, call: ToolCall) -> Decision | None:
+        """What an Approval already asked for this call decides, if there is one."""
+        asked = await self._storage.find_tool_approval(item.thread_id, item.message_id, call.id)
+        if asked is None or not _is_about(asked, call):
+            return None  # the id is the model's to choose; an Approval covers its own call only
+        if asked.state == "pending":
+            return Park(asked.id)
+        if asked.state == "approved":
+            return Allow()
+        return Block(
+            f"Denied by the operator: {asked.subject['summary']}. The Run ended.",
+            end_run=True,
+        )
+
+    async def _ask(
+        self,
+        item: WorkItem,
+        call: ToolCall,
+        summary: str,
+        always_rule: dict[str, str] | None,
+        always_pattern_rule: dict[str, str] | None,
+    ) -> Park:
         subject = {
             "tool": call.name,
             "arguments": call.arguments,
-            "summary": verdict.summary,
-            "always_rule": verdict.always.to_dict() if verdict.always else None,
-            "always_pattern_rule": (
-                verdict.always_pattern.to_dict() if verdict.always_pattern else None
-            ),
+            "summary": summary,
+            "always_rule": always_rule,
+            "always_pattern_rule": always_pattern_rule,
         }
         approval = await self.post(item.thread_id, "tool", item.message_id, subject, call.id)
         return Park(approval.id)

@@ -215,6 +215,7 @@ class Lane:
 
 async def start_lane(stack: Stack) -> Lane:
     stack.write_script([{"user": "this will fail", "fail": "quota"}])
+    (stack.workspace / "notes").mkdir(exist_ok=True)
     client = stack.client()
     ids: Ids = {"failing": (await send_until_failed(client, "this will fail")).thread_id}
     for key in ("keep", "archive", "delete", "chatter"):
@@ -231,7 +232,7 @@ async def by_request(lane: Lane, case: Case) -> str:
     client = lane.client
     chatter = lane.ids["chatter"]
     sent = await client.send_message(case.request, chatter)
-    if case.name == "delete":  # deleting asks first when the model does it
+    if case.name in ("delete", "watch"):  # asks first when the model does it
         approval = await eventually(lambda: _first_approval(client), within=30)
         await client.answer_approval(approval.id, "once")
     await eventually(lambda: _replied_after(client, chatter, sent.message_id))

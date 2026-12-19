@@ -30,11 +30,17 @@ class ToolOutput:
 @dataclass(frozen=True)
 class Tool:
     """A Tool: its definition for the model, how to run it, and whether it goes through the
-    Permission gate. `execute` gets the model's arguments unvalidated (raise `ToolError`)."""
+    Permission gate. `execute` gets the model's arguments unvalidated (raise `ToolError`).
+
+    `confirm` is for a Tool whose arguments only the person can vouch for: it makes every call
+    wait for their Approval, which no Permission can give ahead of time. It returns the line
+    they are asked to approve, and raises `ToolError` for arguments that could not run, so the
+    person is not asked about those."""
 
     spec: ToolSpec
     execute: Callable[[dict[str, Any]], Awaitable[ToolOutput]]
     gated: bool = True  # False: runs without asking the gate
+    confirm: Callable[[dict[str, Any]], str] | None = None
 
 
 class ToolRegistry:

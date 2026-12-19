@@ -44,7 +44,8 @@ def _tasks_section() -> str:
         "A Watch also needs how often to check, and only the person can say. If their request "
         'does not give an interval ("every 10 minutes", "hourly"), do not call `create_watch` '
         "and do not pick one, not even a sensible default: ask how often, then create the Watch "
-        "once they have answered. `create_watch` refuses an interval the person did not say.\n\n"
+        "once they have answered. The person is always asked to confirm the interval before a "
+        "Watch you create exists; if they deny it, ask what they want instead.\n\n"
         "If the person wants to approve each Run, set `ask_before_run` on the Task. The Task's "
         "prompt then says only what to do; never put a request for approval in it, because the "
         "approval is asked before the Run starts and the Run itself must not ask again.\n\n"

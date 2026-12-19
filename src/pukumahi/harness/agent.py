@@ -41,7 +41,6 @@ from pukumahi.harness.events import (
     Event,
     EventBus,
 )
-from pukumahi.harness.intervals import stated_intervals
 from pukumahi.harness.loop import ModelChoice, ModelError, run_agent_loop
 from pukumahi.harness.messages import (
     AssistantMessage,
@@ -119,12 +118,11 @@ class Agent:
         )
         # Tools the model can call (Memory, Task and Thread tools are not gated by Permissions
         # except `delete_thread`).
-        self._stated_intervals: set[float] = set()  # what the person said, for the current Run
         self.tools = ToolRegistry(
             [
                 *workspace_tools(workspace, tool_user),
                 *memory_tools(self.memory),
-                *task_tools(self.scheduler, lambda: self._stated_intervals),
+                *task_tools(self.scheduler),
                 *thread_tools(self),
             ]
         )
@@ -349,11 +347,10 @@ class Agent:
             return answer  # stored just before the attempt was cut off; only completing is left
         run = _ChatRun(self, item)
         self.events.publish(Event(REPLY_STARTED, item.thread_id, run.event_data))
-        self._stated_intervals = set().union(
-            *map(stated_intervals, _request_words(history, item.message_id))
-        )
 
         async def gate(call: ToolCall, tool: Tool) -> Decision:
+            if tool.confirm is not None:  # only the person can confirm it; Permissions do not apply
+                return await self.approvals.confirm(item, call, tool)
             return await self.gate(item, call, tool)
 
         def settings() -> ModelChoice:
@@ -369,43 +366,16 @@ class Agent:
             )
             return ModelChoice(config.model, prompt)
 
-        try:
-            await run_agent_loop(
-                self.provider,
-                settings,
-                self.tools,
-                gate,
-                [m.message for m in history],
-                run,
-            )
-        finally:
-            self._stated_intervals = set()
+        await run_agent_loop(
+            self.provider,
+            settings,
+            self.tools,
+            gate,
+            [m.message for m in history],
+            run,
+        )
         assert run.last_assistant is not None
         return run.last_assistant
-
-
-def _request_words(history: list[StoredMessage], message_id: int) -> list[str]:
-    """What the person wrote to ask for the work being answered: their messages up to
-    `message_id`, back to the last Watch created in the Thread (that request was answered; what
-    they said then does not carry over to the next one). An answer to a clarifying question
-    ("which folder?") is part of the request, so it is read with what came before it."""
-    created = {
-        m.message.tool_call_id
-        for m in history
-        if isinstance(m.message, ToolResultMessage)
-        and m.message.tool_name == "create_watch"
-        and not m.message.is_error
-    }
-    words: list[str] = []
-    for stored in reversed([m for m in history if m.id <= message_id]):
-        message = stored.message
-        if isinstance(message, AssistantMessage) and any(
-            c.id in created for c in message.tool_calls
-        ):
-            break
-        if isinstance(message, UserMessage):
-            words.append(message.text)
-    return words[::-1]
 
 
 def _final_reply_after(history: list[StoredMessage], message_id: int) -> StoredMessage | None:

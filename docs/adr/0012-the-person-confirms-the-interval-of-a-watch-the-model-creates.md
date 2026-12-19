@@ -1,0 +1,16 @@
+# The person confirms the interval of every Watch the model creates
+
+Spec story 39 says the Agent asks how often to check rather than guessing. A tool schema that requires `interval_seconds` only proves the model supplied a number: `qwen/qwen3-coder-next` invented 60, while the tool description and system prompt both said to ask. So the model's interval is never trusted, and the check does not depend on what it says: `create_watch` is a Tool with `confirm` (`harness/tools.py`), so every call parks the Run on an Approval that names the target and the interval ("Watch folder notes every 10m"), whatever the Permissions say. No Watch exists, and nothing is polled, until the person approves; the Run then resumes and creates it with exactly that interval.
+
+- **It is the existing Approval of a Tool call.** The Inbox Notification, the inline prompt in the CLI and the TUI, and answering from the client API are the ones every Tool action already has. "Always allow" is not offered: a Permission cannot know the interval ahead of time.
+- **Deny** ends the Run and creates nothing. A Thread takes no new message while an Approval waits, so to change the interval the person denies, then says the one they want in the Thread; the model proposes again and a new Approval asks.
+- **No interval in the call** is not asked about: the Tool tells the model to ask the person how often (it names no number), and the Run goes on in chat. A model may also propose an interval; the Approval shows it either way.
+- **A call that could not run** (a folder outside the workspace, a bad URL) is refused to the model before the person is asked.
+- **Not touched:** `/watch` and `POST /tasks` are the person's own call with their own interval, one step. The Agent's `create_schedule` and `create_timer` are unchanged.
+
+## Considered Options
+
+- **Accept `create_watch` only when the person's own words contain the interval, read by a parser.** Tried first and rejected. It could not be made sound: the refusal echoed the stated number back to the model ("call again with 86400"), so the model was handed the value it was meant to get from the person; text the model wrote or fetched counted as the person's words (a Run's Thread starts with the Task's prompt and the fetched page); an interval said for an earlier request in a long Thread carried over; and the English patterns misread ("each minute detail matters" became 60, "don't check every minute" became 60, "twice daily" became once a day, "quarter hourly" became an hour) and read no other language. Every fix added patterns to a reader that still guessed.
+- **Start the Watch paused and let an Approval activate it.** Same outcome for the person, but it needs a new Task state that every list, poll and cancel path has to know about, an Approval kind that is not a Tool call, and the Run's Thread and message to reach the Tool. Parking the call keeps the Watch from existing at all until it is confirmed.
+- **Trust the prompt and tool description (what #25 did).** Rejected: a model ignored them.
+- **Let a language model judge whether the person gave an interval.** Rejected: it brings back the model dependence being removed, and the check would not be deterministic in tests.

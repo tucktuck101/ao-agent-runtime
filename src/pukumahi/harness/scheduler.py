@@ -146,6 +146,15 @@ class Scheduler:
     ) -> Task:
         """A Watch on `folder` (inside the workspace) or on `url`, polled every
         `interval_seconds`. Exactly one of `folder` and `url`. Raises `TaskError`."""
+        trigger = self.watch_trigger(interval_seconds, folder=folder, url=url)
+        return await self._create("watch", prompt, trigger, options)
+
+    def watch_trigger(
+        self, interval_seconds: float, *, folder: str | None = None, url: str | None = None
+    ) -> dict[str, Any]:
+        """The settings of a Watch `create_watch` would store (without the time zone), if it
+        can be created: for telling the person what they are asked to approve. Raises
+        `TaskError`."""
         if (folder is None) == (url is None):
             raise TaskError("give either folder or url, not both or neither")
         if isinstance(interval_seconds, bool) or interval_seconds < MIN_INTERVAL:
@@ -160,7 +169,7 @@ class Scheduler:
                 trigger["url"] = url
         except WatchError as exc:
             raise TaskError(str(exc)) from exc
-        return await self._create("watch", prompt, trigger, options)
+        return trigger
 
     async def list_tasks(self) -> list[Task]:
         return await self._storage.list_tasks()

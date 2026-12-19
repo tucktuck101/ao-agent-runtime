@@ -3,7 +3,8 @@
 One row of `CASES` per command. Each row is played twice on a fresh Agent with the same starting
 state: once as the Slash command through `pukumahi send`, once as a plain-language request
 through the scripted model, which answers the request by calling the matching Tool. The test
-asserts that `observe` sees the same thing afterwards.
+asserts that `observe` sees the same thing afterwards. The person says yes to any Approval the
+request asks for: a Watch the model creates asks them to confirm its interval, `/watch` does not.
 
 TO ADD A COMMAND (#9 /schedule /timer /list /cancel, #12 /retry, #10/#11 /watch ...):
 append a `Case`:
@@ -31,7 +32,7 @@ from pukumahi.client import AgentError
 from pukumahi.harness.messages import AssistantMessage, ToolResultMessage
 from pukumahi.harness.provider import Context
 from pukumahi.harness.providers.fake import CallTool, Fail, Step
-from tests.support import AgentHarness, eventually
+from tests.support import AgentHarness, eventually, send_approving
 
 CAT = "The operator's cat is called Miso."
 TEA = "Likes tea."
@@ -377,6 +378,7 @@ CASES = [
 async def start_scene(root: Path) -> Scene:
     await asyncio.to_thread(root.mkdir)
     harness = AgentHarness(root)
+    await asyncio.to_thread((harness.workspace / "notes").mkdir, parents=True)
     await harness.start()
     harness.provider.add("kept", "hello")
     other = (await harness.client.send("keep me")).thread_id
@@ -415,7 +417,8 @@ async def test_slash_command_and_plain_language_request_have_the_same_outcome(
             assert len(by_slash.harness.provider.calls) == calls_before  # not a chat
 
         by_request.harness.provider.add(*case.steps(by_request))
-        reply = await by_request.harness.client.send(
+        reply = await send_approving(
+            by_request.harness,
             case.request,
             by_request.target if case.request_in is None else case.request_in(by_request),
         )

@@ -35,9 +35,9 @@ An always-on **Agent** you talk to from the **CLI**. Terms are defined in [GLOSS
 ### Tasks
 - **Schedules** run at recurring times in the Mac's local time zone. A request in plain language is turned into a cron expression, which is stored and shown; `/schedule` also accepts cron directly.
 - **Timers** run once at a set time.
-- **Watches** observe a folder in the workspace or a URL by polling, at the interval the request gives. If the request names no interval, the **Agent** asks before creating the **Watch**. A **Run** starts only when the content changes.
+- **Watches** observe a folder in the workspace or a URL by polling, at the interval the request gives. If the request names no interval, the **Agent** asks before creating the **Watch**, and the person always approves the interval of a **Watch** the **Agent** creates before it exists (`/watch` is one step). A **Run** starts only when the content changes.
 - Each **Run** starts a new **Thread**.
-- The **Agent** creates **Tasks** without asking, and says what it created.
+- The **Agent** creates **Tasks** without asking (apart from the interval of a **Watch**), and says what it created.
 
 ### Approvals and Permissions
 - Zero trust by default: `permissions.yaml` ships empty, with commented examples.

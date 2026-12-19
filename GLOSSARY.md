@@ -81,5 +81,5 @@ A **Task** that runs once at a set time.
 _Avoid_: Reminder, alarm
 
 **Watch**:
-A **Task** that runs when something it observes changes.
+A **Task** that runs when something it observes changes. It checks at an interval the person gave; the **Agent** asks when they did not say.
 _Avoid_: Monitor, subscription, hook

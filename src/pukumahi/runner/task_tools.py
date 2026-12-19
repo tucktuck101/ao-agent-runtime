@@ -7,10 +7,12 @@ firing times in local time.
 
 from __future__ import annotations
 
-from collections.abc import Awaitable
+import math
+from collections.abc import Awaitable, Callable, Collection
 from typing import Any
 
 from pukumahi.data.storage import RunOptions, Task, TaskNotActive, TaskNotFound
+from pukumahi.harness.durations import format_duration
 from pukumahi.harness.provider import ToolSpec
 from pukumahi.harness.scheduler import Scheduler
 from pukumahi.harness.tasks import format_task, format_task_list, format_time, task_zone
@@ -52,7 +54,41 @@ def _run_options(args: dict[str, Any]) -> RunOptions:
     return RunOptions(**flags)
 
 
-def task_tools(scheduler: Scheduler) -> list[Tool]:
+def _interval_the_person_gave(interval: object, stated: Collection[float]) -> float:
+    """`interval` (seconds, as the model gave it) if it is one of the `stated` intervals, the
+    person's own; otherwise raise a `ToolError` that tells the model to ask, or what they said."""
+    if not stated:
+        raise ToolError(
+            "The person has not said how often to check, so no Watch was created. Do not choose "
+            "an interval yourself, not even a default or one that seems sensible. Ask them how "
+            "often to check (for example 'every 10 minutes' or 'hourly') and wait for their "
+            "reply; create the Watch once they have given an interval."
+        )
+    if interval is not None and (
+        isinstance(interval, bool) or not isinstance(interval, int | float)
+    ):
+        raise ToolError("interval_seconds must be a number of seconds (5 minutes is 300)")
+    if interval is not None:
+        for seconds in stated:
+            if math.isclose(interval, seconds, abs_tol=1e-6):
+                return seconds
+    said = ", ".join(f"{format_duration(s)} ({s:g} seconds)" for s in sorted(stated))
+    if len(stated) == 1:
+        advice = f"Call create_watch again with interval_seconds {next(iter(stated)):g}."
+    else:
+        advice = (
+            "Call create_watch again with the one they meant, or ask them which if it is not clear."
+        )
+    raise ToolError(
+        f"interval_seconds is not what the person said. They said to check every {said}. {advice}"
+    )
+
+
+def task_tools(
+    scheduler: Scheduler, stated_intervals: Callable[[], Collection[float]]
+) -> list[Tool]:
+    """`stated_intervals` gives the intervals the person said in the request being answered."""
+
     async def create_schedule(args: dict[str, Any]) -> ToolOutput:
         task = await _guard(
             scheduler.create_schedule(
@@ -77,14 +113,7 @@ def task_tools(scheduler: Scheduler) -> list[Tool]:
         return ToolOutput(_created(scheduler, task))
 
     async def create_watch(args: dict[str, Any]) -> ToolOutput:
-        interval = args.get("interval_seconds")
-        if interval is None:
-            raise ToolError(
-                "interval_seconds is required and the person has not said how often to check. "
-                "Ask them, and create the Watch only once they have answered."
-            )
-        if isinstance(interval, bool) or not isinstance(interval, int | float):
-            raise ToolError("interval_seconds must be a number of seconds (5 minutes is 300)")
+        interval = _interval_the_person_gave(args.get("interval_seconds"), stated_intervals())
         folder, url = args.get("folder"), args.get("url")
         if (folder is not None and not isinstance(folder, str)) or (
             url is not None and not isinstance(url, str)
@@ -170,11 +199,12 @@ def task_tools(scheduler: Scheduler) -> list[Tool]:
                 "changed since the last check (the first check just records the current "
                 "content). Use it for 'when X changes' requests, and call it first: do not "
                 "read the folder or URL yourself to start with. Give exactly one of `folder` and "
-                "`url`. The interval is REQUIRED: "
-                "if the person did not say how often to check, do NOT guess and do not call "
-                "this tool yet. Ask them how often first, then create the Watch with their "
-                "answer. Once the interval is known, create it straight away without asking "
-                "anything else, then tell the person what you created. For a URL the whole "
+                "`url`. How often to check is the person's to say, never yours: if their "
+                'request does not say ("every 10 minutes", "hourly"), do NOT guess, do not '
+                "pick a default and do not call this tool yet. Ask them how often first; the "
+                "tool refuses an interval they did not give. Once they have said, create it "
+                "straight away without asking anything else, then tell the person what you "
+                "created. For a URL the whole "
                 "response is compared, so pages that embed the time change on every check.",
                 _schema(
                     {
@@ -187,8 +217,9 @@ def task_tools(scheduler: Scheduler) -> list[Tool]:
                         ),
                         "interval_seconds": {
                             "type": "number",
-                            "description": "Seconds between checks: 'every 5 minutes' is 300. "
-                            "Required; ask the person if they did not say.",
+                            "description": "Seconds between checks, exactly as the person said "
+                            "it: 'every 5 minutes' is 300. Leave it out, and ask the person, if "
+                            "they did not say; never make one up.",
                         },
                         "folder": _string(
                             "A folder inside the workspace, relative to its root ('.' is the "
@@ -197,7 +228,7 @@ def task_tools(scheduler: Scheduler) -> list[Tool]:
                         "url": _string("An http or https URL."),
                         **_ASK_PROPERTIES,
                     },
-                    ["prompt", "interval_seconds"],
+                    ["prompt"],
                 ),
             ),
             create_watch,

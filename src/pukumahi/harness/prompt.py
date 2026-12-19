@@ -41,6 +41,10 @@ def _tasks_section() -> str:
         "first to try the work out: the Task's Runs do the work, each in its own Thread, with "
         "the Tools they need. Once it is created, tell the person what you created and when it "
         "runs, and stop; do not do the work in this Thread as well.\n\n"
+        "A Watch also needs how often to check, and only the person can say. If their request "
+        'does not give an interval ("every 10 minutes", "hourly"), do not call `create_watch` '
+        "and do not pick one, not even a sensible default: ask how often, then create the Watch "
+        "once they have answered. `create_watch` refuses an interval the person did not say.\n\n"
         "If the person wants to approve each Run, set `ask_before_run` on the Task. The Task's "
         "prompt then says only what to do; never put a request for approval in it, because the "
         "approval is asked before the Run starts and the Run itself must not ask again.\n\n"

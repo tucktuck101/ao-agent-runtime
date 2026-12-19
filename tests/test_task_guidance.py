@@ -44,6 +44,15 @@ async def test_the_model_is_told_to_create_the_task_first_for_every_kind_of_timi
     assert "bash" in prompt
 
 
+async def test_the_model_is_told_never_to_choose_a_watch_interval(harness: AgentHarness) -> None:
+    context = await sent_context(harness)
+
+    assert "do not pick one" in context.system_prompt
+    description = tool(context, "create_watch").description
+    assert "do NOT guess" in description and "Ask them how often" in description
+    assert "interval_seconds" not in tool(context, "create_watch").parameters["required"]
+
+
 async def test_the_guidance_does_not_depend_on_agent_yaml(harness: AgentHarness) -> None:
     harness.write_agent_yaml(system_prompt="You are a pirate.")
 

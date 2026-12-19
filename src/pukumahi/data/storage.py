@@ -90,7 +90,7 @@ class OutMessage:
 
 ApprovalKind = Literal["tool", "run"]
 ApprovalState = Literal["pending", "approved", "denied", "dropped"]
-ApprovalAnswer = Literal["once", "always", "deny"]
+ApprovalAnswer = Literal["once", "always", "always_pattern", "deny"]
 
 
 @dataclass(frozen=True)
@@ -100,8 +100,10 @@ class Approval:
     `kind` says what is being asked: `tool` (a Tool call; `call_id` names it) or, for
     "ask before each run", `run` (a Run that has not started yet). `subject` is JSON
     describing the step for the person; a `tool` subject is `{tool, arguments, summary,
-    always_rule}`. While `pending` the step is parked. Answering `once` or `always` makes it
-    `approved`, `deny` makes it `denied`; either queues the Run's resumption as Work in.
+    always_rule, generalised_rule}` (the rules `always` and `always_pattern` would add; None
+    when not offered). While `pending` the step is parked. Answering `once`, `always` or
+    `always_pattern` makes it `approved`, `deny` makes it `denied`; either queues the Run's
+    resumption as Work in.
     `dropped` is a pending Approval that was replaced before it was answered.
     `message_id` is the person's message (or Task prompt) the Run answers.
     """

@@ -114,6 +114,8 @@ KEY_ANSWERS: dict[str, ApprovalAnswer] = {
     "yes": "once",
     "a": "always",
     "always": "always",
+    "p": "always_pattern",
+    "pattern": "always_pattern",
     "n": "deny",
     "no": "deny",
     "deny": "deny",
@@ -124,12 +126,10 @@ async def _answer_approval(client: AgentClient, approval: dict[str, Any]) -> Non
     """Show an Approval on the terminal and send the person's answer. No answer (end of input)
     is a denial: nothing runs without a yes."""
     print(describe_approval(approval["subject"]), file=sys.stderr)
-    can_always = approval["subject"].get("always_rule") is not None
-    options = (
-        "[y] approve once  [a] always allow  [n] deny"
-        if can_always
-        else ("[y] approve once  [n] deny")
-    )
+    subject = approval["subject"]
+    can_always = subject.get("always_rule") is not None
+    can_pattern = subject.get("generalised_rule") is not None
+    options = answer_keys(subject, "  ")
     answer: ApprovalAnswer | None = None
     while answer is None:
         print(f"{options}: ", end="", file=sys.stderr, flush=True)
@@ -141,6 +141,9 @@ async def _answer_approval(client: AgentClient, approval: dict[str, Any]) -> Non
         answer = KEY_ANSWERS.get(line.strip().lower())
         if answer == "always" and not can_always:
             print("this action cannot be always allowed", file=sys.stderr)
+            answer = None
+        elif answer == "always_pattern" and not can_pattern:
+            print("no pattern can be offered for this action", file=sys.stderr)
             answer = None
     try:
         await client.answer_approval(approval["id"], answer)
@@ -161,6 +164,19 @@ def describe_call(data: dict[str, Any]) -> str:
         first, *more = arguments["command"].splitlines() or [""]
         return f"[tool] bash: {first}{' ...' if more else ''}"
     return f"[tool] {name} {json.dumps(arguments)}"
+
+
+def answer_keys(subject: dict[str, Any], gap: str) -> str:
+    """The keys that answer an Approval, as shown to the person. `[a]` adds the exact action
+    as a Permission; `[p]`, only when the Approval offers one, the generalised pattern, written
+    out so the person sees what will be added."""
+    keys = ["[y] approve once"]
+    if subject.get("always_rule") is not None:
+        keys.append("[a] always allow")
+    if (rule := subject.get("generalised_rule")) is not None:
+        keys.append(f"[p] always allow `{rule['pattern']}`")
+    keys.append("[n] deny")
+    return gap.join(keys)
 
 
 def describe_approval(subject: dict[str, Any]) -> str:

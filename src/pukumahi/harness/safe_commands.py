@@ -66,6 +66,39 @@ def arguments_are_safe(command: str) -> bool:
     return checker([w.text for w in words[1:]])
 
 
+# Programs whose commands have a subcommand a rule can be generalised over ("always allow
+# `gh issue list *`"): how many leading words name it. Only programs with a checker are here,
+# because the checker is what keeps the wildcard from allowing the dangerous arguments.
+_SUBCOMMAND_WORDS = {"git": 1, "gh": 2}
+_SUBCOMMAND = re.compile(r"[a-z][a-z-]*")
+# A `gh` verb that only reads. `gh issue create *` would let every later command create, and
+# `gh issue close *` close, whatever the check says about the host: those stay exact rules.
+_GH_READ_VERBS = frozenset({"list", "view", "status", "diff", "checks"})
+
+
+def subcommand_words(command: str) -> list[str] | None:
+    """The words that name what the command does (`["gh", "issue", "list"]`, `["git", "log"]`)
+    when a rule `<those words> *` could stand for it, else None. Only a plain `git` or `gh`
+    followed by its subcommand words (no option before them), where the verb is one the git
+    checker knows or a read verb of `gh`, and where the checker accepts the whole command. The
+    caller still has to match the resulting pattern against the command with
+    `has_shell_control` (this one needs a command with no control syntax)."""
+    words = _split(command)
+    if not words or words[0].rewritten:
+        return None
+    program = words[0].text
+    count = _SUBCOMMAND_WORDS.get(program)
+    if count is None or len(words) <= count:
+        return None
+    named = [w.text for w in words[: count + 1]]
+    if not all(_SUBCOMMAND.fullmatch(w) for w in named[1:]):
+        return None
+    verb = named[-1]
+    if (verb not in _GIT) if program == "git" else (verb not in _GH_READ_VERBS):
+        return None
+    return named if arguments_are_safe(command) else None
+
+
 def _split(command: str) -> list[_Word]:
     """Split like the shell, remembering which words the shell would still rewrite. Needs a
     command with no control syntax; an unterminated quote ends the last word."""

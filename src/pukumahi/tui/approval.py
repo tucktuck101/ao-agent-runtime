@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING, ClassVar
 from textual.binding import Binding, BindingType
 from textual.widgets import Static
 
-from pukumahi.cli import describe_approval
+from pukumahi.cli import answer_keys, describe_approval
 from pukumahi.data.storage import Approval, ApprovalAnswer
 
 if TYPE_CHECKING:
@@ -15,8 +15,9 @@ if TYPE_CHECKING:
 
 
 class ApprovalPrompt(Static, can_focus=True):
-    """The question, with its keys: `y` approve once, `a` always allow, `n` deny. It takes the
-    focus while it is there, so the keys are not typed into the reply box."""
+    """The question, with its keys: `y` approve once, `a` always allow, `p` always allow the
+    pattern it offers, `n` deny. It takes the focus while it is there, so the keys are not typed
+    into the reply box."""
 
     DEFAULT_CSS = """
     ApprovalPrompt { border: round $warning; padding: 0 1; margin: 1 0 0 0; }
@@ -25,14 +26,13 @@ class ApprovalPrompt(Static, can_focus=True):
     BINDINGS: ClassVar[list[BindingType]] = [
         Binding("y", "answer('once')", "Approve once"),
         Binding("a", "answer('always')", "Always allow"),
+        Binding("p", "answer('always_pattern')", "Always allow pattern"),
         Binding("n", "answer('deny')", "Deny"),
     ]
 
     def __init__(self, approval: Approval) -> None:
         self.approval = approval
-        keys = "[y] approve once   [a] always allow   [n] deny"
-        if approval.subject.get("always_rule") is None:
-            keys = "[y] approve once   [n] deny"
+        keys = answer_keys(approval.subject, "   ")
         super().__init__(
             f"{describe_approval(approval.subject)}\n{keys}", markup=False, classes="approval"
         )

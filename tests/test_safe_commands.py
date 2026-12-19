@@ -88,6 +88,11 @@ def test_a_wildcard_rule_allows_arguments_that_pass_the_checker(
         "git --git-dir=other/.git log",
         "git --work-tree=/ status",
         "git -p log",
+        # only the `git` the shell finds on PATH is the Tool's guard
+        "/usr/bin/git status",
+        "./git status",
+        "../bin/git log",
+        "~/bin/git log",
         "git log --output=out.txt",
         "git log --output out.txt",
         "git log --out=out.txt",

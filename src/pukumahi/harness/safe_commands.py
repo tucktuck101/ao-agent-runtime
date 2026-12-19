@@ -13,7 +13,9 @@ The command is split into words the way the shell would. Programs fall into thre
 
 - With a checker (`_CHECKERS`: `git`, `find`, `sed`, `rg`, `gh`, `sort`): the arguments must pass
   it. `git` and `sed` accept only what is known to be harmless; `find`, `rg`, `sort` and `gh`
-  refuse what is known to run, write or reach another host. Long options must be spelled in
+  refuse what is known to run, write or reach another host. `git` must also be the plain word,
+  not a path (`/usr/bin/git`, `./git`): only the `git` the shell finds on PATH is the Tool's
+  guard against content filters (ADR 0009). Long options must be spelled in
   full: git and GNU tools accept `--out` for `--output`, so an abbreviation of a refused option
   is refused, and for git an option that is not listed is. Any `$`, and any word the shell would
   rewrite (an unquoted `*`, `?`, `[`, `{`, a leading `~`), is refused, because it can turn into
@@ -52,6 +54,8 @@ def arguments_are_safe(command: str) -> bool:
     if program.rewritten or _ASSIGNMENT.match(program.text):
         return False  # `GIT_CONFIG_COUNT=0 git log`, `g[i]t log`: not what the rule names
     name = os.path.basename(program.text)
+    if name == "git" and program.text != "git":
+        return False  # only the `git` the shell finds on PATH is the Tool's guard (ADR 0009)
     if name in _RUN_THEIR_ARGUMENTS:
         return False
     checker = _CHECKERS.get(name)
@@ -150,10 +154,12 @@ def _refused(
 # attributes, and a repository can name programs there that run on a plain `git diff` (an
 # external diff driver) or `git show`, `git log -S` (a textconv filter). The Tool's environment
 # turns off the settings git has a fixed name for (`core.fsmonitor`, `core.hooksPath`,
-# `gpg.program`, ...) and the content filters the repository defines (see `runner/tools.py`),
-# but not the per-file diff drivers, so any option that shows a patch or searches one is left
-# out, and a command that would show a patch by default (`diff`, `show`) is allowed only when an
-# option picks a patch-free output or both drivers are switched off.
+# `gpg.program`, ...) and, through the `git` first on its PATH (`runner/git_guard.py`), the content
+# filters the repository defines; that one is found only by the plain word `git`, so a path to
+# git (`/usr/bin/git`, `./git`) is refused. Not the per-file diff drivers, so any option that
+# shows a patch or searches one is left out, and a command that would show a patch by default
+# (`diff`, `show`) is allowed only when an option picks a patch-free output or both drivers are
+# switched off.
 
 _NO_PATCH_OUTPUT = frozenset(
     {

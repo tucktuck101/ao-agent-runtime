@@ -267,3 +267,50 @@ async def test_what_a_command_leaves_behind_does_not_survive_a_restart(stack: St
     assert run("look again", LOOK) == dict.fromkeys(SCRATCH, "gone")
     # the new scratch folders still belong to the Tool user
     assert run("leave things again", LEAVE).get(SCRATCH[0]) == "written"
+
+
+# Issue #21: a repository can name programs git runs (`core.fsmonitor` on `git status`,
+# `core.hooksPath` on `git commit`); the commands' environment turns those settings off.
+SINKS = """\
+cd /workspace && rm -rf sinks && git init -q sinks && cd sinks
+git config user.name t && git config user.email t@example.com
+echo one > a.txt && git add a.txt && git commit -qm one
+printf '#!/bin/sh\\necho "$0" >> /workspace/ran.log\\n' > /workspace/ran.sh
+mkdir hooks && cp /workspace/ran.sh hooks/pre-commit && chmod +x /workspace/ran.sh hooks/pre-commit
+git config core.fsmonitor '/workspace/ran.sh fsmonitor'
+git config core.hooksPath /workspace/sinks/hooks
+echo two > a.txt
+git status --short --untracked-files=no > /dev/null && echo status=ok
+git commit -qam two && echo commit=ok
+echo fsmonitor=$(git config core.fsmonitor)
+echo hooks=$(git config core.hooksPath)
+echo pager=$(git config core.pager)
+[ -e /workspace/ran.log ] && echo sinks=ran || echo sinks=off
+"""
+
+
+async def test_a_repository_cannot_make_git_run_programs_for_a_command(stack: Stack) -> None:
+    stack.write_script(
+        [
+            {
+                "user": "use git",
+                "after": 0,
+                "call": {"name": "bash", "arguments": {"command": SINKS}},
+            },
+            {"user": "use git", "after": 1, "reply": "{result}"},
+        ]
+    )
+
+    found = outcomes(stack.cli("send", "use git", stdin="y\n").stdout)
+
+    assert found["status"] == found["commit"] == "ok"
+    assert found["fsmonitor"] == "false"
+    assert found["hooks"] == "/dev/null"
+    assert found["pager"] == "cat"
+    assert found["sinks"] == "off"
+    assert not (stack.workspace / "ran.log").exists()
+    # without the Agent's settings (a plain `exec`), the same repository does run them
+    stack.compose(
+        "exec", "-T", "--user", "tool", "agent", "sh", "-c", "cd /workspace/sinks && git status"
+    )
+    assert (stack.workspace / "ran.log").exists()

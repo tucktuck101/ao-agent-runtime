@@ -28,6 +28,32 @@ from pukumahi.runner.beneath import open_beneath
 MAX_OUTPUT_CHARS = 50_000
 # Never handed to commands the model runs.
 _SECRET_ENV = ("OPENROUTER_API_KEY",)
+# git reads settings from the repository, and a repository (a clone, or one a command edited) can
+# name programs there that run on `git status` (fsmonitor) or `git commit` (hooks). Settings
+# given in the environment outrank every config file, so a command runs none of them (the fix
+# pattern of GHSA-6hqx-gqrx-c5r2). Not here: `diff.external`, which git reads an empty value of
+# as a program to run (every `git diff` fails), and the per-file drivers (`diff.<name>.command`,
+# `diff.<name>.textconv`), which have no fixed key. The safe-command check keeps what reaches
+# them out of wildcard rules (`safe_commands`), and the template's `git diff` rule switches them
+# off with options.
+_GIT_SETTINGS_OFF = {
+    "core.fsmonitor": "false",
+    "core.hooksPath": "/dev/null",
+    "core.pager": "cat",
+}
+
+
+def _git_settings_off(env: dict[str, str]) -> dict[str, str]:
+    """`env` with `_GIT_SETTINGS_OFF` added after any `GIT_CONFIG_COUNT` settings it has."""
+    try:
+        first = max(int(env.get("GIT_CONFIG_COUNT", "0")), 0)
+    except ValueError:
+        first = 0
+    settings = {"GIT_CONFIG_COUNT": str(first + len(_GIT_SETTINGS_OFF))}
+    for offset, (key, value) in enumerate(_GIT_SETTINGS_OFF.items()):
+        settings[f"GIT_CONFIG_KEY_{first + offset}"] = key
+        settings[f"GIT_CONFIG_VALUE_{first + offset}"] = value
+    return {**env, **settings}
 
 
 def workspace_tools(workspace: Path, tool_user: ToolUser) -> list[Tool]:
@@ -142,7 +168,7 @@ async def _write(workspace: Path, arguments: dict[str, Any]) -> ToolOutput:
 
 async def _bash(workspace: Path, tool_user: ToolUser, arguments: dict[str, Any]) -> ToolOutput:
     command = _string(arguments, "command")
-    env = {k: v for k, v in os.environ.items() if k not in _SECRET_ENV}
+    env = _git_settings_off({k: v for k, v in os.environ.items() if k not in _SECRET_ENV})
     # Output goes to a file, not a pipe: the command is done when the shell exits, even if it
     # left a background process holding the output open.
     with tempfile.TemporaryFile() as out:

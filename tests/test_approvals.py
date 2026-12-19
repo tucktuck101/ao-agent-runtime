@@ -453,12 +453,24 @@ def test_the_shipped_baseline_allows_safe_actions_and_asks_for_the_rest(
         assert verdict("read", path="src/main.py") == "Allowed"
         assert verdict("write", path="agent/notes.md") == "Allowed"
         assert verdict("bash", command="git status") == "Allowed"
+        assert verdict("bash", command="git status --short --branch") == "Allowed"
+        assert verdict("bash", command="git log --oneline -5 -- src") == "Allowed"
+        assert verdict("bash", command="git diff --stat HEAD~1") == "Allowed"
+        assert verdict("bash", command="git diff --no-ext-diff --no-textconv") == "Allowed"
+        assert verdict("bash", command="git diff --no-ext-diff --no-textconv a.py") == "Allowed"
         assert verdict("write", path="notes.md") == "Ask"
         assert verdict("write", path=".git/config") == "Ask"
         assert verdict("write", path=".vscode/settings.json") == "Ask"
         assert verdict("bash", command="cat /proc/1/environ") == "Ask"
         assert verdict("bash", command="gh issue list -R example.com/a/b") == "Ask"
         assert verdict("bash", command="git log --output=x") == "Ask"
+        assert verdict("bash", command="git log --oneline $(id)") == "Ask"
+        assert verdict("bash", command="git -c core.pager=x log") == "Ask"
+        assert verdict("bash", command="git log -p") == "Ask"
+        assert verdict("bash", command="git diff") == "Ask"  # runs a repository's diff programs
+        assert verdict("bash", command="git diff --stat --output=x") == "Ask"
+        assert verdict("bash", command="git status --porcelain=v2 -- $HOME") == "Ask"
+        assert verdict("bash", command="find . -delete") == "Ask"
 
     assert caplog.records == []
 

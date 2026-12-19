@@ -21,6 +21,10 @@ Patterns (a missing or unreadable file, bad YAML, or a bad entry means "no rule"
   the next character literal. A pattern with no wildcard matches only that exact command. A
   command with shell control syntax (`;`, `&`, `|`, redirects, `$(...)`, backticks, newlines)
   is never matched by a pattern with a wildcard, so `git log *` does not allow `git log; rm x`.
+  Nor is a command whose arguments can run, write or reach another host: a wildcard pattern
+  for `git`, `find`, `sed`, `rg`, `gh` or `sort` matches only arguments that pass the checker in
+  `safe_commands` (so `git log *` does not allow `git log --output=f`, nor `find *` `-exec`), and
+  never matches `xargs`, `sh`, `env`, `python3` and the like (see there).
 - `read`, `write`: a glob over the path relative to the workspace, in `/` form. `*` and `?`
   stay within one folder, `**` crosses folders, `\\` makes the next character literal.
 """
@@ -38,6 +42,7 @@ import yaml
 
 from pukumahi.harness.messages import ToolCall
 from pukumahi.harness.reloading import FileProblem, ReloadingFile
+from pukumahi.harness.safe_commands import arguments_are_safe
 from pukumahi.harness.tools import ToolError
 from pukumahi.runner.tools import confine
 
@@ -207,7 +212,7 @@ class _Compiled:
     def matches_command(self, command: str) -> bool:
         if self.regex.fullmatch(command) is None:
             return False
-        return not self.wildcard or not has_shell_control(command)
+        return not self.wildcard or (not has_shell_control(command) and arguments_are_safe(command))
 
 
 def _compile(entry: Any) -> _Compiled:

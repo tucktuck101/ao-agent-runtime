@@ -20,6 +20,21 @@
 # newlines) is never allowed by a pattern with `*` or `?`: `git log *` allows `git log --oneline`
 # but not `git log; rm -rf x`.
 #
+# A pattern with `*` or `?` also has to pass an argument check for these programs, because a
+# single command can still run or write things through its arguments: `git` (only `status`, `log`,
+# `diff`, `show` and `branch`, and only options known to be harmless, spelled in full: no `-c`,
+# `-C`, `--output`, `-p`, `--ext-diff`, `--textconv`, `-S`), `find` (no `-exec`, `-delete`,
+# `-fprint`, ...), `sed` (only `sed -n 5p` and `sed -n 5,9p`), `rg` (no `--pre`, `-z`), `sort` (no
+# `-o`), and `gh` (no `--hostname`, and `-R` only as `OWNER/REPO`, never `HOST/OWNER/REPO`; no
+# `gh api`, `gh auth`, ...). Any `$`, and any `*`, `?`, `[`, `{` or leading `~` outside quotes
+# (which the shell would expand into options) fails the check for these programs. `git diff` and
+# `git show` show a patch unless an option asks for something else (`--stat`, `--name-only`, ...),
+# and a patch runs whatever diff programs the repository's own config names: they match a
+# wildcard only with such an option or with `--no-ext-diff --no-textconv`. `xargs`, `env`, `sh`,
+# `python3`, `tar`, `awk`, `time`... never match a pattern with a wildcard: write the exact
+# command. Other programs: the pattern alone decides. A pattern without `*` or `?` is exempt from
+# all of this: it allows exactly what it says.
+#
 # read and write: the pattern is matched against the path relative to the workspace folder.
 # `*` and `?` stay inside one folder, `**` crosses folders.
 #
@@ -28,10 +43,15 @@
 # these out of it:
 # - `write: "**"`: writes to `.git/`, `.vscode/`, `.envrc`, `package.json` or `Makefile` run code
 #   on your Mac later. Give the Agent its own folder instead (not a git repo).
-# - Wildcard bash rules for commands that can run code or write files through their arguments:
-#   `find *`, `sed *`, `sort *`, `xargs *`, `git log *`, `git diff *`, `tar *`, `python3 *`.
-# - Anything that reaches the network: `curl *`, `gh *` (`gh issue list -R host/owner/repo`
-#   contacts any host), `git push`, `pip install *`.
+# - Wildcard bash rules for other commands that can run code or write files through their
+#   arguments (`tee *`, `cp *`, `mv *`, `make *`...): the argument check above knows only the
+#   programs it lists, so a wildcard for anything else allows every argument. `find *` and
+#   `rg *` are checked, but they read anywhere the command can: in a local run (not the
+#   container) that includes `~/.ssh` and the Agent's environment.
+# - Anything that reaches the network: `curl *`, `git push`, `pip install *`, and `gh *`: the
+#   check keeps `gh` on github.com (`gh issue list -R host/owner/repo` is refused) but not from
+#   writing there (`gh issue create`, `gh pr merge`); allow the read commands you need, such
+#   as `gh issue list *`, instead.
 # - Commands that print secrets: `env`, `printenv`. In the container, bash runs as an unprivileged
 #   user, so it cannot read the Agent's environment under /proc or the config, Memory and database
 #   (`cat *`, `head *`, `grep *` stay out of reach of those). It still has GITHUB_TOKEN, and
@@ -60,10 +80,15 @@
 - tool: bash
   pattern: "git status"
 - tool: bash
-  pattern: "git status --short"
+  pattern: "git status *"
 - tool: bash
-  pattern: "git diff"
+  pattern: "git log *"
+# `git diff` itself would run the diff programs a repository's config names, so these ask git not to.
+- tool: bash
+  pattern: "git diff --no-ext-diff --no-textconv"
+- tool: bash
+  pattern: "git diff --no-ext-diff --no-textconv *"
 - tool: bash
   pattern: "git diff --stat"
 - tool: bash
-  pattern: "git log --oneline"
+  pattern: "git diff --stat *"

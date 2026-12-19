@@ -2,6 +2,7 @@
 
 import asyncio
 import os
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -284,6 +285,68 @@ async def test_bash_does_not_expose_the_provider_key(
 
     [out] = await tool_results(harness, result.thread_id)
     assert "sk-secret" not in out.text
+
+
+async def test_bash_turns_off_the_git_settings_that_run_programs(
+    harness: AgentHarness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A repository's own config can name programs git runs on `status` and `commit`
+    # (the setting a cloned repository, or a command that edited `.git/config`, leaves behind).
+    monkeypatch.delenv("GIT_CONFIG_COUNT", raising=False)
+    repo, log = harness.workspace, harness.workspace / "ran.log"
+    script = repo / "ran.sh"
+    script.write_text(f'#!/bin/sh\necho "$0" >> {log}\n')
+    hooks = repo / "hooks"
+    hooks.mkdir()
+    (hooks / "pre-commit").write_text(f"#!/bin/sh\necho pre-commit >> {log}\n")
+    for program in (script, hooks / "pre-commit"):
+        program.chmod(0o755)
+
+    def git(*args: str) -> None:
+        subprocess.run(["git", *args], cwd=repo, check=True, capture_output=True)
+
+    git("init", "-q")
+    git("config", "user.name", "t")
+    git("config", "user.email", "t@example.com")
+    (repo / "a.txt").write_text("one\n")
+    git("add", "a.txt")
+    git("commit", "-qm", "one")
+    git("config", "core.fsmonitor", f"{script} fsmonitor")
+    git("config", "core.hooksPath", str(hooks))
+    (repo / "a.txt").write_text("two\n")
+    git("status")
+    assert log.exists()  # without the Tool environment, they run
+    log.unlink()
+    harness.provider.add(
+        CallTool("bash", {"command": "git status --short --untracked-files=no"}, id="1"),
+        CallTool("bash", {"command": "git commit -qam two"}, id="3"),
+        CallTool("bash", {"command": "git config core.pager"}, id="4"),
+        "done",
+    )
+
+    result = await harness.client.send("go")
+
+    status, commit, pager = await tool_results(harness, result.thread_id)
+    assert status.text == " M a.txt\n"
+    assert not commit.is_error, commit.text
+    assert pager.text == "cat\n"
+    assert not log.exists(), log.read_text()
+
+
+async def test_bash_keeps_the_git_settings_the_operator_gave_the_agent(
+    harness: AgentHarness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("GIT_CONFIG_COUNT", "1")
+    monkeypatch.setenv("GIT_CONFIG_KEY_0", "alias.hello")
+    monkeypatch.setenv("GIT_CONFIG_VALUE_0", "!echo hello")
+    harness.provider.add(
+        CallTool("bash", {"command": "git hello && git config core.hooksPath"}, id="1"), "done"
+    )
+
+    result = await harness.client.send("go")
+
+    [out] = await tool_results(harness, result.thread_id)
+    assert out.text == "hello\n/dev/null\n"
 
 
 def test_bash_drops_root_to_the_tool_user_with_no_other_groups() -> None:

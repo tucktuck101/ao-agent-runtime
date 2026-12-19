@@ -22,7 +22,13 @@ Patterns (a missing or unreadable file, bad YAML, or a bad entry means "no rule"
   command with shell control syntax (`;`, `&`, `|`, redirects, `$(...)`, backticks, newlines)
   is never matched by a pattern with a wildcard, so `git log *` does not allow `git log; rm x`.
 - `read`, `write`: a glob over the path relative to the workspace, in `/` form. `*` and `?`
-  stay within one folder, `**` crosses folders, `\\` makes the next character literal.
+  stay within one folder, `**` crosses folders, `\\` makes the next character literal. None of
+  them matches a name that starts with `.` (`.env`, `.git/`, `src/.cache/`): the pattern has
+  to write the dot itself (`.github/**`, `.*`), as in shell globbing and gitignore.
+
+A `write` to a protected path (`protected_paths.py`: `.git/`, `.vscode/`, `.envrc`,
+`package.json`, `Makefile`, other agents' config folders, ...) is never covered by a rule: it
+always asks, and "always allow" is not offered. Reads follow the rules like any other path.
 """
 
 from __future__ import annotations
@@ -37,6 +43,7 @@ from typing import Any
 import yaml
 
 from pukumahi.harness.messages import ToolCall
+from pukumahi.harness.protected_paths import is_protected
 from pukumahi.harness.reloading import FileProblem, ReloadingFile
 from pukumahi.harness.tools import ToolError
 from pukumahi.runner.tools import confine
@@ -113,9 +120,15 @@ class Permissions:
             return Refused(str(exc))
         except ValueError:
             return Refused(f"invalid path: {raw!r}")
+        except RuntimeError:
+            return Refused(f"path has a symbolic link loop: {raw!r}")
         if path == self.path.resolve():
             return Refused("permissions.yaml is the operator's: Tools cannot read or change it")
-        relative = path.relative_to(self._workspace.resolve()).as_posix()
+        root = self._workspace.resolve()
+        relative = path.relative_to(root).as_posix()
+        if tool == "write" and is_protected(root, raw, path):
+            # Before any rule: a protected path is never allowed ahead of time or for good.
+            return Ask(f"write {relative} (protected path)", None)
         if any(r.rule.tool == tool and r.matches_path(relative) for r in self._load()):
             return Allowed()
         return Ask(f"{tool} {relative}", Rule(tool, _escape(relative)))
@@ -226,32 +239,40 @@ def _compile(entry: Any) -> _Compiled:
 
 
 def _glob(pattern: str, *, is_path: bool) -> tuple[re.Pattern[str], bool]:
+    """In a path, `*`, `?` and `**` never match a name that starts with `.`: not at the start of
+    a name, and `**` does not cross into one either. Only a `.` the pattern writes matches one."""
     out: list[str] = []
     wildcard = False
+    at_start = True  # the next character begins a name of the path
     i = 0
     while i < len(pattern):
         c = pattern[i]
         if c == "\\" and i + 1 < len(pattern):
             out.append(re.escape(pattern[i + 1]))
+            at_start = pattern[i + 1] == "/"
             i += 2
-        elif is_path and pattern.startswith("**/", i):
-            out.append("(?:.*/)?")
+        elif is_path and at_start and pattern.startswith("**/", i):
+            out.append(r"(?:(?!\.)[^/]*/)*")
             wildcard = True
             i += 3
         elif is_path and pattern.startswith("**", i):
-            out.append(".*")
+            out.append((r"(?!\.)" if at_start else "") + r"(?:[^/]|/(?!\.))*")
             wildcard = True
+            at_start = False
             i += 2
         elif c == "*":
-            out.append("[^/]*" if is_path else ".*")
+            out.append(((r"(?!\.)" if at_start else "") + "[^/]*") if is_path else ".*")
             wildcard = True
+            at_start = False
             i += 1
         elif c == "?":
-            out.append("[^/]" if is_path else ".")
+            out.append(("[^/.]" if at_start else "[^/]") if is_path else ".")
             wildcard = True
+            at_start = False
             i += 1
         else:
             out.append(re.escape(c))
+            at_start = is_path and c == "/"
             i += 1
     return re.compile("".join(out), re.DOTALL), wildcard
 

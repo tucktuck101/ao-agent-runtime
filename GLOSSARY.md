@@ -40,6 +40,10 @@ _Avoid_: Confirmation, sign-off
 A rule, written by the person, that lets the **Agent** take a kind of action without an **Approval**. With no **Permission**, every action needs an **Approval**.
 _Avoid_: Allowlist entry, grant, policy
 
+**Protected path**:
+A workspace path whose change makes code run on the person's machine later (`.git/`, `.vscode/`, `.envrc`, `package.json`, ...). A write to one always needs an **Approval**: no **Permission** covers it, and "always allow" is not offered. Matched without regard to letter case and through links.
+_Avoid_: Sensitive file, blocked path
+
 ### What the agent can do
 
 **Tool**:

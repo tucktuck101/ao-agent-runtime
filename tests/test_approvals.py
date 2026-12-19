@@ -456,6 +456,10 @@ def test_the_shipped_baseline_allows_safe_actions_and_asks_for_the_rest(
         assert verdict("write", path="notes.md") == "Ask"
         assert verdict("write", path=".git/config") == "Ask"
         assert verdict("write", path=".vscode/settings.json") == "Ask"
+        assert verdict("write", path="agent/.hidden") == "Ask"  # `**` skips dot-names
+        assert verdict("write", path="agent/package.json") == "Ask"  # protected
+        assert verdict("read", path=".env") == "Ask"
+        assert verdict("read", path="src/.cache/x") == "Ask"
         assert verdict("bash", command="cat /proc/1/environ") == "Ask"
         assert verdict("bash", command="gh issue list -R example.com/a/b") == "Ask"
         assert verdict("bash", command="git log --output=x") == "Ask"

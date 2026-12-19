@@ -21,13 +21,23 @@
 # but not `git log; rm -rf x`.
 #
 # read and write: the pattern is matched against the path relative to the workspace folder.
-# `*` and `?` stay inside one folder, `**` crosses folders.
+# `*` and `?` stay inside one folder, `**` crosses folders. None of them matches a name that
+# starts with `.` (`.env`, `.git/`, `src/.cache/`): write the dot in the pattern to reach it
+# (`.github/**`, `.*`), as in shell globbing. So `read: "**"` leaves `.env` files alone.
+#
+# Protected paths: a write to `.git/`, `.vscode/`, `.idea/`, `.husky/`, `.devcontainer/`,
+# `.github/`, other agents' config folders (`.claude/`, `.cursor/`, ...), shell rc files,
+# `.envrc`, `.npmrc`, `.gitconfig`, `.mcp.json`, `.pre-commit-config.yaml`, `package.json` or
+# `Makefile` (anywhere in the workspace, any letter case, also through a link) always asks,
+# whatever the rules here say, and never offers "always allow": these files make code run on
+# your Mac later. No rule can change that. Reads of them follow the rules. This is about the
+# write Tool: a bash command you approve can still change them.
 #
 # The baseline below lets the Agent read the workspace, write in `agent/`, and run a few
 # informational commands without asking. Everything else still asks. Before adding a rule, keep
 # these out of it:
-# - `write: "**"`: writes to `.git/`, `.vscode/`, `.envrc`, `package.json` or `Makefile` run code
-#   on your Mac later. Give the Agent its own folder instead (not a git repo).
+# - `write: "**"`: it still lets the Agent change every ordinary file in the workspace, source
+#   code included. Give the Agent its own folder instead (not a git repo), as below.
 # - Wildcard bash rules for commands that can run code or write files through their arguments:
 #   `find *`, `sed *`, `sort *`, `xargs *`, `git log *`, `git diff *`, `tar *`, `python3 *`.
 # - Anything that reaches the network: `curl *`, `gh *` (`gh issue list -R host/owner/repo`
@@ -35,12 +45,13 @@
 # - Commands that print secrets: `env`, `printenv`. In the container, bash runs as an unprivileged
 #   user, so it cannot read the Agent's environment under /proc or the config, Memory and database
 #   (`cat *`, `head *`, `grep *` stay out of reach of those). It still has GITHUB_TOKEN, and
-#   whatever is in the workspace: do not allow reads of workspace secrets (`.env` files). In a
-#   local run (not the container) bash keeps your own rights: `cat *` can read `../.env` or the
-#   Agent's environment, so do not allow `cat *`, `head *` or `grep *` there.
+#   whatever is in the workspace: do not allow reads of workspace secrets (a `read` rule skips
+#   `.env` files unless it names them, but `cat *` does not). In a local run (not the container)
+#   bash keeps your own rights: `cat *` can read `../.env` or the Agent's environment, so do not
+#   allow `cat *`, `head *` or `grep *` there.
 # - Commands that never finish (`tail -f`, `watch`): the bash Tool has no timeout.
 
-# Reads: the read Tool is confined to the workspace. Keep secrets (.env files) out of it.
+# Reads: the read Tool is confined to the workspace. `**` skips dot-names such as `.env`.
 - tool: read
   pattern: "**"
 
